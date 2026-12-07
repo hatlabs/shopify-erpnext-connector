@@ -414,6 +414,14 @@ def test_error_detail_is_none_without_a_json_body() -> None:
     assert excinfo.value.detail is None
 
 
+def test_error_detail_is_none_for_a_json_body_that_is_not_an_object() -> None:
+    recorder = Recorder(httpx.Response(500, json=["synthetic failure"]))
+
+    with pytest.raises(ErpNextHTTPError) as excinfo:
+        make_client(recorder).call_method("example.method", {})
+    assert excinfo.value.detail is None
+
+
 KEY = "order-1001/agreement-2001/sales-order"
 DRAFT: Document = {"name": "SO-0001", CONNECTOR_KEY_FIELD: KEY, "docstatus": 0}
 SUBMITTED: Document = {**DRAFT, "docstatus": 1}
@@ -601,6 +609,21 @@ def test_insert_that_did_not_store_the_key_raises_without_submitting(
         )
 
     assert "connector_key" in str(excinfo.value)
+    assert [r.method for r in recorder.requests] == ["GET", "POST"]
+
+
+@pytest.mark.parametrize(
+    "answer", [{}, {"data": None}, {"data": {CONNECTOR_KEY_FIELD: KEY}}]
+)
+def test_insert_answered_without_a_named_document_raises(
+    answer: dict[str, object],
+) -> None:
+    recorder = Recorder(listed(), httpx.Response(200, json=answer))
+
+    with pytest.raises(ErpNextError) as excinfo:
+        make_client(recorder).insert_once("Sales Order", KEY, ORDER_BODY)
+
+    assert not isinstance(excinfo.value, ErpNextOutcomeUnknownError)
     assert [r.method for r in recorder.requests] == ["GET", "POST"]
 
 
