@@ -24,6 +24,9 @@ from order_fixtures import (
 )
 
 from shopify_erpnext_connector.booking import (
+    ADDRESS_LINE_LENGTH,
+    ADDRESS_TITLE_LENGTH,
+    CUSTOMER_NAME_LENGTH,
     FRAPPE_DATA_LENGTH,
     BookingBlocked,
     BookingPass,
@@ -31,6 +34,7 @@ from shopify_erpnext_connector.booking import (
     Placement,
     TaxRow,
     Totals,
+    address_body,
     book_orders,
     plan_placement,
     read_buyer,
@@ -240,26 +244,45 @@ def test_every_reason_is_listed() -> None:
 
 def test_a_long_name_and_address_are_truncated_and_recorded() -> None:
     payload = order_node(1001, created_at=CREATED)
-    long_street = "Long Street " * 20
+    long_street = "Example Road " * 25
     for key in ("billingAddress", "shippingAddress"):
         address = payload[key]
         assert isinstance(address, dict)
         address["address1"] = long_street
+        address["city"] = "Example City " * 15
+    billing = payload["billingAddress"]
+    assert isinstance(billing, dict)
+    billing["company"] = "Example Company " * 10
     customer = payload["customer"]
     assert isinstance(customer, dict)
     customer["lastName"] = "Example" * 30
 
     buyer = read_buyer(payload)
 
-    assert len(buyer.name) == FRAPPE_DATA_LENGTH
+    assert len(buyer.name) == CUSTOMER_NAME_LENGTH
     assert buyer.billing is not None
-    assert len(buyer.billing.line1) == FRAPPE_DATA_LENGTH
-    assert buyer.billing.line1 == long_street.strip()[:FRAPPE_DATA_LENGTH]
+    assert len(buyer.billing.title) == ADDRESS_TITLE_LENGTH
+    assert len(buyer.billing.line1) == ADDRESS_LINE_LENGTH
+    assert buyer.billing.line1 == long_street.strip()[:ADDRESS_LINE_LENGTH]
+    assert len(buyer.billing.city) == FRAPPE_DATA_LENGTH
     assert buyer.truncated == (
         "customer name",
+        "billing address title",
         "billing address line 1",
+        "billing address city",
         "shipping address line 1",
+        "shipping address city",
     )
+
+
+def test_an_address_titled_by_a_long_customer_name_keeps_its_name_short() -> None:
+    placement = plan(DOMESTIC)
+    assert placement.buyer.billing is not None
+    untitled = replace(placement.buyer.billing, title="")
+
+    body = address_body(untitled, "Shipping", "C" * FRAPPE_DATA_LENGTH, "Finland")
+
+    assert body["address_title"] == "C" * ADDRESS_TITLE_LENGTH
 
 
 def test_control_characters_and_runs_of_spaces_are_cleaned() -> None:
@@ -798,7 +821,7 @@ def test_truncated_text_is_recorded_by_field(world: World) -> None:
     (stored,) = world.erpnext.of("Customer")
     customer_name = stored["customer_name"]
     assert isinstance(customer_name, str)
-    assert len(customer_name) == FRAPPE_DATA_LENGTH
+    assert len(customer_name) == CUSTOMER_NAME_LENGTH
     detail = order_record(world.store, ORDER_ID)[-1].detail
     assert detail["truncated"] == ["customer name"]
 

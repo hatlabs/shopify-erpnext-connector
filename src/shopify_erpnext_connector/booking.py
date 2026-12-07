@@ -70,8 +70,14 @@ from shopify_erpnext_connector.store import (
 
 _log = logging.getLogger(__name__)
 
-# Frappe's length of a Data field, such as names and address lines.
+# Frappe's default length of a Data field, and of a document's name.
 FRAPPE_DATA_LENGTH = 140
+ADDRESS_LINE_LENGTH = 240
+# ERPNext names an Address "<title>-<type>" and a Customer by its name, adding
+# "-N" or " - N" on a clash; the generated name must fit the name column.
+_CLASH_ROOM = 99999
+ADDRESS_TITLE_LENGTH = FRAPPE_DATA_LENGTH - len(f"-Shipping-{_CLASH_ROOM}")
+CUSTOMER_NAME_LENGTH = FRAPPE_DATA_LENGTH - len(f" - {_CLASH_ROOM}")
 CENT = Decimal("0.01")
 _PERCENT = 100
 
@@ -217,7 +223,7 @@ def read_buyer(payload: Mapping[str, object]) -> Buyer:
         if isinstance(gid, str) and gid.rpartition("/")[2].isdigit():
             customer_id = gid.rpartition("/")[2]
         full = f"{_raw(customer, 'firstName')} {_raw(customer, 'lastName')}"
-        name = _bounded(full, "customer name", truncated)
+        name = _bounded(full, "customer name", truncated, CUSTOMER_NAME_LENGTH)
         settings = customer.get("taxSettings")
         if isinstance(settings, dict):
             raw_vat = settings.get("taxId")
@@ -390,7 +396,7 @@ def address_body(
 ) -> Document:
     """`country` is the name of ERPNext's Country, not Shopify's code."""
     return {
-        "address_title": address.title or customer,
+        "address_title": address.title or customer[:ADDRESS_TITLE_LENGTH].rstrip(),
         "address_type": address_type,
         "address_line1": address.line1,
         "address_line2": address.line2,
@@ -629,9 +635,21 @@ def _address(node: object, kind: str, truncated: list[str]) -> Address | None:
     company = _raw(node, "company")
     country = _raw(node, "countryCodeV2").strip().upper()
     return Address(
-        title=_bounded(company or title, f"{kind} address title", truncated),
-        line1=_bounded(_raw(node, "address1"), f"{kind} address line 1", truncated),
-        line2=_bounded(_raw(node, "address2"), f"{kind} address line 2", truncated),
+        title=_bounded(
+            company or title, f"{kind} address title", truncated, ADDRESS_TITLE_LENGTH
+        ),
+        line1=_bounded(
+            _raw(node, "address1"),
+            f"{kind} address line 1",
+            truncated,
+            ADDRESS_LINE_LENGTH,
+        ),
+        line2=_bounded(
+            _raw(node, "address2"),
+            f"{kind} address line 2",
+            truncated,
+            ADDRESS_LINE_LENGTH,
+        ),
         city=_bounded(_raw(node, "city"), f"{kind} address city", truncated),
         pincode=_bounded(_raw(node, "zip"), f"{kind} address postal code", truncated),
         state=_bounded(_raw(node, "provinceCode"), f"{kind} address state", truncated),
@@ -644,12 +662,14 @@ def _raw(node: Mapping[str, object], key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _bounded(value: str, label: str, truncated: list[str]) -> str:
-    """Text cleaned and cut to ERPNext's length; a cut is noted by `label`."""
+def _bounded(
+    value: str, label: str, truncated: list[str], length: int = FRAPPE_DATA_LENGTH
+) -> str:
+    """Text cleaned and cut to `length`; a cut is noted by `label`."""
     cleaned = _clean(value)
-    if len(cleaned) > FRAPPE_DATA_LENGTH:
+    if len(cleaned) > length:
         truncated.append(label)
-        return cleaned[:FRAPPE_DATA_LENGTH].rstrip()
+        return cleaned[:length].rstrip()
     return cleaned
 
 
