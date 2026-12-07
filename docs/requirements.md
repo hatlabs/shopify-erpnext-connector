@@ -33,10 +33,10 @@ Delivery is in shippable phases, basic sync before new capabilities: the sync th
 | Phase | Scope | Requirements |
 |---|---|---|
 | A, inventory sync (done) | SKU binding, finished stock not reserved for other orders, oversell flags; base: staging, email, CLI, deployment | R11; R12 limited to finished stock not reserved for other orders; R13 on each poll pass, not on an event trigger; R14 per variant (one email per oversold variant, not per order); R19; R20 per variant; R21, R23; R26 inventory commands; R32 operator and metrics tokens, and the audit of CLI changes; R33, R35; R39 (quantities); R40 identifiers, decisions and store backup; the first R22 step |
-| B, orders | Sales Orders, invoices, payments, customers, VAT ID, edits, refunds, cancellations, Delivery Notes | R1–R4, R17; R20 per order; R24 (without the Work Order part), R25; R26 order record and re-run; R32 Shopify and ERPNext event signatures, and CLI changes in the per-order record; R36–R38; R39 (orders); R40 raw payloads and their 90-day purge; the second R22 step |
+| B, orders | Sales Orders, invoices, payments, customers, VAT ID, edits, refunds, cancellations, Delivery Notes | R1–R4, R17; R20 per order; R24 (without the Work Order part), R25; R26 order record and re-run; R32 CLI changes in the per-order record; R36–R38; R39 (orders); R40 raw payloads and their 90-day purge; the second R22 step |
 | C, items | ERPNext-owned product fields written to Shopify | R8, R9 |
 | D, buildable stock and Work Orders | Availability from components across all BOM levels, automatic Work Orders | the rest of R12, R16, R39 (stale automatic Work Orders), the Work Order part of R24 |
-| E, customer documents | Documents page; Order Printer Pro retired | R5–R7; R26 link revocation; R28–R31, R34 |
+| E, customer documents | Documents page; Order Printer Pro retired | R5–R7; R26 link revocation; R28–R31, R34; R32 Shopify webhook signatures (an order webhook that only wakes the order poll) |
 | Later | | R10 and its R26 sync trigger; R13 event trigger; R14 email per order; R15, R18 |
 
 Between phases B and C no item sync runs: the old item upload is off and ERPNext-owned fields are copied to Shopify by hand. Until phase E, customers receive Order Printer Pro invoices while ERPNext holds its own invoices from phase B.
@@ -87,7 +87,7 @@ Between phases B and C no item sync runs: the old item upload is off and ERPNext
 - R40. The connector stores identifiers and its decisions; raw Shopify payloads are kept for 90 days and then deleted. Its store is backed up and monitored like other services.
 - R20. For every order the connector keeps a readable record of what it did and why, so that a sync outcome can be understood without reading code.
 - R26. The operator interface is a CLI, run by the operator or by an agent: it triggers the product sync (R10), lists unbound or ambiguous variants (R11), shows the per-order record (R20), re-runs a failed sync for an order and reports whether the problem cleared, and revokes one order's documents link. No operator web UI until usage shows what one should do.
-- R36. Each Shopify event (identified by its webhook, edit or refund ID) produces its ERPNext documents at most once, and an order's events are applied in Shopify's order of occurrence, whatever order and however many times they are delivered.
+- R36. Shopify order events are read by polling Shopify's orders. Each event (an order, edit or refund agreement, a payment transaction or fulfillment in a given state, or a cancellation) produces its ERPNext documents at most once, and an order's events are applied in Shopify's order of occurrence, whatever order and however many times they are read.
 - R37. Amounts on the ERPNext Sales Order, invoices and Payment Entries equal what Shopify recorded for the order, to the cent. The one exception is a Sales Order line that ERPNext refuses to change (R2): the Sales Order keeps it and the difference is recorded, while invoices and Payment Entries still match Shopify.
 
 **Authentication and access**
