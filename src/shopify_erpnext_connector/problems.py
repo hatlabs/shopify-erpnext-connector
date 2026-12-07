@@ -41,6 +41,9 @@ class ProblemKind(StrEnum):
     # An order event the connector will not retry, since a retry could write a
     # second document; the operator finishes the order by hand.
     ORDER_EVENT_HALTED = "order_event_halted"
+    # A Delivery Note ERPNext refused for too little stock; emailed only once
+    # it has been open for the configured delay.
+    ORDER_STOCK_SHORTFALL = "order_stock_shortfall"
     # Notices: opened once for new order events, resolved once emailed.
     PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
     MANUAL_ORDER_EVENT = "manual_order_event"

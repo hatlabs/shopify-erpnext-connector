@@ -1,12 +1,19 @@
 import json
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
-from helpers import EMAIL_RECIPIENT, EMAIL_SENDER, ERPNEXT_URL, make_config
+from helpers import (
+    EMAIL_RECIPIENT,
+    EMAIL_SENDER,
+    ERPNEXT_URL,
+    make_config,
+    make_orders_config,
+)
 
 from shopify_erpnext_connector.config import Config, Environment
 from shopify_erpnext_connector.erpnext import MAX_ATTEMPTS, ErpNextClient
@@ -523,3 +530,78 @@ def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
     assert "by hand" in text.what_to_do
     assert "twice" not in text.what_to_do
     assert "books the order itself" not in text.what_to_do
+
+
+ORDERS = make_orders_config()
+SHORTFALL_DELAY = ORDERS.shortfall_email_delay
+
+
+def shortfall(last_tried: datetime = NOW) -> Problem:
+    return Problem(
+        kind=ProblemKind.ORDER_STOCK_SHORTFALL,
+        subject="1001",
+        details={"Order": "#1001", "Reason": "Too little stock"},
+        context={"Last tried": last_tried.isoformat()},
+    )
+
+
+def shortfall_pass(
+    store: sqlite3.Connection,
+    erpnext: FakeErpNext,
+    found: list[Problem],
+    now: datetime,
+) -> None:
+    config = replace(
+        make_config(environment=Environment.PRODUCTION, email_enabled=True),
+        orders=ORDERS,
+    )
+    run_pass(
+        store,
+        erpnext,
+        found,
+        kind=ProblemKind.ORDER_STOCK_SHORTFALL,
+        config=config,
+        now=now,
+    )
+
+
+def test_a_shortfall_is_not_emailed_within_its_delay(
+    store: sqlite3.Connection, erpnext: FakeErpNext
+) -> None:
+    shortfall_pass(store, erpnext, [shortfall()], NOW)
+    later = NOW + SHORTFALL_DELAY - ONE_SECOND
+    shortfall_pass(store, erpnext, [shortfall(later)], later)
+
+    assert erpnext.make_calls == []
+    stored = get_problem(store, ProblemKind.ORDER_STOCK_SHORTFALL, "1001")
+    assert stored is not None
+    assert stored.email_pending
+    assert stored.email_attempts == 0
+
+
+def test_a_shortfall_lasting_past_its_delay_is_emailed_once(
+    store: sqlite3.Connection, erpnext: FakeErpNext
+) -> None:
+    shortfall_pass(store, erpnext, [shortfall()], NOW)
+    # The context changes on every retry; the delay runs from the opening.
+    for hours in (1, 12, 23):
+        moment = NOW + timedelta(hours=hours)
+        shortfall_pass(store, erpnext, [shortfall(moment)], moment)
+    due = NOW + SHORTFALL_DELAY
+    shortfall_pass(store, erpnext, [shortfall(due)], due)
+    shortfall_pass(store, erpnext, [shortfall(due + ONE_SECOND)], due + ONE_SECOND)
+
+    assert len(erpnext.make_calls) == 1
+
+
+def test_a_shortfall_resolved_within_its_delay_is_never_emailed(
+    store: sqlite3.Connection, erpnext: FakeErpNext
+) -> None:
+    shortfall_pass(store, erpnext, [shortfall()], NOW)
+    shortfall_pass(store, erpnext, [], NOW + timedelta(hours=1))
+    shortfall_pass(store, erpnext, [], NOW + 2 * SHORTFALL_DELAY)
+
+    assert erpnext.make_calls == []
+    stored = get_problem(store, ProblemKind.ORDER_STOCK_SHORTFALL, "1001")
+    assert stored is not None
+    assert stored.resolved_at is not None

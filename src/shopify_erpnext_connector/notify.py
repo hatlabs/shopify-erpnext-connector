@@ -10,7 +10,9 @@ A send whose outcome is unknown, or whose Communication ended in Error or
 Expired, is retried on a later pass. A failed `make` can have committed its
 Communication before answering, so a retry may duplicate the email; that is
 accepted. Attempts are bounded per problem version and spaced apart, so a
-broken mail account does not repeat the email every pass.
+broken mail account does not repeat the email every pass. A stock shortfall
+is not emailed until it has been open for `shortfall_email_delay`, counted
+from when it opened, so a change in it does not restart the wait.
 """
 
 import html
@@ -37,7 +39,7 @@ from shopify_erpnext_connector.problems import (
     show_command,
     unsent_emails,
 )
-from shopify_erpnext_connector.store import utc_timestamp
+from shopify_erpnext_connector.store import parse_utc_timestamp, utc_timestamp
 
 MAKE_METHOD = "frappe.core.doctype.communication.email.make"
 # Read replaces Sent when the recipient opens the email and the mail account
@@ -211,6 +213,23 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "book this order again."
         ),
     ),
+    ProblemKind.ORDER_STOCK_SHORTFALL: KindText(
+        title="Shopify fulfillment waits for stock in ERPNext",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "ERPNext refused the Delivery Note of a Shopify fulfillment of "
+            "this order: the warehouse has too little stock booked for it. "
+            "The connector keeps its draft, tries again at growing intervals "
+            "and closes this problem once the Delivery Note is submitted. The "
+            "order's later fulfillments wait; its payments do not."
+        ),
+        what_to_do=(
+            "Book the missing stock in ERPNext, such as a finished build. If "
+            "the goods were shipped from elsewhere, submit a Delivery Note "
+            "carrying the fulfillment's ID by hand; the connector then deletes "
+            "its draft."
+        ),
+    ),
     ProblemKind.ORDER_VAT_ID: KindText(
         title="Zero-VAT EU order without a valid VAT ID",
         subject_label="Shopify order",
@@ -324,7 +343,7 @@ def _advance(
 ) -> None:
     name = problem.communication_name
     if name is None:
-        if not _may_send(problem, now):
+        if not _may_send(problem, config, now):
             return
         name = _send(connection, erpnext, config, problem, now)
     status = erpnext.get_doc("Communication", name).get("delivery_status")
@@ -334,9 +353,13 @@ def _advance(
         forget_communication(connection, problem)
 
 
-def _may_send(problem: StoredProblem, now: datetime) -> bool:
+def _may_send(problem: StoredProblem, config: Config, now: datetime) -> bool:
     if problem.email_attempts >= MAX_EMAIL_ATTEMPTS:
         return False
+    if problem.kind is ProblemKind.ORDER_STOCK_SHORTFALL and config.orders is not None:
+        opened = parse_utc_timestamp(problem.opened_at)
+        if now < opened + config.orders.shortfall_email_delay:
+            return False
     last = problem.last_email_attempt_at
     # Stored timestamps are fixed-width UTC, so they order as strings.
     return last is None or last <= utc_timestamp(now - EMAIL_RETRY_INTERVAL)
