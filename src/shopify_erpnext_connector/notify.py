@@ -179,6 +179,48 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "maintainers."
         ),
     ),
+    ProblemKind.ORDER_EVENT_FAILED: KindText(
+        title="Shopify order not booked in ERPNext",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "The connector could not book the listed event of this order in "
+            "ERPNext, so the order's later payments wait. Unless the reason "
+            "says the connector stopped, it tries again at growing intervals "
+            "and closes this problem once the event is booked."
+        ),
+        what_to_do=(
+            "Fix what the reason names: bind the SKU to a sales Item, correct "
+            "the draft or master data in ERPNext, or book the order by hand. "
+            "The connector's record of the order shows what it wrote so far."
+        ),
+    ),
+    ProblemKind.ORDER_VAT_ID: KindText(
+        title="Zero-VAT EU order without a valid VAT ID",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "The order goes to an EU country and carries no VAT, but has no "
+            "VAT ID, or one that fails validation, to justify the reverse "
+            "charge. The connector booked it as Shopify charged it."
+        ),
+        what_to_do=(
+            "Check the buyer's VAT ID and correct the invoice in ERPNext if "
+            "VAT should have been charged. This notice closes once it has "
+            "been emailed."
+        ),
+    ),
+    ProblemKind.ORDER_PAYMENT_FAILED: KindText(
+        title="Shopify payment failed or voided",
+        subject_label="Shopify event",
+        what_is_wrong=(
+            "A payment of this order failed or was voided in Shopify, so the "
+            "connector booked no payment for it and the order's invoice may "
+            "stay unpaid."
+        ),
+        what_to_do=(
+            "Check the order's payment in Shopify and follow up with the "
+            "buyer. This notice closes once it has been emailed."
+        ),
+    ),
     ProblemKind.PRE_CUTOVER_ORDER_EVENT: KindText(
         title="Change to an order placed before the cutover",
         subject_label="Shopify event",
