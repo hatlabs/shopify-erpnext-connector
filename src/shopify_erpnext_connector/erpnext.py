@@ -11,6 +11,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from urllib.parse import quote
 
@@ -40,12 +41,29 @@ class ErpNextTransportError(ErpNextError):
     """The request failed on the network, after any retries."""
 
 
+@dataclass(frozen=True)
+class FrappeErrorDetail:
+    """Frappe's own error texts from an error body, as sent.
+
+    They can name customers, so they never go into an exception's text or a
+    log line; `repr` shows only the exception type.
+    """
+
+    exc_type: str | None
+    exception: str | None = field(default=None, repr=False)
+    exc: str | None = field(default=None, repr=False)
+    server_messages: str | None = field(default=None, repr=False)
+
+
 class ErpNextHTTPError(ErpNextError):
     """ERPNext answered with an error status, after any retries."""
 
-    def __init__(self, message: str, status: int) -> None:
+    def __init__(
+        self, message: str, status: int, detail: FrappeErrorDetail | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.detail = detail
 
 
 class ErpNextPermissionError(ErpNextHTTPError):
@@ -54,6 +72,10 @@ class ErpNextPermissionError(ErpNextHTTPError):
 
 class ErpNextNotFoundError(ErpNextHTTPError):
     """404: no such document or method."""
+
+
+class ErpNextValidationError(ErpNextHTTPError):
+    """417: Frappe refused the request's data."""
 
 
 class ErpNextClient:
@@ -156,7 +178,7 @@ class ErpNextClient:
                 )
                 _log.warning("%s %d%s", where, status, ", retrying" if retry else "")
                 if not retry:
-                    raise _status_error(where, status)
+                    raise _status_error(where, response)
             self._sleep(backoff_seconds(attempt))
         raise AssertionError("unreachable: the last attempt returns or raises")
 
@@ -165,13 +187,37 @@ def _segment(value: str) -> str:
     return quote(value, safe="")
 
 
-def _status_error(where: str, status: int) -> ErpNextHTTPError:
+def _status_error(where: str, response: httpx.Response) -> ErpNextHTTPError:
+    status = response.status_code
     message = f"{where} {status}"
+    detail = _error_detail(response)
     if status == HTTPStatus.FORBIDDEN:
-        return ErpNextPermissionError(message, status)
+        return ErpNextPermissionError(message, status, detail)
     if status == HTTPStatus.NOT_FOUND:
-        return ErpNextNotFoundError(message, status)
-    return ErpNextHTTPError(message, status)
+        return ErpNextNotFoundError(message, status, detail)
+    if status == HTTPStatus.EXPECTATION_FAILED:
+        return ErpNextValidationError(message, status, detail)
+    return ErpNextHTTPError(message, status, detail)
+
+
+def _error_detail(response: httpx.Response) -> FrappeErrorDetail | None:
+    try:
+        body: object = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+
+    def text(key: str) -> str | None:
+        value = body.get(key)
+        return value if isinstance(value, str) else None
+
+    return FrappeErrorDetail(
+        exc_type=text("exc_type"),
+        exception=text("exception"),
+        exc=text("exc"),
+        server_messages=text("_server_messages"),
+    )
 
 
 def _json_object(

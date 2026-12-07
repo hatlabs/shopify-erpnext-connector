@@ -13,6 +13,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextNotFoundError,
     ErpNextPermissionError,
     ErpNextTransportError,
+    ErpNextValidationError,
 )
 from shopify_erpnext_connector.pinning import PinningError
 from shopify_erpnext_connector.retry import MAX_ATTEMPTS
@@ -47,6 +48,13 @@ FORBIDDEN_BODY = {
     "_server_messages": '["{\\"message\\": \\"No permission for Email Queue\\"}"]',
 }
 SERVER_ERROR_BODY = {"exc_type": "Exception", "exception": "synthetic failure detail"}
+# Frappe's 417 shape; its texts name a synthetic customer, as real ones can.
+VALIDATION_BODY = {
+    "exc_type": "ValidationError",
+    "exception": "frappe.exceptions.ValidationError: Customer Jane Example blocked",
+    "exc": '["Traceback: Jane Example"]',
+    "_server_messages": '["{\\"message\\": \\"Customer Jane Example blocked\\"}"]',
+}
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -368,3 +376,32 @@ def test_method_call_redirect_raises_without_following(status: int) -> None:
 
     assert excinfo.value.status == status
     assert [r.url.host for r in requests] == ["erpnext.example.com"]
+
+
+def test_validation_error_keeps_frappe_detail_beside_the_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    recorder = Recorder(httpx.Response(417, json=VALIDATION_BODY))
+
+    with pytest.raises(ErpNextValidationError) as excinfo:
+        make_client(recorder).call_method("example.method", {})
+
+    error = excinfo.value
+    assert error.status == 417
+    assert error.detail is not None
+    assert error.detail.exc_type == "ValidationError"
+    assert error.detail.exception == VALIDATION_BODY["exception"]
+    assert error.detail.exc == VALIDATION_BODY["exc"]
+    assert error.detail.server_messages == VALIDATION_BODY["_server_messages"]
+    for text in (str(error), repr(error), repr(error.detail), caplog.text):
+        assert "Jane Example" not in text
+    assert len(recorder.requests) == 1
+
+
+def test_error_detail_is_none_without_a_json_body() -> None:
+    recorder = Recorder(httpx.Response(500, text="<html>bad gateway</html>"))
+
+    with pytest.raises(ErpNextHTTPError) as excinfo:
+        make_client(recorder).call_method("example.method", {})
+    assert excinfo.value.detail is None
