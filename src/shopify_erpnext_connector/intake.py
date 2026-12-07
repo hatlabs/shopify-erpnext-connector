@@ -347,24 +347,26 @@ def poll_orders(
             if watermark is not None:
                 _advance_watermark(connection, watermark)
 
+    # Orders already known to be unreadable are retried only through their
+    # problems, after the listing: re-reading them while listing would let
+    # enough of them use up the read limit and hold the watermark for good.
+    unreadable = {
+        p.subject
+        for p in open_problems(connection)
+        if p.kind == ProblemKind.ORDER_UNREADABLE
+    }
     try:
         changes = _list_changes(shopify, _poll_start(connection, cutover))
         for change in changes:
             last_read = _last_read(connection, change.order_id)
-            if last_read is None or last_read < change.updated_at:
+            fresh = last_read is None or last_read < change.updated_at
+            if fresh and change.gid not in unreadable:
                 take(change.gid, change.updated_at)
             else:
                 with transaction(connection):
                     _advance_watermark(connection, change.updated_at)
             if len(attempted) >= ORDER_READ_LIMIT:
                 break
-        # Off the poll window once the watermark passed them, these come back
-        # only through their problems. The watermark is not theirs to move.
-        unreadable = {
-            p.subject
-            for p in open_problems(connection)
-            if p.kind == ProblemKind.ORDER_UNREADABLE
-        }
         for gid in sorted(unreadable - attempted)[: ORDER_READ_LIMIT - len(attempted)]:
             take(gid, None)
     except _AccessDenied:

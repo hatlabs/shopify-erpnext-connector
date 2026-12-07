@@ -871,6 +871,20 @@ def test_an_unreadable_order_is_skipped_with_a_problem(world: World) -> None:
     assert "transactions" in problem.details["Reason"]
 
 
+def test_unreadable_orders_filling_the_read_limit_do_not_stall_intake(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    for i in range(intake.ORDER_READ_LIMIT):
+        world.shop.add(too_many_transactions(2000 + i, at + i * SECOND))
+    world.shop.add(placed(3000, at + 5 * MINUTE))
+
+    world.poll()
+    world.poll(NOW + SECOND)
+
+    assert stored_order(world.store, "3000") is not None
+
+
 def test_an_order_with_too_many_fulfillments_is_unreadable(world: World) -> None:
     at = CUTOVER + MINUTE
     fulfillments = [
