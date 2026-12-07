@@ -251,6 +251,9 @@ def open_store(path: Path) -> sqlite3.Connection:
         mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
         if mode != "wal":
             raise StoreError(f"{path}: cannot enable WAL mode (got {mode!r})")
+        # Purged personal data must not linger in freed pages or the backups
+        # that copy them.
+        connection.execute("PRAGMA secure_delete = ON")
         migrate(connection, MIGRATIONS)
     except BaseException:
         connection.close()

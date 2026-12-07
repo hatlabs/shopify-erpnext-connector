@@ -434,6 +434,25 @@ def test_purge_deletes_order_payloads_and_messages_past_retention(
         assert order_ids(store, table) == [ORDER_ID]
 
 
+def test_purged_payloads_leave_no_trace_in_the_store_file(
+    store: sqlite3.Connection, db_path: Path
+) -> None:
+    marker = "purged-marker-7f3a"
+    old = NOW - ORDER_PAYLOAD_RETENTION - timedelta(days=1)
+    for digest in range(50):
+        store.execute(
+            "INSERT INTO order_payloads (order_id, fetched_at, digest, payload)"
+            " VALUES (?, ?, ?, ?)",
+            (ORDER_ID, utc_timestamp(old), str(digest), marker * 20),
+        )
+    store.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    purge_order_payloads(store, NOW)
+    store.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    assert marker.encode() not in db_path.read_bytes()
+
+
 def test_order_payload_retention_is_ninety_days() -> None:
     assert timedelta(days=90) == ORDER_PAYLOAD_RETENTION
 
