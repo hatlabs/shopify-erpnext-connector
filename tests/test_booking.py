@@ -1045,6 +1045,25 @@ def test_an_outcome_unknown_too_often_is_reported_and_retried(
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
 
 
+def test_an_unanswered_alert_names_the_documents_before_it(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.lost["Sales Invoice"] = 1
+
+    world.run(unanswered=UNANSWERED_ALERT_AFTER - 1)
+
+    documents = [
+        "Customer for Shopify customer 1",
+        "Billing Address",
+        "Sales Order SO-0001",
+    ]
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["In ERPNext so far"] == ", ".join(documents)
+    last = order_record(world.store, ORDER_ID)[-1]
+    assert last.action == "unanswered"
+    assert last.detail["in ERPNext"] == documents
+
+
 def test_an_unexpected_answer_fails_only_its_order(world: World) -> None:
     world.bind(1)
     world.place(1001, DOMESTIC)

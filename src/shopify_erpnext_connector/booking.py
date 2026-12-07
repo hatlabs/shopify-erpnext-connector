@@ -975,17 +975,15 @@ class _Booking:
             f" {UNANSWERED_ALERT_AFTER} times in a row, so the outcome stays"
             " unknown; the connector keeps trying"
         )
+        entry: dict[str, object] = {"event": event.key, "reasons": [reason]}
+        if self._documents:
+            entry["in ERPNext"] = list(self._documents)
+        problem = _problem(order, event, [reason], self._documents)
         with transaction(self._connection):
             append_record(
-                self._connection,
-                order.order_id,
-                self._now,
-                "unanswered",
-                {"event": event.key, "reasons": [reason]},
+                self._connection, order.order_id, self._now, "unanswered", entry
             )
-            record_found(
-                self._connection, [_problem(order, event, [reason])], self._now
-            )
+            record_found(self._connection, [problem], self._now)
 
     def _place(self, order: StoredOrder, event: StoredEvent) -> _Done:
         payload = self._payload(order.order_id)
