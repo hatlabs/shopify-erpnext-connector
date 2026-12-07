@@ -89,7 +89,8 @@ query OrderCustomer {
   }
 }
 """
-# Write access implies read access, so either scope lets the app read customers.
+# Write access implies read access, so either scope of a pair lets the app read.
+_ORDER_SCOPES = frozenset({"read_orders", "write_orders"})
 _CUSTOMER_SCOPES = frozenset({"read_customers", "write_customers"})
 # The user error `field` path of an entry: ["input", "quantities", "<index>", ...].
 _QUANTITIES_FIELD = ("input", "quantities")
@@ -377,13 +378,22 @@ class ShopifyClient:
         """
         shop = f"shop {self._shop_domain}"
         try:
-            scopes = self.execute(_ACCESS_SCOPES, idempotent=True)
-            if not _CUSTOMER_SCOPES & _scope_handles(scopes):
-                raise OrderAccessError(
-                    f"the Shopify access token for {shop} lacks the "
-                    "read_customers scope"
+            handles = _scope_handles(self.execute(_ACCESS_SCOPES, idempotent=True))
+            missing = [
+                scope
+                for scope, accepted in (
+                    ("read_orders", _ORDER_SCOPES),
+                    ("read_customers", _CUSTOMER_SCOPES),
                 )
-            result = self.execute_partial(_ORDER_CUSTOMER)
+                if not accepted & handles
+            ]
+            if missing:
+                scopes = " and ".join(missing)
+                noun = "scope" if len(missing) == 1 else "scopes"
+                raise OrderAccessError(
+                    f"the Shopify access token for {shop} lacks the {scopes} {noun}"
+                )
+            result = self._read_newest_order(shop)
         except ShopifyCredentialsError as error:
             raise OrderAccessError(str(error)) from None
         except ShopifyHTTPError as error:
@@ -392,16 +402,24 @@ class ShopifyClient:
                     f"Shopify rejected the access token for {shop} ({error.status})"
                 ) from None
             raise
-        if any(e.path == ("orders",) for e in result.access_denied):
-            raise OrderAccessError(
-                f"cannot read orders in {shop}: the Shopify access token lacks "
-                "the read_orders scope"
-            )
         if result.access_denied:
             raise OrderAccessError(
                 f"Shopify withholds customer fields of orders in {shop}: the app "
                 "needs access to protected customer data (name, email, address)"
             )
+
+    def _read_newest_order(self, shop: str) -> PartialResult:
+        try:
+            return self.execute_partial(_ORDER_CUSTOMER)
+        except ShopifyGraphQLError as error:
+            # Denying the non-null `orders` field nulls all of `data`, so no
+            # partial result is left to say which fields were withheld.
+            if ACCESS_DENIED in error.codes:
+                raise OrderAccessError(
+                    f"Shopify withholds order or customer data in {shop}: the app "
+                    "needs access to protected customer data (name, email, address)"
+                ) from None
+            raise
 
     def set_quantities(self, batch: InventoryBatch) -> None:
         if not 0 < len(batch.changes) <= BATCH_LIMIT:

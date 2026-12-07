@@ -1072,16 +1072,17 @@ def orders_response(
     return graphql_response({"orders": {"nodes": list(orders)}}, errors=errors)
 
 
+@pytest.mark.parametrize("order_scope", ["read_orders", "write_orders"])
 @pytest.mark.parametrize("scope", ["read_customers", "write_customers"])
 @pytest.mark.parametrize(
     "orders",
     [[order(CUSTOMER)], [order(None)], []],
     ids=["with-customer", "guest", "no-orders"],
 )
-def test_order_access_passes_with_the_scope_and_readable_customers(
-    scope: str, orders: list[dict[str, object]]
+def test_order_access_passes_with_the_scopes_and_readable_customers(
+    order_scope: str, scope: str, orders: list[dict[str, object]]
 ) -> None:
-    recorder = Recorder(scopes_response("read_orders", scope), orders_response(*orders))
+    recorder = Recorder(scopes_response(order_scope, scope), orders_response(*orders))
 
     make_client(recorder).check_order_access()
 
@@ -1117,14 +1118,36 @@ def test_redacted_customer_fields_name_protected_customer_data() -> None:
     assert SHOP_DOMAIN in str(raised.value)
 
 
-def test_denied_orders_name_the_read_orders_scope() -> None:
+def test_order_access_without_read_orders_names_the_scope() -> None:
+    recorder = Recorder(scopes_response("read_customers", "read_inventory"))
+
+    with pytest.raises(OrderAccessError, match="read_orders") as raised:
+        make_client(recorder).check_order_access()
+
+    assert SHOP_DOMAIN in str(raised.value)
+    assert len(recorder.requests) == 1
+
+
+def test_order_access_names_every_missing_scope() -> None:
+    recorder = Recorder(scopes_response("read_inventory"))
+
+    with pytest.raises(OrderAccessError) as raised:
+        make_client(recorder).check_order_access()
+
+    assert "lacks the read_orders and read_customers scopes" in str(raised.value)
+
+
+def test_denied_orders_name_protected_customer_data() -> None:
+    # `orders` is non-null, so denying it nulls the whole of `data`.
     recorder = Recorder(
-        scopes_response("read_customers"),
-        graphql_response({"orders": None}, errors=[access_denied("orders")]),
+        scopes_response("read_orders", "read_customers"),
+        graphql_response(None, errors=[access_denied("orders")]),
     )
 
-    with pytest.raises(OrderAccessError, match="read_orders"):
+    with pytest.raises(OrderAccessError, match="protected customer data") as raised:
         make_client(recorder).check_order_access()
+
+    assert SHOP_DOMAIN in str(raised.value)
 
 
 @pytest.mark.parametrize("status", [401, 403])
