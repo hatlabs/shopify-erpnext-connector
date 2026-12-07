@@ -36,9 +36,24 @@ class ProblemKind(StrEnum):
     ORDER_ACCESS = "order_access"
     ERPNEXT_FIRST_ORDER = "erpnext_first_order"
     ORDER_UNREADABLE = "order_unreadable"
+    # An order event that could not be applied; the order's later events wait.
+    ORDER_EVENT_FAILED = "order_event_failed"
+    # An order event the connector will not retry, since a retry could write a
+    # second document; the operator finishes the order by hand.
+    ORDER_EVENT_HALTED = "order_event_halted"
     # Notices: opened once for new order events, resolved once emailed.
     PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
     MANUAL_ORDER_EVENT = "manual_order_event"
+    ORDER_VAT_ID = "order_vat_id"
+    ORDER_PAYMENT_FAILED = "order_payment_failed"
+
+
+NOTICE_KINDS = (
+    ProblemKind.PRE_CUTOVER_ORDER_EVENT,
+    ProblemKind.MANUAL_ORDER_EVENT,
+    ProblemKind.ORDER_VAT_ID,
+    ProblemKind.ORDER_PAYMENT_FAILED,
+)
 
 
 @dataclass(frozen=True)
@@ -147,6 +162,16 @@ def record_found(
     timestamp = utc_timestamp(now)
     for problem in found:
         _record_found(connection, problem, timestamp)
+
+
+def resolve_delivered_notices(connection: sqlite3.Connection, now: datetime) -> None:
+    """Resolve the notices whose email has been delivered."""
+    for kind in NOTICE_KINDS:
+        delivered = {
+            p.subject for p in _open_of_kind(connection, kind) if not p.email_pending
+        }
+        if delivered:
+            record_check(connection, kind, [], now, checked=delivered)
 
 
 def get_problem(

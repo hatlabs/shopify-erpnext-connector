@@ -35,11 +35,17 @@ it names, and a requested full pass, skip their retry waits: the operator
 asked for this attempt. Their failure counts stay, so requests made during an
 outage do not shorten the waits after it.
 
-With an `[orders]` section and orders not turned off, each pass then reads
+With an `[orders]` section and orders not turned off, each pass first reads
 Shopify's changed orders into the event ledger, at most once per the order
-poll interval. A failed order read is logged and retried at the next
-interval; it does not end the inventory part of the pass, which has already
-run. A full pass also purges raw order payloads past their retention.
+poll interval, and then books the connector-owned orders' pending events in
+ERPNext, so that the inventory part of the pass sees their Sales Orders. A
+failed order read or booking is logged and retried at the next pass; it
+does not end the inventory part of the pass. An order whose event failed,
+or that ERPNext gave no answer for, waits before it is tried again, as a
+failed item does. Like pushes, booking waits for a full pass to have
+refreshed the bindings in this process.
+ERPNext's time zone, in which documents are dated, is read before the first
+booking. A full pass also purges raw order payloads past their retention.
 
 Between passes the loop backs up the store once a day; a failed backup is
 retried after `BACKUP_RETRY_INTERVAL`, not on every iteration. The last
@@ -54,6 +60,7 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shopify_erpnext_connector.availability import (
     Sellable,
@@ -73,6 +80,7 @@ from shopify_erpnext_connector.bindings import (
     load_bindings,
     refresh_bindings,
 )
+from shopify_erpnext_connector.booking import book_orders
 from shopify_erpnext_connector.config import Config
 from shopify_erpnext_connector.decisions import (
     PUSHED_ACTION,
@@ -112,6 +120,7 @@ from shopify_erpnext_connector.push import (
 from shopify_erpnext_connector.shopify import ShopifyClient, ShopifyError
 from shopify_erpnext_connector.store import (
     OrderMode,
+    OrderSettings,
     dry_run,
     order_settings,
     purge_order_payloads,
@@ -203,6 +212,8 @@ class PassResult(StrEnum):
 class _Backoff:
     failures: int
     retry_at: datetime
+    # An order's passes in a row without an ERPNext answer.
+    unanswered: int = 0
 
 
 # Requested work is due to whichever pass comes next. That pass may have read
@@ -279,6 +290,8 @@ class Worker:
         self._held_since: dict[str, datetime] = {}
         self._last_email_check_at: datetime | None = None
         self._last_order_poll_at: datetime | None = None
+        self._order_backoff: dict[str, _Backoff] = {}
+        self._time_zone: ZoneInfo | None = None
         self._backup_directory = backup_directory(config.store_path)
         self._last_backup_at = last_backup_at(self._backup_directory)
         self._backup_failed_at: datetime | None = None
@@ -421,6 +434,7 @@ class Worker:
         ) and (
             self._full_pass_backoff is None or self._full_pass_backoff.retry_at <= now
         )
+        self._orders(now)
         try:
             self._sync(now, full=full, dry=dry)
         except (ShopifyError, ErpNextError) as error:
@@ -440,7 +454,6 @@ class Worker:
                 self._last_pass_at = now
                 self._last_pass_full = full
                 result = PassResult.COMPLETED
-        self._poll_orders(now)
         if not dry:
             found = stale_pushes(
                 connection,
@@ -515,7 +528,7 @@ class Worker:
             return
         self._push(computed, bindings, now)
 
-    def _poll_orders(self, now: datetime) -> None:
+    def _orders(self, now: datetime) -> None:
         orders = self._config.orders
         if orders is None:
             return
@@ -524,20 +537,63 @@ class Worker:
             return
         last = self._last_order_poll_at
         interval = orders.poll_interval
-        if interval is not None and last is not None and now - last < interval:
-            return
-        self._last_order_poll_at = now
-        try:
-            poll_orders(
-                self._connection,
-                self._shopify,
-                self._erpnext,
-                self._config,
-                settings,
-                now,
+        if interval is None or last is None or now - last >= interval:
+            self._last_order_poll_at = now
+            try:
+                poll_orders(
+                    self._connection,
+                    self._shopify,
+                    self._erpnext,
+                    self._config,
+                    settings,
+                    now,
+                )
+            except (ShopifyError, ErpNextError) as error:
+                _log.warning("order intake ended early: %s", error)
+        # Bindings stored before a restart may predate SKU changes.
+        if self._last_full_pass_at is not None:
+            self._book_orders(settings, now)
+
+    def _book_orders(self, settings: OrderSettings, now: datetime) -> None:
+        if self._time_zone is None:
+            try:
+                self._time_zone = ZoneInfo(self._erpnext.system_time_zone())
+            except ErpNextError as error:
+                _log.warning("order booking waits: %s", error)
+                return
+            except ZoneInfoNotFoundError as error:
+                _log.warning("order booking waits: unknown ERPNext time zone %s", error)
+                return
+        result = book_orders(
+            self._connection,
+            self._erpnext,
+            self._config,
+            settings,
+            now,
+            self._time_zone,
+            lambda order_id: self._order_due(order_id, now),
+            self._order_unanswered,
+        )
+        for order_id in result.failed:
+            self._order_backoff[order_id] = self._next_backoff(
+                self._order_backoff.get(order_id), now
             )
-        except (ShopifyError, ErpNextError) as error:
-            _log.warning("order intake ended early: %s", error)
+        for order_id in result.unsettled:
+            previous = self._order_backoff.get(order_id)
+            self._order_backoff[order_id] = replace(
+                self._next_backoff(previous, now),
+                unanswered=self._order_unanswered(order_id) + 1,
+            )
+        for order_id in result.progressed:
+            self._order_backoff.pop(order_id, None)
+
+    def _order_due(self, order_id: str, now: datetime) -> bool:
+        backoff = self._order_backoff.get(order_id)
+        return backoff is None or backoff.retry_at <= now
+
+    def _order_unanswered(self, order_id: str) -> int:
+        backoff = self._order_backoff.get(order_id)
+        return 0 if backoff is None else backoff.unanswered
 
     def _due(self, item_code: str, now: datetime) -> bool:
         backoff = self._backoff.get(item_code)

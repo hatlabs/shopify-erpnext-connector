@@ -131,6 +131,12 @@ With Stock User only, the connector's API user got data from Bin (including a `m
 
 Stock User can send an email that references a doctype it has `email` permission on: Item was tried, and Bin has the permission in the DocPerms but was not tried. Sales Order was refused. Some phase A problems have no such document: a Shopify variant whose SKU matches no Item, and problems about a Shopify order. The connector's role set is therefore Stock User plus Inbox User, which adds create on Communication so an email can go out without a reference; that path was exercised only with email muted. Inbox User also lets the user read, by name, any Communication that has no reference document.
 
+Booking orders needs more. Checked on 2026-12-07 on the staging ERPNext (16.52.1) from the DocPerms and `frappe.has_permission` as the connector's user:
+
+- With Stock User only, Customer and Sales Order are read-only, Sales Invoice and Payment Entry give 403, and Address is readable only for the Addresses the user created (the "All" role's grant is owner-only), so a returning customer's existing Address is invisible.
+- Sales User adds create and write on Customer, Address and Sales Order and submit on Sales Order; Accounts User adds create, write and submit on Sales Invoice and Payment Entry. Either lifts the owner-only limit on Address. The connector's role set for booking is therefore Stock User, Inbox User, Sales User and Accounts User.
+- `ignore_pricing_rule` is at permission level 1 on Sales Order (level 0 on Sales Invoice). Only Sales Manager has level-1 write there; for any other user Frappe resets the field to its default on insert (read from code: `validate_higher_perm_levels`). Without Sales Manager, a pricing rule that applies to a booked item changes the Sales Order's rates, and the connector's totals check holds the order back.
+
 ## Order documents
 
 Observed on 2026-12-07 on the staging ERPNext: ERPNext 16.52.1, Frappe 16.54.0, ecommerce-integrations 1.17.0, through `bench console` as Administrator. The test orders were built as ecommerce-integrations builds them: a submitted Sales Order with two stock item rows, one Actual VAT row per item line with `dont_recompute_tax` set and its item-wise breakdown seeded, shipping as an Actual row on the freight account and the shipping VAT as another Actual row; a Sales Invoice mapped from the order without `update_stock`; and for one order a Payment Entry. Statements read from code say so.

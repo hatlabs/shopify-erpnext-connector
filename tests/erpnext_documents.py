@@ -1,0 +1,238 @@
+"""ERPNext's documents for order booking, as a mock transport handler.
+
+Documents are kept per doctype. Inserts and submits compute what booking
+reads back, as ERPNext would for the connector's bodies: Sales Order and
+Sales Invoice totals, an invoice's outstanding amount and status. Names are
+synthetic; customer data comes from the synthetic order fixtures.
+"""
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal
+from urllib.parse import unquote
+
+import httpx
+
+from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD, Document
+
+TIME_ZONE = "Europe/Helsinki"
+_PREFIXES = {
+    "Customer": "CUST",
+    "Address": "ADDR",
+    "Sales Order": "SO",
+    "Sales Invoice": "SI",
+    "Payment Entry": "PE",
+}
+_SELLING = ("Sales Order", "Sales Invoice")
+_CENT = Decimal("0.01")
+_SUBMITTED = 1
+_VALIDATION_BODY = {"exc_type": "ValidationError", "_server_messages": "[]"}
+
+
+@dataclass
+class FakeDocuments:
+    """`refusals` answers the next inserts of a doctype with 417, `lost`
+    answers them 500 without committing, `nameless` answers them without
+    the stored document's name, and `drops_key` stores them without the key.
+    `drift` is added to computed grand totals; `shift` moves an amount from
+    computed taxes to the net total."""
+
+    docs: dict[str, list[Document]] = field(default_factory=dict)
+    items: dict[str, Document] = field(default_factory=dict)
+    countries: dict[str, str] = field(
+        default_factory=lambda: {
+            "de": "Germany",
+            "fi": "Finland",
+            "se": "Sweden",
+            "us": "United States",
+        }
+    )
+    refusals: dict[str, int] = field(default_factory=dict)
+    lost: dict[str, int] = field(default_factory=dict)
+    nameless: dict[str, int] = field(default_factory=dict)
+    drops_key: set[str] = field(default_factory=set)
+    drift: Decimal = Decimal(0)
+    shift: Decimal = Decimal(0)
+    set_values: list[Document] = field(default_factory=list)
+    writes: list[tuple[str, str]] = field(default_factory=list)
+
+    def add_item(self, code: str, *, is_sales_item: int = 1) -> None:
+        self.items[code] = {
+            "item_code": code,
+            "is_sales_item": is_sales_item,
+            "disabled": 0,
+        }
+
+    def of(self, doctype: str) -> list[Document]:
+        return self.docs.get(doctype, [])
+
+    def submitted(self, doctype: str) -> list[Document]:
+        return [d for d in self.of(doctype) if d["docstatus"] == _SUBMITTED]
+
+    def doc(self, doctype: str, name: object) -> Document:
+        (found,) = [d for d in self.of(doctype) if d["name"] == name]
+        return found
+
+    @staticmethod
+    def handles(request: httpx.Request) -> bool:
+        path = request.url.path
+        if path.startswith("/api/method/"):
+            return path.endswith(("get_time_zone", "set_value"))
+        doctype = _doctype(path)
+        return doctype in _PREFIXES or doctype in ("Country", "Item")
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("get_time_zone"):
+            return _ok("message", {"time_zone": TIME_ZONE})
+        if path.endswith("set_value"):
+            body = json.loads(request.content)
+            self.set_values.append(body)
+            self.doc(body["doctype"], body["name"])[body["fieldname"]] = body["value"]
+            return _ok("message", {})
+        doctype = _doctype(path)
+        name = _name(path)
+        if request.method == "GET" and name is None:
+            return _ok("data", self._list(doctype, request))
+        if request.method == "GET":
+            return _ok("data", self.doc(doctype, name))
+        if request.method == "POST":
+            return self._insert(doctype, json.loads(request.content))
+        assert request.method == "PUT"
+        return self._update(doctype, name, json.loads(request.content))
+
+    def _list(self, doctype: str, request: httpx.Request) -> list[Document]:
+        fields: list[str] = json.loads(request.url.params["fields"])
+        filters: list[list[object]] = json.loads(request.url.params["filters"])
+        if doctype == "Country":
+            rows = [{"name": n, "code": c} for c, n in self.countries.items()]
+        elif doctype == "Item":
+            rows = list(self.items.values())
+        else:
+            rows = self.of(doctype)
+        found = [_parent(r) for r in rows if all(_matches(r, f) for f in filters)]
+        if fields == ["*"]:
+            return found
+        return [{f: r.get(f) for f in fields} for r in found]
+
+    def _insert(self, doctype: str, body: Document) -> httpx.Response:
+        self.writes.append(("insert", doctype))
+        if self.refusals.get(doctype):
+            self.refusals[doctype] -= 1
+            return httpx.Response(417, json=_VALIDATION_BODY)
+        if self.lost.get(doctype):
+            self.lost[doctype] -= 1
+            return httpx.Response(500, json={})
+        docs = self.docs.setdefault(doctype, [])
+        key = body.get(CONNECTOR_KEY_FIELD)
+        if any(d.get(CONNECTOR_KEY_FIELD) == key for d in docs):
+            return httpx.Response(417, json={"exc_type": "UniqueValidationError"})
+        doc = {**body, "name": f"{_PREFIXES[doctype]}-{len(docs) + 1:04d}"}
+        if doctype in self.drops_key:
+            del doc[CONNECTOR_KEY_FIELD]
+        if doctype in _SELLING:
+            self._compute(doc)
+        docs.append(doc)
+        if self.nameless.get(doctype):
+            self.nameless[doctype] -= 1
+            return _ok("data", {k: v for k, v in doc.items() if k != "name"})
+        return _ok("data", doc)
+
+    def _compute(self, doc: Document) -> None:
+        items = doc["items"]
+        taxes = doc.get("taxes", [])
+        assert isinstance(items, list) and isinstance(taxes, list)
+        net = Decimal(0)
+        for index, row in enumerate(items, start=1):
+            amount = (Decimal(str(row["qty"])) * Decimal(str(row["rate"]))).quantize(
+                _CENT
+            )
+            row |= {"name": f"{doc['name']}-I{index}", "idx": index}
+            row["amount"] = float(amount)
+            net += amount
+        charged = sum((Decimal(str(t["tax_amount"])) for t in taxes), Decimal(0))
+        doc["net_total"] = float(net + self.shift)
+        doc["total_taxes_and_charges"] = float(charged - self.shift)
+        doc["grand_total"] = float(net + charged + self.drift)
+
+    def _update(self, doctype: str, name: object, update: Document) -> httpx.Response:
+        self.writes.append(("submit", doctype))
+        doc = self.doc(doctype, name)
+        doc.update(update)
+        if update.get("docstatus") == _SUBMITTED:
+            if doctype == "Sales Invoice":
+                doc["outstanding_amount"] = doc["grand_total"]
+                doc["status"] = "Unpaid"
+            if doctype == "Payment Entry":
+                self._settle(doc)
+        return _ok("data", doc)
+
+    def _settle(self, payment: Document) -> None:
+        references = payment["references"]
+        assert isinstance(references, list)
+        for reference in references:
+            invoice = self.doc("Sales Invoice", reference["reference_name"])
+            left = Decimal(str(invoice["outstanding_amount"])) - Decimal(
+                str(reference["allocated_amount"])
+            )
+            invoice["outstanding_amount"] = float(left)
+            invoice["status"] = "Paid" if left == 0 else "Partly Paid"
+
+    def sales_order_lines(self) -> list[Document]:
+        """Submitted Sales Orders' lines, as phase A lists them."""
+        return [
+            {
+                "name": order["name"],
+                "shopify_order_id": order.get("shopify_order_id"),
+                "item_code": row["item_code"],
+                "stock_qty": row["qty"],
+                "delivered_qty": 0,
+                "conversion_factor": 1,
+                "warehouse": row["warehouse"],
+                "delivered_by_supplier": 0,
+            }
+            for order in self.submitted("Sales Order")
+            for row in _rows(order)
+        ]
+
+
+def _rows(doc: Mapping[str, object]) -> list[Document]:
+    rows = doc["items"]
+    assert isinstance(rows, list)
+    return rows
+
+
+def _matches(row: Mapping[str, object], condition: list[object]) -> bool:
+    if len(condition) == 4:
+        child, fieldname, operator, value = condition
+        assert (child, operator) == ("Dynamic Link", "=")
+        links = row.get("links")
+        assert isinstance(links, list)
+        return any(link.get(fieldname) == value for link in links)
+    fieldname, operator, value = condition
+    actual = row.get(str(fieldname))
+    if operator == "=":
+        return actual == value
+    if operator == "!=":
+        return actual != value
+    assert operator == "in" and isinstance(value, list)
+    return actual in value
+
+
+def _parent(row: Mapping[str, object]) -> Document:
+    """A row as Frappe's list API returns it: without child tables."""
+    return {k: v for k, v in row.items() if not isinstance(v, list)}
+
+
+def _doctype(path: str) -> str:
+    return unquote(path.removeprefix("/api/resource/")).split("/")[0]
+
+
+def _name(path: str) -> str | None:
+    parts = unquote(path.removeprefix("/api/resource/")).split("/", 1)
+    return parts[1] if len(parts) == 2 else None
+
+
+def _ok(key: str, value: object) -> httpx.Response:
+    return httpx.Response(200, json={key: value})

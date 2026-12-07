@@ -6,6 +6,7 @@ Customer data here is invented: made-up names, an example.com address.
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import httpx
 
@@ -60,6 +61,51 @@ def product_sale(n: int, quantity: int, amount: str, action: str = "ORDER") -> N
     }
 
 
+def taxed_sale(
+    n: int, quantity: int, amount: str, tax: str, rate: str = "0.255"
+) -> Node:
+    """A product sale of `quantity` units of variant `n`, `amount` with tax."""
+    sale = product_sale(n, quantity, amount)
+    sale["totalTaxAmount"] = money(tax)
+    sale["taxes"] = _taxes(tax, rate)
+    return sale
+
+
+def shipping_sale(n: int, amount: str, tax: str, rate: str = "0.255") -> Node:
+    return {
+        "__typename": "ShippingLineSale",
+        "id": f"gid://shopify/ShippingLineSale/{n}",
+        "actionType": "ORDER",
+        "lineType": "SHIPPING",
+        "quantity": None,
+        "totalAmount": money(amount),
+        "totalTaxAmount": money(tax),
+        "taxes": _taxes(tax, rate),
+        "shippingLine": {"id": f"gid://shopify/ShippingLine/{n}", "title": "Standard"},
+    }
+
+
+def other_sale(n: int, line_type: str, amount: str) -> Node:
+    """A sale of a line type the connector does not book, such as TIP."""
+    typename = "".join(word.title() for word in line_type.split("_")) + "Sale"
+    return {
+        "__typename": typename,
+        "id": f"gid://shopify/{typename}/{n}",
+        "actionType": "ORDER",
+        "lineType": line_type,
+        "quantity": None,
+        "totalAmount": money(amount),
+        "totalTaxAmount": money("0.00"),
+        "taxes": [],
+    }
+
+
+def _taxes(tax: str, rate: str) -> list[Node]:
+    if Decimal(tax) == 0:
+        return []
+    return [{"amount": money(tax), "taxLine": {"title": "VAT", "rate": float(rate)}}]
+
+
 def agreement(
     n: int, reason: str, happened_at: datetime, sales: list[Node] | None = None
 ) -> Node:
@@ -106,7 +152,7 @@ def fulfillment(
     }
 
 
-def address() -> Node:
+def address(country: str = "FI") -> Node:
     return {
         "firstName": CUSTOMER_FIRST_NAME,
         "lastName": CUSTOMER_LAST_NAME,
@@ -116,7 +162,7 @@ def address() -> Node:
         "city": "Testville",
         "zip": "00000",
         "provinceCode": None,
-        "countryCodeV2": "FI",
+        "countryCodeV2": country,
     }
 
 
@@ -130,11 +176,26 @@ def order_node(
     agreements: list[Node] | None = None,
     transactions: list[Node] | None = None,
     fulfillments: list[Node] | None = None,
+    country: str = "FI",
+    tax_id: str | None = None,
+    guest: bool = False,
 ) -> Node:
     """An order as intake reads it; agreements hold their sales as plain lists.
 
     Without `agreements` the order has one order agreement at `created_at`.
+    A `guest` order has no customer.
     """
+    customer: Node | None = (
+        None
+        if guest
+        else {
+            "id": "gid://shopify/Customer/1",
+            "firstName": CUSTOMER_FIRST_NAME,
+            "lastName": CUSTOMER_LAST_NAME,
+            "email": CUSTOMER_EMAIL,
+            "taxSettings": {"taxId": tax_id},
+        }
+    )
     return {
         "id": order_gid(n),
         "legacyResourceId": str(n),
@@ -145,15 +206,9 @@ def order_node(
         "cancelReason": None if cancelled_at is None else "CUSTOMER",
         "tags": list(tags),
         "email": CUSTOMER_EMAIL,
-        "customer": {
-            "id": "gid://shopify/Customer/1",
-            "firstName": CUSTOMER_FIRST_NAME,
-            "lastName": CUSTOMER_LAST_NAME,
-            "email": CUSTOMER_EMAIL,
-            "taxSettings": {"taxId": None},
-        },
-        "billingAddress": address(),
-        "shippingAddress": address(),
+        "customer": customer,
+        "billingAddress": address(country),
+        "shippingAddress": address(country),
         "agreements": (
             [agreement(n, "ORDER", created_at)] if agreements is None else agreements
         ),

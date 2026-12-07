@@ -226,6 +226,13 @@ MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX order_records_order ON order_records (order_id);
     """,
+    """
+    -- A failed event the connector must not retry by itself: retrying could
+    -- write a second document. Nothing clears it yet: the operator's
+    -- order commands will.
+    ALTER TABLE order_events ADD COLUMN halted INTEGER NOT NULL DEFAULT 0
+        CHECK (halted IN (0, 1));
+    """,
 )
 
 # Every table holding rows of one order, keyed by `order_id`.

@@ -56,6 +56,7 @@ from shopify_erpnext_connector.problems import (
     open_problems,
     record_check,
     record_found,
+    resolve_delivered_notices,
 )
 from shopify_erpnext_connector.shopify import (
     ACCESS_DENIED,
@@ -96,7 +97,6 @@ CANCELLED_STATE = "CANCELLED"
 _FULFILLED = "SUCCESS"
 
 _SEARCH_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-_NOTICE_KINDS = (ProblemKind.PRE_CUTOVER_ORDER_EVENT, ProblemKind.MANUAL_ORDER_EVENT)
 
 _log = logging.getLogger(__name__)
 
@@ -321,7 +321,7 @@ def poll_orders(
     if orders is None or cutover is None:
         raise ValueError("order intake needs an [orders] section and a cutover")
     dry = settings.mode is OrderMode.DRY_RUN
-    _resolve_delivered_notices(connection, now)
+    resolve_delivered_notices(connection, now)
     read_ids: list[str] = []
     attempted: set[str] = set()
     readable: set[str] = set()
@@ -716,7 +716,7 @@ def _record_order(
                 len(tagged),
             ),
         )
-        _append_record(
+        append_record(
             connection,
             read.order_id,
             now,
@@ -735,7 +735,7 @@ def _record_order(
                 "UPDATE order_events SET status = ? WHERE order_id = ?",
                 (EventStatus.SKIPPED.value, read.order_id),
             )
-            _append_record(
+            append_record(
                 connection,
                 read.order_id,
                 now,
@@ -796,7 +796,7 @@ def _record_order(
         )
         if not dry:
             record_found(connection, [_notice(kind, read, manual)], now)
-        _append_record(
+        append_record(
             connection,
             read.order_id,
             now,
@@ -875,7 +875,7 @@ def _store_payload(
     )
 
 
-def _append_record(
+def append_record(
     connection: sqlite3.Connection,
     order_id: str,
     now: datetime,
@@ -887,17 +887,6 @@ def _append_record(
         " VALUES (?, ?, ?, ?)",
         (order_id, utc_timestamp(now), action, json.dumps(detail, sort_keys=True)),
     )
-
-
-def _resolve_delivered_notices(connection: sqlite3.Connection, now: datetime) -> None:
-    for kind in _NOTICE_KINDS:
-        delivered = {
-            p.subject
-            for p in open_problems(connection)
-            if p.kind == kind and not p.email_pending
-        }
-        if delivered:
-            record_check(connection, kind, [], now, checked=delivered)
 
 
 def _check_erpnext_first(

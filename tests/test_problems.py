@@ -17,7 +17,9 @@ from shopify_erpnext_connector.problems import (
     record_check,
     record_communication,
     record_delivered,
+    record_found,
     record_send_attempt,
+    resolve_delivered_notices,
     show_command,
     unsent_emails,
 )
@@ -394,3 +396,38 @@ def test_open_problems_are_counted_by_kind_with_every_kind_present(
     counts = count_open_problems(store)
 
     assert counts == {kind: 0 for kind in ProblemKind} | {ProblemKind.UNBOUND_SKU: 2}
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        ProblemKind.MANUAL_ORDER_EVENT,
+        ProblemKind.ORDER_VAT_ID,
+        ProblemKind.ORDER_PAYMENT_FAILED,
+    ],
+)
+def test_a_notice_resolves_once_its_email_is_delivered(
+    store: sqlite3.Connection, kind: ProblemKind
+) -> None:
+    sent = Problem(kind, "1001", {"Order": "#1001"})
+    unsent = Problem(kind, "1002", {"Order": "#1002"})
+    record_found(store, [sent, unsent], NOW)
+    stored = get_problem(store, kind, "1001")
+    assert stored is not None
+    record_delivered(store, stored)
+
+    resolve_delivered_notices(store, LATER)
+
+    assert [p.subject for p in open_problems(store)] == ["1002"]
+
+
+def test_a_failed_order_event_is_no_notice(store: sqlite3.Connection) -> None:
+    kind = ProblemKind.ORDER_EVENT_FAILED
+    record_found(store, [Problem(kind, "1001", {"Order": "#1001"})], NOW)
+    stored = get_problem(store, kind, "1001")
+    assert stored is not None
+    record_delivered(store, stored)
+
+    resolve_delivered_notices(store, LATER)
+
+    assert [p.subject for p in open_problems(store)] == ["1001"]
