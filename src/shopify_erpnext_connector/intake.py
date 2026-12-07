@@ -716,7 +716,7 @@ def _record_order(
                 len(tagged),
             ),
         )
-        _append_record(
+        append_record(
             connection,
             read.order_id,
             now,
@@ -735,7 +735,7 @@ def _record_order(
                 "UPDATE order_events SET status = ? WHERE order_id = ?",
                 (EventStatus.SKIPPED.value, read.order_id),
             )
-            _append_record(
+            append_record(
                 connection,
                 read.order_id,
                 now,
@@ -796,7 +796,7 @@ def _record_order(
         )
         if not dry:
             record_found(connection, [_notice(kind, read, manual)], now)
-        _append_record(
+        append_record(
             connection,
             read.order_id,
             now,
@@ -875,7 +875,7 @@ def _store_payload(
     )
 
 
-def _append_record(
+def append_record(
     connection: sqlite3.Connection,
     order_id: str,
     now: datetime,

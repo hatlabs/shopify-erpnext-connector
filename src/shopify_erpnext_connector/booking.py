@@ -8,17 +8,67 @@ destination country's VAT account, shipping as an Actual row on the shipping
 income account. A draft whose ERPNext-computed totals differ from Shopify's
 by a cent is not submitted.
 
-This half builds documents from Shopify's data without I/O.
+Building the documents from Shopify's data is kept apart from the I/O
+that looks up and writes them. Every write is keyed (`insert_once`), so a
+placement that fails halfway resumes where it stopped. Problems and the
+per-order record hold identifiers and amounts; ERPNext's own refusal texts,
+which can name customers, go to the purged order messages.
 """
 
+import json
+import logging
 import re
+import sqlite3
 import unicodedata
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, tzinfo
 from decimal import Decimal, InvalidOperation
+from enum import Enum
+from http import HTTPStatus
 
-from shopify_erpnext_connector.config import EU_MEMBER_STATES, OrdersConfig
-from shopify_erpnext_connector.erpnext import Document, TotalsCheck
+from shopify_erpnext_connector.bindings import load_bindings
+from shopify_erpnext_connector.config import EU_MEMBER_STATES, Config, OrdersConfig
+from shopify_erpnext_connector.erpnext import (
+    CONNECTOR_KEY_FIELD,
+    Document,
+    ErpNextClient,
+    ErpNextDuplicateKeyError,
+    ErpNextError,
+    ErpNextHTTPError,
+    ErpNextKeyCancelledError,
+    ErpNextKeyNotStoredError,
+    ErpNextOutcomeUnknownError,
+    FrappeErrorDetail,
+    HeldDraft,
+    TotalsCheck,
+)
+from shopify_erpnext_connector.intake import (
+    ORDER_REASON,
+    Classification,
+    EventStatus,
+    Source,
+    StoredEvent,
+    StoredOrder,
+    Stream,
+    append_record,
+    order_events,
+    stored_order,
+)
+from shopify_erpnext_connector.problems import (
+    Problem,
+    ProblemKind,
+    record_check,
+    record_found,
+)
+from shopify_erpnext_connector.store import (
+    OrderMode,
+    OrderSettings,
+    transaction,
+    utc_timestamp,
+)
+
+_log = logging.getLogger(__name__)
 
 # Frappe's length of a Data field, such as names and address lines.
 FRAPPE_DATA_LENGTH = 140
@@ -632,3 +682,657 @@ def _vat_id(value: object) -> str | None:
     ):
         return None
     return candidate
+
+
+# Applying the ledger's events in ERPNext.
+
+
+@dataclass(frozen=True)
+class BookingPass:
+    """The orders whose event failed in this pass, and those that moved on
+    without a failure."""
+
+    failed: tuple[str, ...] = ()
+    progressed: tuple[str, ...] = ()
+
+
+class _Outcome(Enum):
+    APPLIED = "applied"
+    FAILED = "failed"
+    # Nothing to do yet: before the settle time, or an unknown write outcome.
+    WAITING = "waiting"
+
+
+@dataclass(frozen=True)
+class _Done:
+    """An applied event: its record entry and what it found or wrote."""
+
+    action: str
+    detail: Mapping[str, object]
+    sales_order: str | None = None
+    sales_invoice: str | None = None
+    notices: tuple[Problem, ...] = ()
+
+
+_OPEN = (EventStatus.PENDING, EventStatus.FAILED)
+_SALE_KINDS = ("SALE", "CAPTURE")
+_PAYMENT_KINDS = ("SALE", "CAPTURE", "AUTHORIZATION")
+_VOID = "VOID"
+_SUCCESS = "SUCCESS"
+_FAILED_STATES = ("FAILURE", "ERROR")
+# Errors after which a retry could write a second document.
+_HALTS = (ErpNextKeyNotStoredError, ErpNextKeyCancelledError, ErpNextDuplicateKeyError)
+# An Address's identity first, then the fields that say where it is.
+_ADDRESS_FIELDS = (
+    "name",
+    "address_line1",
+    "address_line2",
+    "city",
+    "pincode",
+    "country",
+)
+# Frappe's docstatus of a cancelled document.
+_CANCELLED = 2
+_SET_VALUE = "frappe.client.set_value"
+
+
+def book_orders(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    config: Config,
+    settings: OrderSettings,
+    now: datetime,
+    zone: tzinfo,
+    due: Callable[[str], bool],
+) -> BookingPass:
+    """Apply the pending accounting events of connector-owned orders.
+
+    `due` says whether an order may be tried now; the caller backs off the
+    orders that failed. In dry-run nothing is written to ERPNext: what would
+    be booked is recorded, and a blocked event is recorded once and not
+    retried. ERPNext transport errors and server errors on reads raise,
+    ending the pass; a refused write fails only its event.
+    """
+    orders = config.orders
+    if orders is None or settings.mode is OrderMode.OFF:
+        raise ValueError("booking needs an [orders] section and orders not off")
+    booking = _Booking(
+        connection,
+        erpnext,
+        orders,
+        config.warehouse,
+        now,
+        zone,
+        dry=settings.mode is OrderMode.DRY_RUN,
+    )
+    failed: list[str] = []
+    progressed: list[str] = []
+    for order in booking.open_orders():
+        if not due(order.order_id):
+            continue
+        outcome = booking.book(order)
+        if outcome is _Outcome.FAILED:
+            failed.append(order.order_id)
+        elif outcome is _Outcome.APPLIED:
+            progressed.append(order.order_id)
+    return BookingPass(tuple(failed), tuple(progressed))
+
+
+class _Booking:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        erpnext: ErpNextClient,
+        orders: OrdersConfig,
+        warehouse: str,
+        now: datetime,
+        zone: tzinfo,
+        *,
+        dry: bool,
+    ) -> None:
+        self._connection = connection
+        self._erpnext = erpnext
+        self._orders = orders
+        self._warehouse = warehouse
+        self._now = now
+        self._zone = zone
+        self._dry = dry
+        self._bound = {b.variant_id: b.item_code for b in load_bindings(connection)}
+        self._countries: dict[str, str | None] = {}
+        # The document the current write is for, named in a refusal.
+        self._doing = ""
+
+    def open_orders(self) -> list[StoredOrder]:
+        """Connector-owned orders with accounting events to apply.
+
+        An order with a halted event waits for the operator; in dry-run so
+        does one with a failed event.
+        """
+        stuck = "halted = 1 OR status = 'failed'" if self._dry else "halted = 1"
+        rows = self._connection.execute(
+            "SELECT order_id FROM orders o WHERE classification = ?"
+            " AND dry_run = ? AND EXISTS (SELECT 1 FROM order_events e"
+            "  WHERE e.order_id = o.order_id AND stream = ? AND status IN (?, ?))"
+            " AND NOT EXISTS (SELECT 1 FROM order_events e"
+            f"  WHERE e.order_id = o.order_id AND ({stuck}))"
+            " ORDER BY created_at, order_id",
+            (
+                Classification.CONNECTOR_OWNED.value,
+                int(self._dry),
+                Stream.ACCOUNTING.value,
+                *(status.value for status in _OPEN),
+            ),
+        ).fetchall()
+        found = [stored_order(self._connection, order_id) for (order_id,) in rows]
+        return [order for order in found if order is not None]
+
+    def book(self, order: StoredOrder) -> _Outcome:
+        """Apply the order's open accounting events: its placement first, since
+        a payment can be timed before the order it pays."""
+        events = [
+            e
+            for e in order_events(self._connection, order.order_id)
+            if e.stream is Stream.ACCOUNTING
+        ]
+        placement = next(
+            (
+                e
+                for e in events
+                if e.source is Source.AGREEMENT and e.kind == ORDER_REASON
+            ),
+            None,
+        )
+        if placement is None:
+            return _Outcome.WAITING
+        if placement.status in _OPEN:
+            if self._now < order.created_at + self._orders.settle_time:
+                return _Outcome.WAITING
+            outcome = self._apply(order, placement, self._place)
+            if outcome is not _Outcome.APPLIED:
+                return outcome
+        for event in events:
+            if event.source is Source.TRANSACTION and event.status in _OPEN:
+                outcome = self._apply(order, event, self._pay)
+                if outcome is not _Outcome.APPLIED:
+                    return outcome
+        return _Outcome.APPLIED
+
+    def _apply(
+        self,
+        order: StoredOrder,
+        event: StoredEvent,
+        action: Callable[[StoredOrder, StoredEvent], _Done],
+    ) -> _Outcome:
+        self._doing = ""
+        try:
+            done = action(order, event)
+        except BookingBlocked as blocked:
+            self._fail(order, event, blocked.reasons)
+            return _Outcome.FAILED
+        except _HALTS as error:
+            reason = f"{error}; the connector stopped and will not retry"
+            self._fail(order, event, [reason], halt=True)
+            return _Outcome.FAILED
+        except ErpNextOutcomeUnknownError:
+            _log.warning(
+                "order %s: %s outcome unknown, left to the next pass",
+                order.order_id,
+                self._doing,
+            )
+            return _Outcome.WAITING
+        except ErpNextHTTPError as error:
+            if error.status >= HTTPStatus.INTERNAL_SERVER_ERROR:
+                raise
+            refused = error.detail.exc_type if error.detail is not None else None
+            what = " ".join(str(part) for part in (error.status, refused) if part)
+            reason = f"ERPNext refused the {self._doing or 'request'} ({what})"
+            self._fail(order, event, [reason], detail=error.detail)
+            return _Outcome.FAILED
+        self._done(order, event, done)
+        return _Outcome.APPLIED
+
+    def _place(self, order: StoredOrder, event: StoredEvent) -> _Done:
+        payload = self._payload(order.order_id)
+        buyer = read_buyer(payload)
+        sales = event.data.get("sales")
+        if not isinstance(sales, list):
+            raise BookingBlocked(["Shopify's agreement has an unexpected shape"])
+        codes = product_item_codes(sales, self._bound)
+        placement = plan_placement(
+            order.order_id,
+            order.name,
+            sales,
+            buyer,
+            self._bound,
+            self._sales_items(codes),
+            self._orders,
+        )
+        detail: dict[str, object] = {
+            "event": event.key,
+            "totals": placement.totals.as_record(),
+            "lines": [
+                [line.item_code, line.qty, str(line.rate)] for line in placement.lines
+            ],
+        }
+        if buyer.truncated:
+            detail["truncated"] = list(buyer.truncated)
+        if placement.vat_notice is not None:
+            detail["flagged"] = placement.vat_notice
+        if self._dry:
+            return _Done("would book", detail)
+        so_key = f"{event.key}:sales-order"
+        self._refuse_other_sales_orders(order, so_key)
+        parties = self._parties(placement, event)
+        date = self._date(event.occurred_at)
+        sales_order = self._submit(
+            "Sales Order",
+            so_key,
+            sales_order_body(placement, parties, date, self._orders, self._warehouse),
+            totals_match(placement.totals),
+            placement.totals,
+        )
+        self._doing = "Sales Order"
+        rows = self._erpnext.get_doc("Sales Order", sales_order).get("items")
+        invoice = self._submit(
+            "Sales Invoice",
+            f"{event.key}:sales-invoice",
+            sales_invoice_body(
+                placement,
+                parties,
+                date,
+                self._orders,
+                sales_order,
+                _row_names(rows, len(placement.lines)),
+            ),
+            totals_match(placement.totals),
+            placement.totals,
+        )
+        notices: tuple[Problem, ...] = ()
+        if placement.vat_notice is not None:
+            details = {
+                "Order": order.name,
+                "Country": buyer.destination or "",
+                "Reason": placement.vat_notice,
+            }
+            notices = (Problem(ProblemKind.ORDER_VAT_ID, order.order_id, details),)
+        detail |= {"sales order": sales_order, "sales invoice": invoice}
+        return _Done("booked", detail, sales_order, invoice, notices)
+
+    def _pay(self, order: StoredOrder, event: StoredEvent) -> _Done:
+        kind, status = event.kind, event.state
+        detail: dict[str, object] = {"event": event.key}
+        if status in _FAILED_STATES or (kind == _VOID and status == _SUCCESS):
+            flagged = kind in _PAYMENT_KINDS or kind == _VOID
+            notice = Problem(
+                ProblemKind.ORDER_PAYMENT_FAILED,
+                event.key,
+                {
+                    "Order": order.name,
+                    "Order ID": order.order_id,
+                    "Payment": event.describe(),
+                },
+            )
+            detail["outcome"] = "flagged" if flagged else "no document"
+            return _Done("noted", detail, notices=(notice,) if flagged else ())
+        if status != _SUCCESS or kind not in _SALE_KINDS:
+            detail["outcome"] = (
+                "waits for the payment's final state"
+                if status != _SUCCESS
+                else "no document"
+            )
+            return _Done("noted", detail)
+        money = event.data.get("amountSet")
+        shop = money.get("shopMoney") if isinstance(money, dict) else None
+        amount = parse_amount(shop.get("amount") if isinstance(shop, dict) else None)
+        if amount == 0:
+            return _Done("noted", detail | {"outcome": "no document: zero amount"})
+        gateway = event.data.get("gateway")
+        account = self._orders.payment_accounts.get(str(gateway))
+        if account is None:
+            raise BookingBlocked(
+                [f"Payment gateway {gateway} has no account in the configuration"]
+            )
+        detail |= {"amount": str(amount), "gateway": str(gateway)}
+        if self._dry:
+            return _Done("would pay", detail)
+        invoice = self._sales_invoice(order.order_id)
+        if invoice is None:
+            raise BookingBlocked(["The order has no Sales Invoice to pay"])
+        self._doing = "Sales Invoice"
+        found = self._erpnext.get_doc("Sales Invoice", invoice)
+        customer = found.get("customer")
+        if not isinstance(customer, str):
+            raise ErpNextError("Sales Invoice without a customer")
+        outstanding = cents(found.get("outstanding_amount")) or Decimal(0)
+        body = payment_entry_body(
+            customer=customer,
+            amount=amount,
+            allocated=max(Decimal(0), min(amount, outstanding)),
+            account=account,
+            invoice=invoice,
+            reference=event.source_id.rpartition("/")[2],
+            posting_date=self._date(event.occurred_at),
+            orders=self._orders,
+        )
+        expected = Totals(Decimal(0), Decimal(0), amount)
+        payment = self._submit(
+            "Payment Entry",
+            f"{event.key}:payment-entry",
+            body,
+            paid_amount_matches(amount),
+            expected,
+            field="paid_amount",
+        )
+        return _Done("paid", detail | {"payment entry": payment})
+
+    def _submit(
+        self,
+        doctype: str,
+        key: str,
+        body: Document,
+        check: TotalsCheck,
+        expected: Totals,
+        *,
+        field: str = _GRAND_TOTAL,
+    ) -> str:
+        """Insert and submit the keyed document; its name.
+
+        A draft whose totals differ from Shopify's stays unsubmitted and
+        blocks the event.
+        """
+        self._doing = doctype
+        result = self._erpnext.insert_and_submit(doctype, key, body, check)
+        name = result.document.get("name")
+        if not isinstance(name, str):
+            raise ErpNextError(f"{doctype} document without a name")
+        if isinstance(result, HeldDraft):
+            computed = cents(result.document.get(field))
+            raise BookingBlocked(
+                [
+                    f"The {doctype} draft {name} has totals other than Shopify's"
+                    f" ({field} {computed}, Shopify {expected.grand_total})"
+                ]
+            )
+        return name
+
+    def _parties(self, placement: Placement, event: StoredEvent) -> Parties:
+        buyer = placement.buyer
+        if buyer.customer_id is None:
+            return Parties(self._orders.default_customer, None, None, buyer.vat_id)
+        customer = self._customer(buyer, event)
+        self._doing = "Address"
+        existing = self._erpnext.get_list(
+            "Address",
+            fields=list(_ADDRESS_FIELDS),
+            filters=[
+                ("Dynamic Link", "link_doctype", "=", "Customer"),
+                ("Dynamic Link", "link_name", "=", customer),
+            ],
+        )
+        billing = self._address(
+            buyer.billing, "Billing", customer, existing, f"{event.key}:billing-address"
+        )
+        if (
+            buyer.shipping is not None
+            and buyer.billing is not None
+            and buyer.shipping.same_place(buyer.billing)
+        ):
+            shipping = billing
+        else:
+            shipping = self._address(
+                buyer.shipping,
+                "Shipping",
+                customer,
+                existing,
+                f"{event.key}:shipping-address",
+            )
+        return Parties(customer, billing, shipping, buyer.vat_id)
+
+    def _customer(self, buyer: Buyer, event: StoredEvent) -> str:
+        """The Customer carrying the buyer's Shopify ID, created if none does.
+
+        A returning customer is not changed, except that a VAT ID is set
+        where the Customer has none.
+        """
+        self._doing = "Customer"
+        rows = self._erpnext.get_list(
+            "Customer",
+            fields=["name", "tax_id"],
+            filters=[("shopify_customer_id", "=", buyer.customer_id or "")],
+        )
+        if len(rows) > 1:
+            raise BookingBlocked(
+                [
+                    f"{len(rows)} ERPNext Customers carry Shopify customer"
+                    f" {buyer.customer_id}"
+                ]
+            )
+        if rows:
+            name = _text(rows[0].get("name"), "Customer")
+            if buyer.vat_id is not None and not rows[0].get("tax_id"):
+                self._erpnext.call_method(
+                    _SET_VALUE,
+                    {
+                        "doctype": "Customer",
+                        "name": name,
+                        "fieldname": "tax_id",
+                        "value": buyer.vat_id,
+                    },
+                )
+            return name
+        doc = self._erpnext.insert_once(
+            "Customer", f"{event.key}:customer", customer_body(buyer, self._orders)
+        )
+        return _text(doc.get("name"), "Customer")
+
+    def _address(
+        self,
+        address: Address | None,
+        address_type: str,
+        customer: str,
+        existing: Sequence[Document],
+        key: str,
+    ) -> str | None:
+        """The Customer's Address for the place, created if it has none.
+
+        An address without a street or city is not written.
+        """
+        if address is None or not address.line1 or not address.city:
+            return None
+        country = self._country(address.country_code)
+        for row in existing:
+            place = tuple(str(row.get(f) or "") for f in _ADDRESS_FIELDS[1:])
+            wanted = (
+                address.line1,
+                address.line2,
+                address.city,
+                address.pincode,
+                country,
+            )
+            if place == wanted:
+                return _text(row.get("name"), "Address")
+        self._doing = "Address"
+        doc = self._erpnext.insert_once(
+            "Address", key, address_body(address, address_type, customer, country)
+        )
+        return _text(doc.get("name"), "Address")
+
+    def _country(self, code: str) -> str:
+        if code not in self._countries:
+            self._doing = "Country"
+            rows = self._erpnext.get_list(
+                "Country", fields=["name"], filters=[("code", "=", code.lower())]
+            )
+            name = rows[0].get("name") if len(rows) == 1 else None
+            self._countries[code] = name if isinstance(name, str) else None
+        found = self._countries[code]
+        if found is None:
+            raise BookingBlocked([f"ERPNext has no Country with code {code}"])
+        return found
+
+    def _sales_items(self, codes: Sequence[str]) -> set[str]:
+        if not codes:
+            return set()
+        self._doing = "Item"
+        rows = self._erpnext.get_list(
+            "Item",
+            fields=["item_code", "is_sales_item", "disabled"],
+            filters=[("item_code", "in", list(codes))],
+        )
+        return {
+            str(row.get("item_code"))
+            for row in rows
+            if row.get("is_sales_item") and not row.get("disabled")
+        }
+
+    def _refuse_other_sales_orders(self, order: StoredOrder, key: str) -> None:
+        """Block the order if a Sales Order not the connector's carries it:
+        one made by hand or by the old connector, or kept after a rollback."""
+        self._doing = "Sales Order"
+        rows = self._erpnext.get_list(
+            "Sales Order",
+            fields=["name", CONNECTOR_KEY_FIELD],
+            filters=[
+                ("shopify_order_id", "=", order.order_id),
+                ("docstatus", "!=", _CANCELLED),
+            ],
+        )
+        others = [str(r.get("name")) for r in rows if r.get(CONNECTOR_KEY_FIELD) != key]
+        if others:
+            raise BookingBlocked(
+                [f"Sales Order {', '.join(others)} already carries this Shopify order"]
+            )
+
+    def _payload(self, order_id: str) -> Mapping[str, object]:
+        row = self._connection.execute(
+            "SELECT payload FROM order_payloads WHERE order_id = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (order_id,),
+        ).fetchone()
+        if row is None:
+            raise BookingBlocked(["The order's Shopify data is no longer stored"])
+        payload = json.loads(row[0])
+        if not isinstance(payload, dict):
+            raise BookingBlocked(["The order's Shopify data has an unexpected shape"])
+        return payload
+
+    def _sales_invoice(self, order_id: str) -> str | None:
+        row = self._connection.execute(
+            "SELECT sales_invoice FROM orders WHERE order_id = ?", (order_id,)
+        ).fetchone()
+        return None if row is None else row[0]
+
+    def _date(self, moment: datetime) -> str:
+        return moment.astimezone(self._zone).date().isoformat()
+
+    def _fail(
+        self,
+        order: StoredOrder,
+        event: StoredEvent,
+        reasons: Sequence[str],
+        *,
+        halt: bool = False,
+        detail: FrappeErrorDetail | None = None,
+    ) -> None:
+        action = "would block" if self._dry else "failed"
+        with transaction(self._connection):
+            _set_status(self._connection, event, EventStatus.FAILED, halted=halt)
+            if event.status is not EventStatus.FAILED:
+                append_record(
+                    self._connection,
+                    order.order_id,
+                    self._now,
+                    action,
+                    {"event": event.key, "reasons": list(reasons), "halted": halt},
+                )
+            message = _message(detail)
+            if message is not None:
+                self._connection.execute(
+                    "INSERT INTO order_messages (order_id, source_id, state,"
+                    " recorded_at, message) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        order.order_id,
+                        event.source_id,
+                        event.state,
+                        utc_timestamp(self._now),
+                        message,
+                    ),
+                )
+            if not self._dry:
+                problem = Problem(
+                    ProblemKind.ORDER_EVENT_FAILED,
+                    order.order_id,
+                    {
+                        "Order": order.name,
+                        "Event": event.describe(),
+                        "Reason": "; ".join(reasons),
+                    },
+                )
+                record_found(self._connection, [problem], self._now)
+        _log.warning("order %s: %s %s", order.order_id, event.key, "; ".join(reasons))
+
+    def _done(self, order: StoredOrder, event: StoredEvent, done: _Done) -> None:
+        with transaction(self._connection):
+            _set_status(self._connection, event, EventStatus.APPLIED, halted=False)
+            append_record(
+                self._connection, order.order_id, self._now, done.action, done.detail
+            )
+            if done.sales_order is not None:
+                self._connection.execute(
+                    "UPDATE orders SET sales_order = ?, sales_invoice = ?"
+                    " WHERE order_id = ?",
+                    (done.sales_order, done.sales_invoice, order.order_id),
+                )
+            if not self._dry:
+                record_found(self._connection, done.notices, self._now)
+        failed = self._connection.execute(
+            "SELECT 1 FROM order_events WHERE order_id = ? AND status = ?",
+            (order.order_id, EventStatus.FAILED.value),
+        ).fetchone()
+        if failed is None:
+            record_check(
+                self._connection,
+                ProblemKind.ORDER_EVENT_FAILED,
+                [],
+                self._now,
+                checked={order.order_id},
+            )
+
+
+def _set_status(
+    connection: sqlite3.Connection,
+    event: StoredEvent,
+    status: EventStatus,
+    *,
+    halted: bool,
+) -> None:
+    connection.execute(
+        "UPDATE order_events SET status = ?, halted = ?"
+        " WHERE source_id = ? AND state = ?",
+        (status.value, int(halted), event.source_id, event.state),
+    )
+
+
+def _row_names(rows: object, count: int) -> list[str]:
+    """The names of a document's child rows in their order."""
+    if not isinstance(rows, list) or len(rows) != count:
+        raise ErpNextError("Sales Order rows do not match the order's lines")
+    ordered = sorted(
+        (row for row in rows if isinstance(row, dict)),
+        key=lambda row: row.get("idx") if isinstance(row.get("idx"), int) else 0,
+    )
+    return [_text(row.get("name"), "Sales Order Item") for row in ordered]
+
+
+def _text(value: object, doctype: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ErpNextError(f"{doctype} document without a name")
+    return value
+
+
+def _message(detail: FrappeErrorDetail | None) -> str | None:
+    """ERPNext's own texts of a refusal, which can name customers."""
+    if detail is None:
+        return None
+    kept = [text for text in (detail.exception, detail.server_messages) if text]
+    return "\n".join(kept) or None

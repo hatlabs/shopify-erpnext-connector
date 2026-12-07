@@ -1,26 +1,37 @@
-from datetime import UTC, datetime
+from collections.abc import Collection, Iterator
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
-from helpers import make_orders_config
+from erpnext_documents import TIME_ZONE, FakeDocuments
+from helpers import ERPNEXT_URL, SHOP_DOMAIN, make_config, make_orders_config
 from order_fixtures import (
     CUSTOMER_FIRST_NAME,
     CUSTOMER_LAST_NAME,
+    FakeOrderShop,
     Node,
+    agreement,
     order_node,
     other_sale,
     product_sale,
     shipping_sale,
     taxed_sale,
+    transaction,
 )
 
 from shopify_erpnext_connector.booking import (
     FRAPPE_DATA_LENGTH,
     BookingBlocked,
+    BookingPass,
     Parties,
     Placement,
     TaxRow,
     Totals,
+    book_orders,
     plan_placement,
     read_buyer,
     sales_invoice_body,
@@ -28,11 +39,34 @@ from shopify_erpnext_connector.booking import (
     split_rate,
     totals_match,
 )
+from shopify_erpnext_connector.config import Config
+from shopify_erpnext_connector.erpnext import Document, ErpNextClient, ErpNextHTTPError
+from shopify_erpnext_connector.intake import (
+    EventStatus,
+    order_events,
+    order_record,
+    poll_orders,
+)
+from shopify_erpnext_connector.problems import (
+    ProblemKind,
+    StoredProblem,
+    open_problems,
+)
+from shopify_erpnext_connector.shopify import ShopifyClient
+from shopify_erpnext_connector.store import (
+    OrderMode,
+    open_store,
+    order_settings,
+    set_order_mode,
+)
+from shopify_erpnext_connector.store import transaction as store_transaction
 
 CREATED = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
 ORDERS = make_orders_config()
 WAREHOUSE = "Stores - TEST"
 POSTING_DATE = "2026-12-01"
+SECOND = timedelta(seconds=1)
+MINUTE = timedelta(minutes=1)
 
 
 def item(n: int) -> str:
@@ -342,3 +376,609 @@ def test_totals_must_equal_shopifys_to_the_cent(
     computed[field] = value
 
     assert totals_match(plan(DOMESTIC).totals)(computed) is matches
+
+
+# Booking in ERPNext
+
+
+CUTOVER = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+SETTLED = CREATED + ORDERS.settle_time
+HELSINKI = ZoneInfo(TIME_ZONE)
+ORDER_ID = "1001"
+
+
+class World:
+    """Order intake and booking against fakes of Shopify and ERPNext."""
+
+    def __init__(self, path: Path, mode: OrderMode = OrderMode.ON) -> None:
+        self.store = open_store(path)
+        self.config: Config = replace(make_config(), orders=ORDERS)
+        self.shop = FakeOrderShop()
+        self.erpnext = FakeDocuments()
+        self.shopify_client = ShopifyClient(
+            self.config,
+            httpx.Client(
+                base_url=f"https://{SHOP_DOMAIN}",
+                transport=httpx.MockTransport(self.shop),
+            ),
+            sleep=lambda _: None,
+        )
+        self.erpnext_client = ErpNextClient(
+            self.config,
+            httpx.Client(
+                base_url=ERPNEXT_URL, transport=httpx.MockTransport(self.erpnext)
+            ),
+            sleep=lambda _: None,
+        )
+        with store_transaction(self.store):
+            set_order_mode(self.store, mode, CUTOVER)
+
+    def bind(self, n: int, *, is_sales_item: int = 1) -> None:
+        self.store.execute(
+            "INSERT INTO bindings (variant_id, inventory_item_id, item_code,"
+            " bound_at) VALUES (?, ?, ?, ?)",
+            (variant(n), f"gid://shopify/InventoryItem/{n}", item(n), "x"),
+        )
+        self.erpnext.add_item(item(n), is_sales_item=is_sales_item)
+
+    def place(
+        self,
+        n: int,
+        sales: list[Node],
+        *,
+        transactions: list[Node] | None = None,
+        country: str = "FI",
+        tax_id: str | None = None,
+        guest: bool = False,
+    ) -> None:
+        """An order placed at CREATED whose placement holds `sales`."""
+        self.shop.add(
+            order_node(
+                n,
+                created_at=CREATED,
+                agreements=[agreement(n, "ORDER", CREATED, sales)],
+                transactions=transactions,
+                country=country,
+                tax_id=tax_id,
+                guest=guest,
+            )
+        )
+
+    def run(
+        self, now: datetime = SETTLED, due: Collection[str] | None = None
+    ) -> BookingPass:
+        poll_orders(
+            self.store,
+            self.shopify_client,
+            self.erpnext_client,
+            self.config,
+            order_settings(self.store),
+            now,
+        )
+        return book_orders(
+            self.store,
+            self.erpnext_client,
+            self.config,
+            order_settings(self.store),
+            now,
+            HELSINKI,
+            lambda order_id: due is None or order_id in due,
+        )
+
+    def statuses(self, order_id: str = ORDER_ID) -> dict[str, EventStatus]:
+        return {e.key: e.status for e in order_events(self.store, order_id)}
+
+    def open_of(self, kind: ProblemKind) -> list[StoredProblem]:
+        return [p for p in open_problems(self.store) if p.kind == kind]
+
+    def actions(self, order_id: str = ORDER_ID) -> list[str]:
+        return [entry.action for entry in order_record(self.store, order_id)]
+
+    def booked(self, order_id: str = ORDER_ID) -> tuple[str | None, str | None]:
+        return self.store.execute(
+            "SELECT sales_order, sales_invoice FROM orders WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Iterator[World]:
+    world = World(tmp_path / "connector.sqlite3")
+    yield world
+    world.store.close()
+
+
+def sale_event(n: int, at: datetime = CREATED, amount: str = "46.00") -> Node:
+    node = transaction(n, "SALE", "SUCCESS", at, amount)
+    node["gateway"] = "shopify_payments"
+    return node
+
+
+def totals_of(doc: Document) -> tuple[object, object, object]:
+    return (doc["net_total"], doc["total_taxes_and_charges"], doc["grand_total"])
+
+
+def test_a_placement_books_customer_address_sales_order_and_invoice(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+
+    result = world.run()
+
+    assert result == BookingPass(failed=(), progressed=(ORDER_ID,))
+    (customer,) = world.erpnext.of("Customer")
+    assert customer["customer_name"] == f"{CUSTOMER_FIRST_NAME} {CUSTOMER_LAST_NAME}"
+    assert customer["shopify_customer_id"] == "1"
+    # Billing and shipping are the same place: one Address.
+    (address,) = world.erpnext.of("Address")
+    assert address["country"] == "Finland"
+    (order,) = world.erpnext.submitted("Sales Order")
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    assert totals_of(order) == totals_of(invoice) == (28.69, 17.31, 46.0)
+    assert order["customer"] == invoice["customer"] == customer["name"]
+    assert order["customer_address"] == order["shipping_address_name"]
+    assert order["transaction_date"] == invoice["posting_date"] == "2026-12-01"
+    assert [i["so_detail"] for i in _items(invoice)] == [
+        i["name"] for i in _items(order)
+    ]
+    assert world.booked() == (order["name"], invoice["name"])
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert world.actions() == ["classified", "booked"]
+    detail = order_record(world.store, ORDER_ID)[-1].detail
+    assert detail["totals"] == {
+        "net_total": "28.69",
+        "total_taxes_and_charges": "17.31",
+        "grand_total": "46.00",
+    }
+    assert world.open_of(ProblemKind.ORDER_VAT_ID) == []
+
+
+def test_nothing_is_written_before_the_settle_time(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+
+    world.run(SETTLED - SECOND)
+
+    assert world.erpnext.writes == []
+    assert set(world.statuses().values()) == {EventStatus.PENDING}
+
+
+def test_the_posting_date_is_the_events_date_in_erpnexts_time_zone(
+    world: World,
+) -> None:
+    world.bind(1)
+    late = datetime(2026, 12, 1, 22, 30, tzinfo=UTC)
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=late,
+            agreements=[agreement(1001, "ORDER", late, DOMESTIC)],
+            transactions=[sale_event(1, late)],
+        )
+    )
+
+    world.run(late + ORDERS.settle_time)
+
+    (order,) = world.erpnext.of("Sales Order")
+    (payment,) = world.erpnext.of("Payment Entry")
+    assert order["transaction_date"] == payment["posting_date"] == "2026-12-02"
+
+
+def test_a_successful_sale_pays_the_invoice(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, transactions=[sale_event(1)])
+
+    world.run()
+
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    (payment,) = world.erpnext.submitted("Payment Entry")
+    assert payment["party"] == invoice["customer"]
+    assert payment["paid_to"] == "Shopify Payments - EX"
+    assert payment["paid_amount"] == 46.0
+    assert payment["references"] == [
+        {
+            "reference_doctype": "Sales Invoice",
+            "reference_name": invoice["name"],
+            "allocated_amount": 46.0,
+        }
+    ]
+    assert invoice["status"] == "Paid"
+    assert world.actions() == ["classified", "booked", "paid"]
+
+
+def test_a_payment_timed_before_its_order_waits_for_the_invoice(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, transactions=[sale_event(1, CREATED - 43 * SECOND)])
+
+    world.run()
+
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    assert invoice["status"] == "Paid"
+
+
+def test_an_authorized_order_is_unpaid_until_the_capture(world: World) -> None:
+    world.bind(1)
+    authorization = transaction(1, "AUTHORIZATION", "SUCCESS", CREATED, "46.00")
+    world.place(1001, DOMESTIC, transactions=[authorization])
+    world.run()
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    assert invoice["status"] == "Unpaid"
+    assert world.erpnext.of("Payment Entry") == []
+
+    capture = transaction(2, "CAPTURE", "SUCCESS", CREATED + MINUTE, "46.00")
+    capture["gateway"] = "paypal"
+    world.shop.update(1001, SETTLED + MINUTE, transactions=[authorization, capture])
+    world.run(SETTLED + 2 * MINUTE)
+
+    (payment,) = world.erpnext.submitted("Payment Entry")
+    assert payment["paid_to"] == "PayPal - EX"
+    assert world.erpnext.doc("Sales Invoice", invoice["name"])["status"] == "Paid"
+
+
+def test_a_pending_payment_waits_for_its_final_state(world: World) -> None:
+    world.bind(1)
+    pending = sale_event(1)
+    pending["status"] = "PENDING"
+    world.place(1001, DOMESTIC, transactions=[pending])
+
+    world.run()
+
+    assert world.erpnext.of("Payment Entry") == []
+    assert world.open_of(ProblemKind.ORDER_PAYMENT_FAILED) == []
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+
+
+@pytest.mark.parametrize(
+    ("kind", "status"), [("SALE", "FAILURE"), ("SALE", "ERROR"), ("VOID", "SUCCESS")]
+)
+def test_a_failed_or_voided_payment_is_flagged(
+    world: World, kind: str, status: str
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, transactions=[transaction(1, kind, status, CREATED)])
+
+    world.run()
+
+    assert world.erpnext.of("Payment Entry") == []
+    (notice,) = world.open_of(ProblemKind.ORDER_PAYMENT_FAILED)
+    assert notice.subject == f"gid://shopify/OrderTransaction/1#{status}"
+    assert notice.details["Order"] == "#1001"
+
+
+def test_a_gateway_without_an_account_fails_the_payment(world: World) -> None:
+    world.bind(1)
+    payment = sale_event(1)
+    payment["gateway"] = "gift_card"
+    world.place(1001, DOMESTIC, transactions=[payment])
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    assert len(world.erpnext.submitted("Sales Invoice")) == 1
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Reason"] == (
+        "Payment gateway gift_card has no account in the configuration"
+    )
+
+
+def test_a_zero_total_order_is_booked_without_payment_or_vat_flag(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(
+        1001,
+        [product_sale(1, 1, "0.00")],
+        country="DE",
+        transactions=[sale_event(1, amount="0.00")],
+    )
+
+    world.run()
+
+    assert len(world.erpnext.submitted("Sales Invoice")) == 1
+    assert world.erpnext.of("Payment Entry") == []
+    assert world.open_of(ProblemKind.ORDER_VAT_ID) == []
+
+
+def test_an_eu_b2b_vat_id_reaches_customer_sales_order_and_invoice(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, [product_sale(1, 1, "10.00")], country="DE", tax_id="DE123456789")
+
+    world.run()
+
+    (customer,) = world.erpnext.of("Customer")
+    (order,) = world.erpnext.of("Sales Order")
+    (invoice,) = world.erpnext.of("Sales Invoice")
+    assert customer["tax_id"] == order["tax_id"] == invoice["tax_id"] == "DE123456789"
+    assert world.open_of(ProblemKind.ORDER_VAT_ID) == []
+
+
+def test_a_zero_vat_eu_order_without_a_vat_id_is_flagged_and_booked(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, [product_sale(1, 1, "10.00")], country="DE")
+
+    world.run()
+
+    assert len(world.erpnext.submitted("Sales Invoice")) == 1
+    (notice,) = world.open_of(ProblemKind.ORDER_VAT_ID)
+    assert notice.subject == ORDER_ID
+    assert notice.details["Reason"] == "The order has no VAT ID"
+
+
+def test_a_returning_customer_keeps_the_customer_and_address(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.place(1002, DOMESTIC)
+
+    world.run()
+
+    assert len(world.erpnext.of("Customer")) == 1
+    assert len(world.erpnext.of("Address")) == 1
+    orders = world.erpnext.submitted("Sales Order")
+    assert {o["customer"] for o in orders} == {"CUST-0001"}
+
+
+def test_a_returning_customer_gets_a_new_address_only_if_it_differs(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.run()
+    node = order_node(
+        1002,
+        created_at=CREATED,
+        agreements=[agreement(1002, "ORDER", CREATED, DOMESTIC)],
+    )
+    shipping = node["shippingAddress"]
+    assert isinstance(shipping, dict)
+    shipping["address1"] = "2 Other Street"
+    world.shop.add(node)
+
+    world.run(SETTLED + MINUTE)
+
+    billing, moved = world.erpnext.of("Address")
+    (second,) = [
+        o for o in world.erpnext.of("Sales Order") if o["shopify_order_id"] == "1002"
+    ]
+    assert second["customer_address"] == billing["name"]
+    assert second["shipping_address_name"] == moved["name"]
+    assert moved["address_type"] == "Shipping"
+
+
+def test_a_returning_customers_vat_id_is_set_only_when_empty(world: World) -> None:
+    world.bind(1)
+    world.place(1001, [product_sale(1, 1, "10.00")], country="DE")
+    world.place(1002, [product_sale(1, 1, "10.00")], country="DE", tax_id="DE123456789")
+
+    world.run()
+
+    (customer,) = world.erpnext.of("Customer")
+    assert customer["tax_id"] == "DE123456789"
+    assert len(world.erpnext.set_values) == 1
+
+
+def test_a_guest_order_is_booked_on_the_default_customer(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, guest=True)
+
+    world.run()
+
+    assert world.erpnext.of("Customer") == []
+    assert world.erpnext.of("Address") == []
+    (order,) = world.erpnext.submitted("Sales Order")
+    assert order["customer"] == ORDERS.default_customer
+
+
+def test_truncated_text_is_recorded_by_field(world: World) -> None:
+    world.bind(1)
+    node = order_node(
+        1001,
+        created_at=CREATED,
+        agreements=[agreement(1001, "ORDER", CREATED, DOMESTIC)],
+    )
+    customer = node["customer"]
+    assert isinstance(customer, dict)
+    customer["lastName"] = "Example" * 30
+    world.shop.add(node)
+
+    world.run()
+
+    (stored,) = world.erpnext.of("Customer")
+    customer_name = stored["customer_name"]
+    assert isinstance(customer_name, str)
+    assert len(customer_name) == FRAPPE_DATA_LENGTH
+    detail = order_record(world.store, ORDER_ID)[-1].detail
+    assert detail["truncated"] == ["customer name"]
+
+
+def test_an_unbound_sku_blocks_the_order_and_its_payments_wait(
+    world: World,
+) -> None:
+    world.place(1001, DOMESTIC, transactions=[sale_event(1)])
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    assert world.erpnext.writes == []
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.subject == ORDER_ID
+    assert problem.details["Reason"] == (
+        "SKU TEST-ITEM-001 is not bound to an ERPNext Item"
+    )
+    assert sorted(world.statuses().values()) == [
+        EventStatus.FAILED,
+        EventStatus.PENDING,
+    ]
+
+
+def test_a_blocked_order_is_booked_once_its_sku_is_bound(world: World) -> None:
+    world.place(1001, DOMESTIC, transactions=[sale_event(1)])
+    world.run()
+
+    world.bind(1)
+    result = world.run(SETTLED + MINUTE)
+
+    assert result.progressed == (ORDER_ID,)
+    assert len(world.erpnext.submitted("Payment Entry")) == 1
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert world.actions() == ["classified", "failed", "booked", "paid"]
+
+
+def test_a_failed_order_waits_while_it_is_not_due(world: World) -> None:
+    world.place(1001, DOMESTIC)
+    world.run()
+    world.bind(1)
+
+    result = world.run(SETTLED + MINUTE, due=())
+
+    assert result == BookingPass(failed=(), progressed=())
+    assert world.erpnext.writes == []
+
+
+def test_a_refused_order_fails_alone(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.place(1002, DOMESTIC)
+    world.erpnext.refusals["Sales Order"] = 1
+
+    result = world.run()
+
+    assert result == BookingPass(failed=(ORDER_ID,), progressed=("1002",))
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Reason"] == (
+        "ERPNext refused the Sales Order (417 ValidationError)"
+    )
+    (order,) = world.erpnext.submitted("Sales Order")
+    assert order["shopify_order_id"] == "1002"
+    messages = world.store.execute("SELECT order_id FROM order_messages").fetchall()
+    assert messages == [(ORDER_ID,)]
+
+
+def test_totals_a_cent_off_submit_nothing(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.drift = Decimal("0.01")
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    (draft,) = world.erpnext.of("Sales Order")
+    assert draft["docstatus"] == 0
+    assert world.erpnext.of("Sales Invoice") == []
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Reason"] == (
+        "The Sales Order draft SO-0001 has totals other than Shopify's"
+        " (grand_total 46.01, Shopify 46.00)"
+    )
+
+
+def test_a_sales_order_already_made_for_the_order_blocks_it(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.docs["Sales Order"] = [
+        {"name": "SAL-ORD-OLD", "shopify_order_id": ORDER_ID, "docstatus": 1}
+    ]
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Reason"] == (
+        "Sales Order SAL-ORD-OLD already carries this Shopify order"
+    )
+    assert world.erpnext.of("Customer") == []
+
+
+def test_an_insert_stored_without_its_key_halts_the_order(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.drops_key.add("Sales Order")
+
+    first = world.run()
+    second = world.run(SETTLED + MINUTE)
+
+    assert first.failed == (ORDER_ID,)
+    assert second == BookingPass(failed=(), progressed=())
+    assert len(world.erpnext.of("Sales Order")) == 1
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert "will not retry" in problem.details["Reason"]
+
+
+def test_an_unknown_outcome_is_left_to_the_next_pass(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.lost["Sales Order"] = 1
+
+    first = world.run()
+
+    assert first == BookingPass(failed=(), progressed=())
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert set(world.statuses().values()) == {EventStatus.PENDING}
+
+    world.run(SETTLED + MINUTE)
+
+    assert len(world.erpnext.submitted("Sales Invoice")) == 1
+
+
+def test_a_server_error_on_a_read_ends_the_booking_pass(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.run(SETTLED - SECOND)
+
+    def down(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={})
+
+    erpnext = ErpNextClient(
+        world.config,
+        httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(down)),
+        sleep=lambda _: None,
+    )
+    settings = order_settings(world.store)
+    with pytest.raises(ErpNextHTTPError):
+        book_orders(
+            world.store, erpnext, world.config, settings, SETTLED, HELSINKI, bool
+        )
+    assert set(world.statuses().values()) == {EventStatus.PENDING}
+
+
+def test_dry_run_books_nothing_and_records_what_it_would(tmp_path: Path) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC, transactions=[sale_event(1)])
+
+    world.run()
+
+    assert world.erpnext.writes == []
+    assert world.actions() == ["classified", "would book", "would pay"]
+    record = order_record(world.store, ORDER_ID)
+    assert record[1].detail["totals"] == {
+        "net_total": "28.69",
+        "total_taxes_and_charges": "17.31",
+        "grand_total": "46.00",
+    }
+    assert record[2].detail["amount"] == "46.00"
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    world.store.close()
+
+
+def test_dry_run_records_a_block_without_a_problem(tmp_path: Path) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.place(1001, DOMESTIC)
+
+    world.run()
+    world.run(SETTLED + MINUTE)
+
+    assert world.actions() == ["classified", "would block"]
+    assert open_problems(world.store) == []
+    world.store.close()
+
+
+def _items(doc: Document) -> list[Document]:
+    rows = doc["items"]
+    assert isinstance(rows, list)
+    return rows
