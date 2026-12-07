@@ -27,6 +27,7 @@ from shopify_erpnext_connector import worker as worker_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
 from shopify_erpnext_connector.backup import KEEP_BACKUPS, backup_directory
 from shopify_erpnext_connector.bindings import bound_item_code
+from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
 from shopify_erpnext_connector.config import ApiConfig, Config, Secret
 from shopify_erpnext_connector.decisions import (
     Decision,
@@ -2393,6 +2394,29 @@ def test_an_order_that_hit_a_server_error_waits_out_its_backoff(
 
     world.worker.run_pass(NOW + SETTLE + POLL)
     assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    world.store.close()
+
+
+def test_an_order_without_answers_is_reported_after_a_run_of_them(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.lost["Sales Order"] = UNANSWERED_ALERT_AFTER
+    passes = range(UNANSWERED_ALERT_AFTER)
+    tries = [NOW + SETTLE + i * MAX_RETRY_BACKOFF for i in passes]
+
+    for at in tries[:-1]:
+        world.worker.run_pass(at)
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    # Backed off: the next try is not due yet.
+    world.worker.run_pass(tries[-2] + SECOND)
+
+    world.worker.run_pass(tries[-1])
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
+    assert world.erpnext.documents.lost["Sales Order"] == 0
     world.store.close()
 
 

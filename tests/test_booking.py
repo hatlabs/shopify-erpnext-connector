@@ -28,6 +28,7 @@ from shopify_erpnext_connector.booking import (
     ADDRESS_TITLE_LENGTH,
     CUSTOMER_NAME_LENGTH,
     FRAPPE_DATA_LENGTH,
+    UNANSWERED_ALERT_AFTER,
     BookingBlocked,
     BookingPass,
     Parties,
@@ -474,7 +475,10 @@ class World:
         )
 
     def run(
-        self, now: datetime = SETTLED, due: Collection[str] | None = None
+        self,
+        now: datetime = SETTLED,
+        due: Collection[str] | None = None,
+        unanswered: int = 0,
     ) -> BookingPass:
         poll_orders(
             self.store,
@@ -492,6 +496,7 @@ class World:
             now,
             HELSINKI,
             lambda order_id: due is None or order_id in due,
+            lambda _order_id: unanswered,
         )
 
     def statuses(self, order_id: str = ORDER_ID) -> dict[str, EventStatus]:
@@ -960,13 +965,37 @@ def test_an_unknown_outcome_is_left_to_the_next_pass(world: World) -> None:
 
     first = world.run()
 
-    assert first == BookingPass(failed=(), progressed=())
+    assert first == BookingPass(unsettled=(ORDER_ID,))
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
     assert set(world.statuses().values()) == {EventStatus.PENDING}
 
     world.run(SETTLED + MINUTE)
 
     assert len(world.erpnext.submitted("Sales Invoice")) == 1
+
+
+def test_an_outcome_unknown_too_often_is_reported_and_retried(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.place(1002, DOMESTIC)
+    world.erpnext.lost["Sales Order"] = 1
+
+    result = world.run(unanswered=UNANSWERED_ALERT_AFTER - 1)
+
+    assert result == BookingPass(progressed=("1002",), unsettled=(ORDER_ID,))
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Reason"] == (
+        f"ERPNext gave no answer for the Sales Order {UNANSWERED_ALERT_AFTER}"
+        " times in a row, so the outcome stays unknown; the connector keeps trying"
+    )
+    assert set(world.statuses().values()) == {EventStatus.PENDING}
+
+    world.run(SETTLED + MINUTE)
+
+    assert len(world.erpnext.submitted("Sales Invoice")) == 2
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
 
 
 def test_an_unexpected_answer_fails_only_its_order(world: World) -> None:
@@ -1003,7 +1032,14 @@ def test_a_server_error_ends_the_booking_pass_and_keeps_its_result(
     )
     settings = order_settings(world.store)
     result = book_orders(
-        world.store, erpnext, world.config, settings, SETTLED, HELSINKI, bool
+        world.store,
+        erpnext,
+        world.config,
+        settings,
+        SETTLED,
+        HELSINKI,
+        bool,
+        lambda _order_id: 0,
     )
 
     assert result == BookingPass(

@@ -212,6 +212,8 @@ class PassResult(StrEnum):
 class _Backoff:
     failures: int
     retry_at: datetime
+    # An order's passes in a row without an ERPNext answer.
+    unanswered: int = 0
 
 
 # Requested work is due to whichever pass comes next. That pass may have read
@@ -570,10 +572,17 @@ class Worker:
             now,
             self._time_zone,
             lambda order_id: self._order_due(order_id, now),
+            self._order_unanswered,
         )
-        for order_id in (*result.failed, *result.unsettled):
+        for order_id in result.failed:
             self._order_backoff[order_id] = self._next_backoff(
                 self._order_backoff.get(order_id), now
+            )
+        for order_id in result.unsettled:
+            previous = self._order_backoff.get(order_id)
+            self._order_backoff[order_id] = replace(
+                self._next_backoff(previous, now),
+                unanswered=self._order_unanswered(order_id) + 1,
             )
         for order_id in result.progressed:
             self._order_backoff.pop(order_id, None)
@@ -581,6 +590,10 @@ class Worker:
     def _order_due(self, order_id: str, now: datetime) -> bool:
         backoff = self._order_backoff.get(order_id)
         return backoff is None or backoff.retry_at <= now
+
+    def _order_unanswered(self, order_id: str) -> int:
+        backoff = self._order_backoff.get(order_id)
+        return 0 if backoff is None else backoff.unanswered
 
     def _due(self, item_code: str, now: datetime) -> bool:
         backoff = self._backoff.get(item_code)

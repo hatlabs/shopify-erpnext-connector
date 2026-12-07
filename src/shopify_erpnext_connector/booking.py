@@ -97,6 +97,10 @@ _UNSUPPORTED_LINES = {
     "DUTY": "The order carries a duty",
 }
 
+# Passes in a row without an ERPNext answer for an order (an unknown write
+# outcome, a server or transport error) after which the operator is told.
+UNANSWERED_ALERT_AFTER = 8
+
 # The ERPNext totals checked against Shopify's before a draft is submitted.
 _NET_TOTAL = "net_total"
 _TAXES_TOTAL = "total_taxes_and_charges"
@@ -726,8 +730,10 @@ class BookingPass:
 class _Outcome(Enum):
     APPLIED = "applied"
     FAILED = "failed"
-    # Nothing to do yet: before the settle time, or an unknown write outcome.
+    # Nothing to do yet: before the settle time.
     WAITING = "waiting"
+    # A write's outcome is unknown; later orders go on.
+    UNSETTLED = "unsettled"
     # A server or transport error, which later orders would hit too.
     ENDED = "ended"
 
@@ -773,15 +779,18 @@ def book_orders(
     now: datetime,
     zone: tzinfo,
     due: Callable[[str], bool],
+    unanswered: Callable[[str], int],
 ) -> BookingPass:
     """Apply the pending accounting events of connector-owned orders.
 
     `due` says whether an order may be tried now; the caller backs off the
-    orders that failed. In dry-run nothing is written to ERPNext: what would
-    be booked is recorded, and a blocked event is recorded once and not
-    retried. A refused write or an unexpected answer fails only its event;
-    an ERPNext transport or server error ends the pass, leaving its event
-    pending.
+    orders that failed or got no answer. `unanswered` says for how many
+    passes in a row ERPNext gave an order no answer; at
+    `UNANSWERED_ALERT_AFTER` the operator is told, and the order is still
+    retried. In dry-run nothing is written to ERPNext: what would be booked
+    is recorded, and a blocked event is recorded once and not retried. A
+    refused write or an unexpected answer fails only its event; an ERPNext
+    transport or server error ends the pass, leaving its event pending.
     """
     orders = config.orders
     if orders is None or settings.mode is OrderMode.OFF:
@@ -793,6 +802,7 @@ def book_orders(
         config.warehouse,
         now,
         zone,
+        unanswered,
         dry=settings.mode is OrderMode.DRY_RUN,
     )
     failed: list[str] = []
@@ -806,6 +816,8 @@ def book_orders(
             failed.append(order.order_id)
         elif outcome is _Outcome.APPLIED:
             progressed.append(order.order_id)
+        elif outcome is _Outcome.UNSETTLED:
+            unsettled.append(order.order_id)
         elif outcome is _Outcome.ENDED:
             unsettled.append(order.order_id)
             return BookingPass(tuple(failed), tuple(progressed), tuple(unsettled), True)
@@ -821,6 +833,7 @@ class _Booking:
         warehouse: str,
         now: datetime,
         zone: tzinfo,
+        unanswered: Callable[[str], int],
         *,
         dry: bool,
     ) -> None:
@@ -831,6 +844,7 @@ class _Booking:
         self._now = now
         self._zone = zone
         self._dry = dry
+        self._unanswered = unanswered
         self._bound = {b.variant_id: b.item_code for b in load_bindings(connection)}
         self._countries: dict[str, str | None] = {}
         # The document the current write is for, named in a refusal.
@@ -909,21 +923,22 @@ class _Booking:
             return _Outcome.FAILED
         except ErpNextOutcomeUnknownError:
             _log.warning(
-                "order %s: %s outcome unknown, left to the next pass",
+                "order %s: %s outcome unknown, left to a later pass",
                 order.order_id,
                 self._doing,
             )
-            return _Outcome.WAITING
+            self._report_unanswered(order, event)
+            return _Outcome.UNSETTLED
         except ErpNextHTTPError as error:
             if error.status >= HTTPStatus.INTERNAL_SERVER_ERROR:
-                return self._ended(order, error)
+                return self._ended(order, event, error)
             refused = error.detail.exc_type if error.detail is not None else None
             what = " ".join(str(part) for part in (error.status, refused) if part)
             reason = f"ERPNext refused the {self._doing or 'request'} ({what})"
             self._fail(order, event, [reason], detail=error.detail)
             return _Outcome.FAILED
         except ErpNextTransportError as error:
-            return self._ended(order, error)
+            return self._ended(order, event, error)
         except ErpNextError as error:
             reason = f"ERPNext answered the {self._doing or 'request'} unexpectedly"
             self._fail(order, event, [f"{reason} ({error})"])
@@ -931,14 +946,40 @@ class _Booking:
         self._done(order, event, done)
         return _Outcome.APPLIED
 
-    def _ended(self, order: StoredOrder, error: ErpNextError) -> _Outcome:
+    def _ended(
+        self, order: StoredOrder, event: StoredEvent, error: ErpNextError
+    ) -> _Outcome:
         _log.warning(
             "order %s: ERPNext failed on the %s, booking ends for this pass: %s",
             order.order_id,
             self._doing or "request",
             error,
         )
+        self._report_unanswered(order, event)
         return _Outcome.ENDED
+
+    def _report_unanswered(self, order: StoredOrder, event: StoredEvent) -> None:
+        """Tell the operator once the order's run of passes without an answer
+        reaches the bound. The event stays open: a later pass still settles it,
+        and its keyed writes do not book it twice."""
+        if self._dry or self._unanswered(order.order_id) + 1 != UNANSWERED_ALERT_AFTER:
+            return
+        reason = (
+            f"ERPNext gave no answer for the {self._doing or 'request'}"
+            f" {UNANSWERED_ALERT_AFTER} times in a row, so the outcome stays"
+            " unknown; the connector keeps trying"
+        )
+        with transaction(self._connection):
+            append_record(
+                self._connection,
+                order.order_id,
+                self._now,
+                "unanswered",
+                {"event": event.key, "reasons": [reason]},
+            )
+            record_found(
+                self._connection, [_problem(order, event, [reason])], self._now
+            )
 
     def _place(self, order: StoredOrder, event: StoredEvent) -> _Done:
         payload = self._payload(order.order_id)
@@ -1302,15 +1343,7 @@ class _Booking:
                     ),
                 )
             if not self._dry:
-                problem = Problem(
-                    ProblemKind.ORDER_EVENT_FAILED,
-                    order.order_id,
-                    {
-                        "Order": order.name,
-                        "Event": event.describe(),
-                        "Reason": "; ".join(reasons),
-                    },
-                )
+                problem = _problem(order, event, reasons)
                 record_found(self._connection, [problem], self._now)
         _log.warning("order %s: %s %s", order.order_id, event.key, "; ".join(reasons))
 
@@ -1340,6 +1373,14 @@ class _Booking:
                 self._now,
                 checked={order.order_id},
             )
+
+
+def _problem(order: StoredOrder, event: StoredEvent, reasons: Sequence[str]) -> Problem:
+    return Problem(
+        ProblemKind.ORDER_EVENT_FAILED,
+        order.order_id,
+        {"Order": order.name, "Event": event.describe(), "Reason": "; ".join(reasons)},
+    )
 
 
 def _set_status(
