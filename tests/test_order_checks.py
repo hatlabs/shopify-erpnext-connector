@@ -5,7 +5,11 @@ import pytest
 from helpers import ERPNEXT_URL, FakeErpNext, make_config, make_orders_config
 
 from shopify_erpnext_connector.config import OrdersConfig
-from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextHTTPError
+from shopify_erpnext_connector.erpnext import (
+    ErpNextClient,
+    ErpNextHTTPError,
+    ErpNextTransportError,
+)
 from shopify_erpnext_connector.order_checks import (
     CONNECTOR_KEY_FIELD,
     CUSTOM_FIELDS,
@@ -16,6 +20,8 @@ from shopify_erpnext_connector.order_checks import (
 ORDERS = make_orders_config()
 # Company, Cost Center, Customer Group, Customer, Account and Item.
 MASTER_DOCTYPES = 6
+# One metadata read per doctype carrying connector_key.
+KEYED_DOCTYPES = 7
 
 
 def check(erpnext: FakeErpNext, orders: OrdersConfig = ORDERS) -> None:
@@ -35,7 +41,9 @@ def test_complete_setup_passes_without_probing_fields_one_by_one() -> None:
 
     check(erpnext)
 
-    assert len(erpnext.requests) == len(CUSTOM_FIELDS) + MASTER_DOCTYPES
+    assert (
+        len(erpnext.requests) == len(CUSTOM_FIELDS) + KEYED_DOCTYPES + MASTER_DOCTYPES
+    )
 
 
 def test_custom_fields_cover_every_document_the_connector_writes() -> None:
@@ -123,6 +131,71 @@ def test_unreadable_doctype_is_named_without_probing_its_fields() -> None:
 
     assert "cannot read Journal Entry" in message
     assert "field" not in message
+
+
+def test_every_key_field_property_that_fails_is_named() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.key_field["Sales Order"]["unique"] = 0
+    erpnext.key_field["Address"]["no_copy"] = 0
+    erpnext.key_field["Customer"]["permlevel"] = 1
+    erpnext.key_field["Journal Entry"] = {}
+
+    message = refusal(erpnext)
+
+    assert f"{CONNECTOR_KEY_FIELD} on Sales Order is not unique" in message
+    assert f"{CONNECTOR_KEY_FIELD} on Address is not no_copy" in message
+    assert f"{CONNECTOR_KEY_FIELD} on Customer has permission level 1, not 0" in message
+    assert f"{CONNECTOR_KEY_FIELD} on Journal Entry is not unique" in message
+    assert f"{CONNECTOR_KEY_FIELD} on Journal Entry is not no_copy" in message
+    assert message.count("is not unique") == 2
+    assert message.count("is not no_copy") == 2
+    assert message.count("permission level") == 1
+
+
+def test_key_field_missing_only_from_the_metadata_is_named() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    # A list over a doctype without rows cannot tell a dropped field.
+    erpnext.unknown_field_status = None
+    erpnext.fields["Payment Entry"].remove(CONNECTOR_KEY_FIELD)
+
+    message = refusal(erpnext)
+
+    assert f"field {CONNECTOR_KEY_FIELD} on Payment Entry" in message
+    assert message.count("field ") == 1
+
+
+def test_unreadable_metadata_is_named() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.meta_status["Delivery Note"] = 403
+
+    assert "cannot read the metadata of Delivery Note" in refusal(erpnext)
+
+
+def test_server_error_reading_metadata_is_not_a_setup_refusal() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.meta_status["Delivery Note"] = 503
+
+    with pytest.raises(ErpNextHTTPError) as raised:
+        check(erpnext)
+
+    assert raised.value.status == 503
+
+
+def test_network_failure_reading_metadata_is_not_a_setup_refusal() -> None:
+    erpnext = FakeErpNext(ORDERS)
+
+    def unreachable_meta(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/method/"):
+            raise httpx.ConnectError("connection refused", request=request)
+        return erpnext(request)
+
+    http = httpx.Client(
+        base_url=ERPNEXT_URL, transport=httpx.MockTransport(unreachable_meta)
+    )
+    client = ErpNextClient(make_config(), http, sleep=lambda _seconds: None)
+
+    with pytest.raises(ErpNextTransportError):
+        check_order_setup(client, ORDERS)
 
 
 @pytest.mark.parametrize(

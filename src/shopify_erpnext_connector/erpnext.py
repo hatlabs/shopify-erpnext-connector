@@ -1,16 +1,25 @@
-"""ERPNext REST client: resource lists, single documents and whitelisted methods.
+"""ERPNext REST client: resource lists, single documents, whitelisted methods
+and documents written at most once by connector key.
 
-Reads are retried on network errors and 5xx up to a bound. Method calls write,
-and ERPNext can commit a write before answering 500, so they are retried only
-when the connection was never made. Logs and errors carry method, host, path
-and status only: no headers, query strings or bodies. Redirects are never
-followed, whatever the injected client's policy: a 3xx raises its status.
+Reads are retried on network errors and 5xx up to a bound. Writes are retried
+only when the connection was never made: ERPNext can commit a write before
+answering 500, or still be processing it when the client gives up. After such
+an unknown outcome a keyed insert or submit is looked up once by key; if the
+lookup does not show it done, it raises `ErpNextOutcomeUnknownError` and the
+write is left to a later call, which looks the key up before writing.
+A keyed write refused with 417 gets the same lookup: the unique index on the
+key refuses a write that lost the race to such a late commit.
+Logs and errors carry method, host, path and status only: no headers, query
+strings or bodies; Frappe's error texts travel in `ErpNextHTTPError.detail`.
+Redirects are never followed, whatever the injected client's policy: a 3xx
+raises its status.
 """
 
 import json
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from urllib.parse import quote
 
@@ -21,6 +30,19 @@ from shopify_erpnext_connector.pinning import describe, require_pinned
 from shopify_erpnext_connector.retry import MAX_ATTEMPTS, backoff_seconds
 
 UNLIMITED = 0  # Frappe's limit_page_length for "every row"; its default is 20
+
+# The custom field that marks a document as the connector's, and which one.
+CONNECTOR_KEY_FIELD = "connector_key"
+# Frappe's docstatus values.
+_DRAFT = 0
+_SUBMITTED = 1
+_CANCELLED = 2
+
+# Answers with the doctype's metadata, then its child tables', in `docs`.
+_GET_DOCTYPE = "frappe.desk.form.load.getdoctype"
+_UPDATE_SALES_ORDER_STATUS = (
+    "erpnext.selling.doctype.sales_order.sales_order.update_status"
+)
 
 _log = logging.getLogger(__name__)
 
@@ -40,12 +62,29 @@ class ErpNextTransportError(ErpNextError):
     """The request failed on the network, after any retries."""
 
 
+@dataclass(frozen=True)
+class FrappeErrorDetail:
+    """Frappe's own error texts from an error body, as sent.
+
+    They can name customers, so they never go into an exception's text or a
+    log line; `repr` shows only the exception type.
+    """
+
+    exc_type: str | None
+    exception: str | None = field(default=None, repr=False)
+    exc: str | None = field(default=None, repr=False)
+    server_messages: str | None = field(default=None, repr=False)
+
+
 class ErpNextHTTPError(ErpNextError):
     """ERPNext answered with an error status, after any retries."""
 
-    def __init__(self, message: str, status: int) -> None:
+    def __init__(
+        self, message: str, status: int, detail: FrappeErrorDetail | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.detail = detail
 
 
 class ErpNextPermissionError(ErpNextHTTPError):
@@ -54,6 +93,68 @@ class ErpNextPermissionError(ErpNextHTTPError):
 
 class ErpNextNotFoundError(ErpNextHTTPError):
     """404: no such document or method."""
+
+
+class ErpNextValidationError(ErpNextHTTPError):
+    """417: Frappe refused the request's data."""
+
+
+class ErpNextOutcomeUnknownError(ErpNextError):
+    """A keyed write's outcome is unknown and a lookup did not show it done.
+
+    ERPNext may still commit it, so it is not sent again in the same call: a
+    later call looks the key up first. The failure is the exception's cause.
+    """
+
+
+class ErpNextKeyNotStoredError(ErpNextError):
+    """ERPNext accepted a keyed insert but stored it without the key.
+
+    Stop and alert; never retry: no lookup finds the document, so each
+    retry inserts another. ERPNext drops a field the API user's role may not
+    write, as when the key field is above permission level 0.
+    """
+
+
+class ErpNextDuplicateKeyError(ErpNextError):
+    """More than one live document carries the same connector key.
+
+    The names stay out of the text: Customer and Address names are personal.
+    """
+
+    def __init__(self, doctype: str, names: Sequence[str]) -> None:
+        super().__init__(f"{len(names)} live {doctype} documents share a key")
+        self.names = tuple(names)
+
+
+class ErpNextKeyCancelledError(ErpNextError):
+    """Only cancelled documents carry the connector key, so none is inserted.
+
+    Whether to re-create the document under a new key is the caller's call.
+    The names stay out of the text: Customer and Address names are personal.
+    """
+
+    def __init__(self, doctype: str, names: Sequence[str]) -> None:
+        super().__init__(f"{len(names)} cancelled {doctype} documents hold a key")
+        self.names = tuple(names)
+
+
+@dataclass(frozen=True)
+class Submitted:
+    """The keyed document is submitted: just now or by an earlier attempt."""
+
+    document: Document
+
+
+@dataclass(frozen=True)
+class HeldDraft:
+    """The keyed draft failed the caller's totals check and was not submitted."""
+
+    document: Document
+
+
+# Compares a draft's ERPNext-computed totals with the caller's expected ones.
+TotalsCheck = Callable[[Document], bool]
 
 
 class ErpNextClient:
@@ -103,11 +204,176 @@ class ErpNextClient:
             raise _unexpected(request)
         return data
 
+    def get_meta(self, doctype: str) -> Document:
+        """The doctype's metadata as the desk loads it: its `fields` include
+        custom fields, with property setters applied.
+
+        Frappe checks no doctype permission here, only that the user is
+        logged in.
+        """
+        request = self._build(
+            "GET", f"/api/method/{_GET_DOCTYPE}", params={"doctype": doctype}
+        )
+        docs = self._send(request, idempotent=True).get("docs")
+        if not isinstance(docs, list) or not docs or not isinstance(docs[0], dict):
+            raise _unexpected(request)
+        return docs[0]
+
+    def find_by_key(self, doctype: str, key: str) -> Document | None:
+        """The live (draft or submitted) document carrying `key`, if any.
+
+        Cancelled documents are skipped, so None can mean the key is held
+        only by cancelled ones; `insert_once` refuses such a key. Returns
+        parent fields only, without child tables. Looked up by filter so that
+        no document name, which can be personal, is in a URL.
+        """
+        return _live(self._keyed(doctype, key), doctype)
+
+    def _keyed(self, doctype: str, key: str) -> list[Document]:
+        return self.get_list(
+            doctype, fields=["*"], filters=[(CONNECTOR_KEY_FIELD, "=", key)]
+        )
+
+    def insert_once(self, doctype: str, key: str, body: Document) -> Document:
+        """The live document carrying `key`, inserted as a draft if none exists.
+
+        A found document comes back as `find_by_key` gives it, parent fields
+        only; a new one as ERPNext answered the insert. The key and draft
+        status are set here, over anything in `body`. An insert whose outcome
+        is unknown and that a lookup does not find raises
+        `ErpNextOutcomeUnknownError` without being sent again.
+
+        Raises `ErpNextKeyCancelledError`, inserting nothing, if only
+        cancelled documents carry the key: the unique index would refuse the
+        insert. Raises `ErpNextKeyNotStoredError` if the document ERPNext
+        returns does not carry the key.
+        """
+        rows = self._keyed(doctype, key)
+        found = _live(rows, doctype)
+        if found is not None:
+            return found
+        if rows:
+            raise ErpNextKeyCancelledError(
+                doctype, [_name(row, doctype) for row in rows]
+            )
+        draft = {**body, CONNECTOR_KEY_FIELD: key, "docstatus": _DRAFT}
+        request = self._build("POST", f"/api/resource/{_segment(doctype)}", json=draft)
+        doc = self._write_once(request, doctype, key, "insert", _is_any)
+        if doc.get(CONNECTOR_KEY_FIELD) != key:
+            raise ErpNextKeyNotStoredError(
+                f"{doctype} insert did not store {CONNECTOR_KEY_FIELD}"
+            )
+        return doc
+
+    def insert_and_submit(
+        self, doctype: str, key: str, body: Document, totals_match: TotalsCheck
+    ) -> Submitted | HeldDraft:
+        """Insert and submit the document for `key`, each at most once.
+
+        A submitted document found by its key is returned as it is. A draft,
+        found or just inserted, is submitted only if `totals_match` accepts it;
+        otherwise it stays a draft and a later call checks it again. A write
+        whose outcome is unknown raises `ErpNextOutcomeUnknownError` unless a
+        lookup shows it done.
+        """
+        doc = self.insert_once(doctype, key, body)
+        if _docstatus(doc, doctype) == _SUBMITTED:
+            return Submitted(doc)
+        if not totals_match(doc):
+            return HeldDraft(doc)
+        return Submitted(self._submit(doctype, key, _name(doc, doctype)))
+
+    def _submit(self, doctype: str, key: str, name: str) -> Document:
+        # Saving a draft with docstatus 1 is Frappe's submit; sending only that
+        # field leaves the rest of the draft as ERPNext computed it.
+        request = self._build(
+            "PUT",
+            f"/api/resource/{_segment(doctype)}/{_segment(name)}",
+            json={"docstatus": _SUBMITTED},
+        )
+
+        def submitted(found: Document) -> bool:
+            return (
+                _name(found, doctype) == name
+                and _docstatus(found, doctype) == _SUBMITTED
+            )
+
+        return self._write_once(request, doctype, key, "submit", submitted)
+
+    def _write_once(
+        self,
+        request: httpx.Request,
+        doctype: str,
+        key: str,
+        action: str,
+        done: Callable[[Document], bool],
+    ) -> Document:
+        """Send a keyed write once; after an unknown outcome or a 417, the
+        document a lookup by key finds if `done` accepts it.
+
+        A 417 can be the unique index refusing a write that lost the race to
+        an earlier write of the same key, committed after its caller gave up;
+        a lookup that does not show the write done raises the 417. After an
+        unknown outcome it raises `ErpNextOutcomeUnknownError`, also when the
+        lookup fails. Two live documents found for the key raise
+        `ErpNextDuplicateKeyError`, the stronger finding.
+        """
+        try:
+            return self._document(request, doctype)
+        except ErpNextValidationError:
+            found = self._lookup_after_failure(doctype, key, action)
+            if found is not None and done(found):
+                return found
+            raise
+        except ErpNextError as error:
+            if not _ambiguous(error):
+                raise
+            found = self._lookup_after_failure(doctype, key, action)
+            if found is not None and done(found):
+                return found
+            _log.warning("%s %s outcome unknown, left to a later call", doctype, action)
+            raise ErpNextOutcomeUnknownError(
+                f"{doctype} {action} outcome unknown"
+            ) from error
+
+    def _lookup_after_failure(
+        self, doctype: str, key: str, action: str
+    ) -> Document | None:
+        """`find_by_key`, or None if the lookup fails: the failed write's own
+        error says more."""
+        try:
+            return self.find_by_key(doctype, key)
+        except ErpNextDuplicateKeyError:
+            raise
+        except ErpNextError as lookup_error:
+            _log.warning(
+                "%s lookup after a failed %s failed: %s",
+                doctype,
+                action,
+                type(lookup_error).__name__,
+            )
+            return None
+
+    def close_sales_order(self, name: str) -> None:
+        """Close the Sales Order, releasing its undelivered reservations.
+
+        Like any method call, not retried after an unknown outcome; the
+        caller re-reads the order's status before trying again.
+        """
+        self.call_method(_UPDATE_SALES_ORDER_STATUS, {"status": "Closed", "name": name})
+
     def call_method(self, method: str, data: Mapping[str, object]) -> object:
         request = self._build(
             "POST", f"/api/method/{_segment(method)}", json=dict(data)
         )
         return self._send(request, idempotent=False).get("message")
+
+    def _document(self, request: httpx.Request, doctype: str) -> Document:
+        data = self._send(request, idempotent=False).get("data")
+        if not isinstance(data, dict):
+            raise _unexpected(request)
+        _name(data, doctype)
+        return data
 
     def _build(
         self,
@@ -156,7 +422,7 @@ class ErpNextClient:
                 )
                 _log.warning("%s %d%s", where, status, ", retrying" if retry else "")
                 if not retry:
-                    raise _status_error(where, status)
+                    raise _status_error(where, response)
             self._sleep(backoff_seconds(attempt))
         raise AssertionError("unreachable: the last attempt returns or raises")
 
@@ -165,13 +431,73 @@ def _segment(value: str) -> str:
     return quote(value, safe="")
 
 
-def _status_error(where: str, status: int) -> ErpNextHTTPError:
+def _is_any(_doc: Document) -> bool:
+    return True
+
+
+def _live(rows: Sequence[Document], doctype: str) -> Document | None:
+    live = [row for row in rows if _docstatus(row, doctype) != _CANCELLED]
+    if len(live) > 1:
+        raise ErpNextDuplicateKeyError(doctype, [_name(row, doctype) for row in live])
+    return live[0] if live else None
+
+
+def _ambiguous(error: ErpNextError) -> bool:
+    """Whether a failed write may have committed: ERPNext can commit and then
+    answer 5xx, and a lost or timed-out answer says nothing either way."""
+    if isinstance(error, ErpNextTransportError):
+        return True
+    return (
+        isinstance(error, ErpNextHTTPError)
+        and error.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+    )
+
+
+def _name(doc: Document, doctype: str) -> str:
+    name = doc.get("name")
+    if not isinstance(name, str):
+        raise ErpNextError(f"{doctype} document without a name")
+    return name
+
+
+def _docstatus(doc: Document, doctype: str) -> int:
+    docstatus = doc.get("docstatus")
+    if not isinstance(docstatus, int):
+        raise ErpNextError(f"{doctype} document without a docstatus")
+    return docstatus
+
+
+def _status_error(where: str, response: httpx.Response) -> ErpNextHTTPError:
+    status = response.status_code
     message = f"{where} {status}"
+    detail = _error_detail(response)
     if status == HTTPStatus.FORBIDDEN:
-        return ErpNextPermissionError(message, status)
+        return ErpNextPermissionError(message, status, detail)
     if status == HTTPStatus.NOT_FOUND:
-        return ErpNextNotFoundError(message, status)
-    return ErpNextHTTPError(message, status)
+        return ErpNextNotFoundError(message, status, detail)
+    if status == HTTPStatus.EXPECTATION_FAILED:
+        return ErpNextValidationError(message, status, detail)
+    return ErpNextHTTPError(message, status, detail)
+
+
+def _error_detail(response: httpx.Response) -> FrappeErrorDetail | None:
+    try:
+        body: object = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+
+    def text(key: str) -> str | None:
+        value = body.get(key)
+        return value if isinstance(value, str) else None
+
+    return FrappeErrorDetail(
+        exc_type=text("exc_type"),
+        exception=text("exception"),
+        exc=text("exc"),
+        server_messages=text("_server_messages"),
+    )
 
 
 def _json_object(

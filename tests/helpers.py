@@ -24,6 +24,7 @@ from shopify_erpnext_connector.config import (
     Secrets,
     WorkerConfig,
 )
+from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD
 from shopify_erpnext_connector.order_checks import CUSTOM_FIELDS
 from shopify_erpnext_connector.worker import PassResult
 
@@ -145,6 +146,9 @@ class FakeErpNext:
     Like Frappe v16, a list asking for a field the user cannot read, or one
     the doctype lacks, is refused with `unknown_field_status` (403); with
     None the list answers and drops the field from its rows instead.
+    Its desk metadata lists each doctype's `fields`, with `connector_key`
+    carrying the properties in `key_field`; `meta_status` answers a
+    doctype's metadata with an error status instead.
     """
 
     def __init__(self, orders: OrdersConfig) -> None:
@@ -154,6 +158,12 @@ class FakeErpNext:
         }
         self.unreadable: set[str] = set()
         self.unknown_field_status: int | None = 403
+        self.key_field: dict[str, dict[str, int]] = {
+            doctype: {"unique": 1, "no_copy": 1, "permlevel": 0}
+            for doctype, fields in CUSTOM_FIELDS.items()
+            if CONNECTOR_KEY_FIELD in fields
+        }
+        self.meta_status: dict[str, int] = {}
         self.records: dict[str, dict[str, Row]] = {
             "Company": {company: {}},
             "Cost Center": {
@@ -193,6 +203,8 @@ class FakeErpNext:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.url.path.startswith("/api/method/"):
+            return self._meta(request)
         doctype = unquote(request.url.path.removeprefix("/api/resource/"))
         fields: list[str] = json.loads(request.url.params["fields"])
         filters: list[list[object]] = json.loads(request.url.params["filters"])
@@ -216,6 +228,21 @@ class FakeErpNext:
                 ]
             },
         )
+
+    def _meta(self, request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/api/method/frappe.desk.form.load.getdoctype"
+        doctype = request.url.params["doctype"]
+        if doctype in self.meta_status:
+            return httpx.Response(self.meta_status[doctype], json={})
+        fields = [
+            {
+                "fieldname": fieldname,
+                **(self.key_field[doctype] if fieldname == CONNECTOR_KEY_FIELD else {}),
+            }
+            for fieldname in sorted(self.fields[doctype])
+        ]
+        return httpx.Response(200, json={"docs": [{"name": doctype, "fields": fields}]})
 
 
 def _matches(name: str, condition: list[object]) -> bool:

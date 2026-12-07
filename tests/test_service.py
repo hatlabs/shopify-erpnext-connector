@@ -9,6 +9,7 @@ import httpx
 import pytest
 from helpers import LOCATION_ID, SHOP_DOMAIN, FakeErpNext, make_orders_config
 
+from shopify_erpnext_connector import erpnext as erpnext_module
 from shopify_erpnext_connector import service
 from shopify_erpnext_connector import shopify as shopify_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
@@ -527,6 +528,36 @@ def test_upstream_failure_at_the_order_setup_check_exits_unavailable(
     err = capsys.readouterr().err
     assert "404" in err
     assert "placeholder" not in err
+    assert runs == []
+
+
+def test_key_field_not_unique_refuses_naming_the_doctype(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    erpnext.key_field["Address"]["unique"] = 0
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    assert f"{CONNECTOR_KEY_FIELD} on Address is not unique" in capsys.readouterr().err
+    assert runs == []
+
+
+def test_erpnext_outage_reading_metadata_exits_unavailable(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    monkeypatch.setattr(erpnext_module, "backoff_seconds", lambda attempt: 0.0)
+    erpnext.meta_status["Sales Order"] = 503
+
+    assert serve_orders(shopify, erpnext) == os.EX_UNAVAILABLE
+
+    err = capsys.readouterr().err
+    assert "cannot check the order setup" in err
+    assert "503" in err
     assert runs == []
 
 
