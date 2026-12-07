@@ -1824,6 +1824,70 @@ def hold_sku_change(world: World, n: int, new_sku: int) -> None:
     assert world.open_of(ProblemKind.CHANGED_SKU) == [variant_id(n)]
 
 
+def reported_shopify_values(world: World) -> dict[str, int | None]:
+    """The report's Shopify value per variant, read through the API as the CLI does."""
+    server = api_server(world)
+    server.start()
+    try:
+        response = httpx.get(
+            f"http://127.0.0.1:{server.port}/report",
+            headers={
+                AUTH_HEADER: f"Bearer {OPERATOR_TOKEN}",
+                ENVIRONMENT_HEADER: world.config.environment,
+            },
+            timeout=2 * WAIT_SECONDS,
+        )
+    finally:
+        server.close()
+    assert response.status_code == 200
+    rows = response.json()["rows"]
+    return {row["variant_id"]: row["shopify_available"] for row in rows}
+
+
+def test_report_shows_shopify_after_the_push_and_the_read_value_otherwise(
+    world: World,
+) -> None:
+    world.bind(1, actual=30, available=27)
+    world.bind(2, actual=4, available=4)
+    world.bind(3, actual=5, available=2)
+    world.shopify.rejects[inventory_item_id(3)] = REJECTED_CODE
+
+    world.worker.run_pass(NOW)
+
+    assert world.shopify.available(1) == 30
+    assert reported_shopify_values(world) == {
+        variant_id(1): 30,
+        variant_id(2): 4,
+        variant_id(3): 2,
+    }
+
+
+def test_report_shows_the_last_read_value_after_a_stale_push(world: World) -> None:
+    world.bind(1, actual=3, available=10)
+
+    def sell_one() -> None:
+        current = world.shopify.available(1)
+        assert current is not None
+        world.shopify.set_available(1, current - 1)
+
+    world.shopify.on_mutation = sell_one
+
+    world.worker.run_pass(NOW)
+
+    assert decision(world, 1).action == "stale"
+    assert reported_shopify_values(world) == {variant_id(1): 9}
+
+
+def test_report_in_dry_run_shows_the_value_read_from_shopify(world: World) -> None:
+    set_dry_run(world.store, True)
+    world.bind(1, actual=30, available=27)
+
+    world.worker.run_pass(NOW)
+
+    assert world.shopify.mutations == []
+    assert reported_shopify_values(world) == {variant_id(1): 27}
+
+
 def test_an_accepted_sku_change_binds_the_variant_to_its_new_sku_next_pass(
     world: World,
 ) -> None:

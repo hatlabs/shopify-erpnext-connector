@@ -22,6 +22,9 @@ from shopify_erpnext_connector.availability import (
 from shopify_erpnext_connector.numeric import is_integer, is_number
 from shopify_erpnext_connector.store import transaction, utc_timestamp
 
+# The action of a decision whose value Shopify confirmed as pushed.
+PUSHED_ACTION = "pushed"
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -50,7 +53,11 @@ class DatedDecision:
 
 @dataclass(frozen=True)
 class ReportRow:
-    """One bound variant in the cutover dry-run comparison."""
+    """One bound variant in the cutover dry-run comparison.
+
+    `shopify_available` is Shopify's value after the pass: the pushed value
+    once Shopify confirmed the push, otherwise the value the pass read.
+    """
 
     variant_id: str
     item_code: str
@@ -109,12 +116,14 @@ def comparison_report(connection: sqlite3.Connection) -> list[ReportRow]:
     for variant_id, record in rows:
         decision = _decode(record)
         explanation = decision.explanation
+        computed = int(explanation[SELLABLE])
+        pushed = decision.action == PUSHED_ACTION
         report.append(
             ReportRow(
                 variant_id=variant_id,
                 item_code=decision.item_code,
-                shopify_available=decision.shopify_available,
-                computed=int(explanation[SELLABLE]),
+                shopify_available=computed if pushed else decision.shopify_available,
+                computed=computed,
                 old_formula=int(explanation[OLD_FORMULA]),
                 actual_qty=explanation[ACTUAL_QTY],
                 reserved_qty=explanation[RESERVED_QTY],
