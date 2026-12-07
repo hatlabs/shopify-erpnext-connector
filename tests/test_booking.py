@@ -907,6 +907,21 @@ def test_totals_a_cent_off_submit_nothing(world: World) -> None:
     )
 
 
+def test_a_held_draft_names_each_total_that_differs(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.shift = Decimal("0.01")
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Reason"] == (
+        "The Sales Order draft SO-0001 has totals other than Shopify's"
+        " (net_total 28.70, Shopify 28.69;"
+        " total_taxes_and_charges 17.30, Shopify 17.31)"
+    )
+
+
 def test_a_sales_order_already_made_for_the_order_blocks_it(world: World) -> None:
     world.bind(1)
     world.place(1001, DOMESTIC)

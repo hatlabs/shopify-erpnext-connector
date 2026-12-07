@@ -34,7 +34,8 @@ _VALIDATION_BODY = {"exc_type": "ValidationError", "_server_messages": "[]"}
 class FakeDocuments:
     """`refusals` answers the next inserts of a doctype with 417, `lost`
     answers them 500 without committing, and `drops_key` stores them
-    without the key. `drift` is added to computed grand totals."""
+    without the key. `drift` is added to computed grand totals; `shift`
+    moves an amount from computed taxes to the net total."""
 
     docs: dict[str, list[Document]] = field(default_factory=dict)
     items: dict[str, Document] = field(default_factory=dict)
@@ -50,6 +51,7 @@ class FakeDocuments:
     lost: dict[str, int] = field(default_factory=dict)
     drops_key: set[str] = field(default_factory=set)
     drift: Decimal = Decimal(0)
+    shift: Decimal = Decimal(0)
     set_values: list[Document] = field(default_factory=list)
     writes: list[tuple[str, str]] = field(default_factory=list)
 
@@ -145,8 +147,8 @@ class FakeDocuments:
             row["amount"] = float(amount)
             net += amount
         charged = sum((Decimal(str(t["tax_amount"])) for t in taxes), Decimal(0))
-        doc["net_total"] = float(net)
-        doc["total_taxes_and_charges"] = float(charged)
+        doc["net_total"] = float(net + self.shift)
+        doc["total_taxes_and_charges"] = float(charged - self.shift)
         doc["grand_total"] = float(net + charged + self.drift)
 
     def _update(self, doctype: str, name: object, update: Document) -> httpx.Response:

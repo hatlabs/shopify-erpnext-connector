@@ -178,12 +178,16 @@ class Totals:
     taxes: Decimal
     grand_total: Decimal
 
-    def as_record(self) -> dict[str, str]:
+    def fields(self) -> dict[str, Decimal]:
+        """The totals by the name of ERPNext's field."""
         return {
-            _NET_TOTAL: str(self.net_total),
-            _TAXES_TOTAL: str(self.taxes),
-            _GRAND_TOTAL: str(self.grand_total),
+            _NET_TOTAL: self.net_total,
+            _TAXES_TOTAL: self.taxes,
+            _GRAND_TOTAL: self.grand_total,
         }
+
+    def as_record(self) -> dict[str, str]:
+        return {field: str(value) for field, value in self.fields().items()}
 
 
 @dataclass(frozen=True)
@@ -512,23 +516,24 @@ def payment_entry_body(
 
 def totals_match(expected: Totals) -> TotalsCheck:
     """Whether a draft's computed totals equal Shopify's to the cent."""
-    wanted = {
-        _NET_TOTAL: expected.net_total,
-        _TAXES_TOTAL: expected.taxes,
-        _GRAND_TOTAL: expected.grand_total,
-    }
+    return _fields_match(expected.fields())
 
+
+def _fields_match(wanted: Mapping[str, Decimal]) -> TotalsCheck:
     def check(doc: Document) -> bool:
-        return all(cents(doc.get(field)) == value for field, value in wanted.items())
+        return not _differing(doc, wanted)
 
     return check
 
 
-def paid_amount_matches(amount: Decimal) -> TotalsCheck:
-    def check(doc: Document) -> bool:
-        return cents(doc.get("paid_amount")) == amount
-
-    return check
+def _differing(doc: Document, wanted: Mapping[str, Decimal]) -> list[str]:
+    """Each field whose value differs, with ERPNext's and Shopify's values."""
+    found = ((field, cents(doc.get(field)), value) for field, value in wanted.items())
+    return [
+        f"{field} {computed}, Shopify {value}"
+        for field, computed, value in found
+        if computed != value
+    ]
 
 
 def cents(value: object) -> Decimal | None:
@@ -946,8 +951,7 @@ class _Booking:
             "Sales Order",
             so_key,
             sales_order_body(placement, parties, date, self._orders, self._warehouse),
-            totals_match(placement.totals),
-            placement.totals,
+            placement.totals.fields(),
         )
         self._doing = "Sales Order"
         rows = self._erpnext.get_doc("Sales Order", sales_order).get("items")
@@ -962,8 +966,7 @@ class _Booking:
                 sales_order,
                 _row_names(rows, len(placement.lines)),
             ),
-            totals_match(placement.totals),
-            placement.totals,
+            placement.totals.fields(),
         )
         notices: tuple[Problem, ...] = ()
         if placement.vat_notice is not None:
@@ -1032,14 +1035,11 @@ class _Booking:
             posting_date=self._date(event.occurred_at),
             orders=self._orders,
         )
-        expected = Totals(Decimal(0), Decimal(0), amount)
         payment = self._submit(
             "Payment Entry",
             f"{event.key}:payment-entry",
             body,
-            paid_amount_matches(amount),
-            expected,
-            field="paid_amount",
+            {"paid_amount": amount},
         )
         return _Done("paid", detail | {"payment entry": payment})
 
@@ -1048,27 +1048,26 @@ class _Booking:
         doctype: str,
         key: str,
         body: Document,
-        check: TotalsCheck,
-        expected: Totals,
-        *,
-        field: str = _GRAND_TOTAL,
+        wanted: Mapping[str, Decimal],
     ) -> str:
         """Insert and submit the keyed document; its name.
 
-        A draft whose totals differ from Shopify's stays unsubmitted and
-        blocks the event.
+        A draft whose `wanted` fields differ from Shopify's amounts stays
+        unsubmitted and blocks the event.
         """
         self._doing = doctype
-        result = self._erpnext.insert_and_submit(doctype, key, body, check)
+        result = self._erpnext.insert_and_submit(
+            doctype, key, body, _fields_match(wanted)
+        )
         name = result.document.get("name")
         if not isinstance(name, str):
             raise ErpNextError(f"{doctype} document without a name")
         if isinstance(result, HeldDraft):
-            computed = cents(result.document.get(field))
+            differing = "; ".join(_differing(result.document, wanted))
             raise BookingBlocked(
                 [
                     f"The {doctype} draft {name} has totals other than Shopify's"
-                    f" ({field} {computed}, Shopify {expected.grand_total})"
+                    f" ({differing})"
                 ]
             )
         return name
