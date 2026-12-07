@@ -3,7 +3,8 @@
 Each poll lists the orders whose `updatedAt` is at or after the watermark
 less `ORDER_POLL_OVERLAP`, or at or after the cutover without a watermark,
 and reads each one whose `updatedAt` moved since it was last read in full:
-its agreements with all their sales, its transactions and fulfillments. An
+its agreements with all their sales, its transactions and fulfillments. It
+reads at most `ORDER_READ_LIMIT` orders; the next poll goes on. An
 order, its payload, its new events and the watermark are written in one
 transaction, so a pass that fails midway resumes from the order it was on.
 An order that cannot be read whole (over a read limit, or an unexpected
@@ -42,7 +43,7 @@ import hashlib
 import json
 import logging
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -73,6 +74,9 @@ from shopify_erpnext_connector.store import (
 # Shopify's search index lagged an order change by up to 18 s when observed.
 ORDER_POLL_OVERLAP = timedelta(seconds=60)
 ORDER_PAGE_SIZE = 250
+# Orders read in full per poll, which runs under the writer lock; the next
+# poll goes on from the watermark.
+ORDER_READ_LIMIT = 50
 # The agreement and sale page sizes unit 1 read whole orders with.
 AGREEMENT_PAGE_SIZE = 50
 SALE_PAGE_SIZE = 50
@@ -352,6 +356,8 @@ def poll_orders(
             else:
                 with transaction(connection):
                     _advance_watermark(connection, change.updated_at)
+            if len(attempted) >= ORDER_READ_LIMIT:
+                break
         # Off the poll window once the watermark passed them, these come back
         # only through their problems. The watermark is not theirs to move.
         unreadable = {
@@ -359,7 +365,7 @@ def poll_orders(
             for p in open_problems(connection)
             if p.kind == ProblemKind.ORDER_UNREADABLE
         }
-        for gid in sorted(unreadable - attempted):
+        for gid in sorted(unreadable - attempted)[: ORDER_READ_LIMIT - len(attempted)]:
             take(gid, None)
     except _AccessDenied:
         access = Problem(
@@ -463,9 +469,9 @@ def _last_read(connection: sqlite3.Connection, order_id: str) -> datetime | None
     return None if row is None else parse_utc_timestamp(row[0])
 
 
-def _list_changes(shopify: ShopifyClient, since: datetime) -> list[_Change]:
+def _list_changes(shopify: ShopifyClient, since: datetime) -> Iterator[_Change]:
+    """The changed orders, oldest first, a page at a time as they are taken."""
     search = f"updated_at:>='{since.strftime(_SEARCH_TIME_FORMAT)}'"
-    changes: list[_Change] = []
     after: str | None = None
     while True:
         try:
@@ -481,16 +487,14 @@ def _list_changes(shopify: ShopifyClient, since: datetime) -> list[_Change]:
         page = _dict(data.get("orders"))
         for node in _list(page.get("nodes")):
             row = _dict(node)
-            changes.append(
-                _Change(
-                    gid=_str(row, "id"),
-                    order_id=_order_id(row),
-                    updated_at=_time(row, "updatedAt"),
-                )
+            yield _Change(
+                gid=_str(row, "id"),
+                order_id=_order_id(row),
+                updated_at=_time(row, "updatedAt"),
             )
         cursor = _next_cursor(page, after)
         if cursor is None:
-            return changes
+            return
         after = cursor
 
 

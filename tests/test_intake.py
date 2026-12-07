@@ -747,6 +747,39 @@ def test_the_watermark_never_moves_back(world: World) -> None:
     assert stored_order(world.store, "1002") is not None
 
 
+def test_one_poll_reads_at_most_the_read_limit(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(intake, "ORDER_PAGE_SIZE", 10)
+    for i in range(60):
+        world.shop.add(placed(2000 + i, CUTOVER + (i + 1) * MINUTE))
+
+    world.poll()
+
+    assert intake.ORDER_READ_LIMIT == 50
+    assert world.store.execute("SELECT count(*) FROM orders").fetchone() == (50,)
+    assert len(world.shop.searches) == 5
+    assert world.watermark() == "2026-12-07T10:50:00.000000Z"
+
+    world.poll(NOW + SECOND)
+
+    assert world.store.execute("SELECT count(*) FROM orders").fetchone() == (60,)
+    assert len(world.shop.order_reads) == 60
+
+
+def test_orders_changed_together_past_the_read_limit_are_all_read(
+    world: World,
+) -> None:
+    for i in range(60):
+        world.shop.add(placed(2000 + i, CUTOVER + MINUTE))
+
+    world.poll()
+    world.poll(NOW + SECOND)
+
+    assert world.store.execute("SELECT count(*) FROM orders").fetchone() == (60,)
+    assert len(world.shop.order_reads) == 60
+
+
 def test_orders_and_agreements_are_paged_fully(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
