@@ -71,10 +71,22 @@ class Secret:
 
 
 @dataclass(frozen=True)
+class ShopifyClientCredentials:
+    """The app's client credentials, exchanged for an expiring access token."""
+
+    client_id: Secret
+    client_secret: Secret
+
+
+# A non-expiring access token, or the client credentials to fetch expiring ones.
+ShopifyCredentials = Secret | ShopifyClientCredentials
+
+
+@dataclass(frozen=True)
 class Secrets:
     erpnext_api_key: Secret
     erpnext_api_secret: Secret
-    shopify_access_token: Secret
+    shopify_credentials: ShopifyCredentials
     metrics_token: Secret
     operator_tokens: Mapping[str, Secret]
 
@@ -98,10 +110,32 @@ class Secrets:
         return cls(
             erpnext_api_key=read_secret(directory / "erpnext_api_key"),
             erpnext_api_secret=read_secret(directory / "erpnext_api_secret"),
-            shopify_access_token=read_secret(directory / "shopify_access_token"),
+            shopify_credentials=_read_shopify_credentials(directory),
             metrics_token=metrics_token,
             operator_tokens=operator_tokens,
         )
+
+
+def _read_shopify_credentials(directory: Path) -> ShopifyCredentials:
+    """The access token file, or both client credential files: exactly one mode."""
+    token_file = directory / "shopify_access_token"
+    id_file = directory / "shopify_client_id"
+    secret_file = directory / "shopify_client_secret"
+    credential_files = [f for f in (id_file, secret_file) if f.exists()]
+    if token_file.exists():
+        if credential_files:
+            raise ConfigError(
+                f"both {token_file} and {credential_files[0]} exist; configure "
+                "the Shopify access token or the client credentials, not both"
+            )
+        return read_secret(token_file)
+    if not credential_files:
+        raise ConfigError(
+            f"missing secret file {token_file}, or both {id_file} and {secret_file}"
+        )
+    return ShopifyClientCredentials(
+        client_id=read_secret(id_file), client_secret=read_secret(secret_file)
+    )
 
 
 def _reject_shared_tokens(operator_tokens: Mapping[str, Secret]) -> None:

@@ -1,7 +1,9 @@
 # Copy to config.toml (gitignored) and fill in the environment's values.
 # Secrets do not go here: each is one file in the secrets directory, named
 # erpnext_api_key, erpnext_api_secret, shopify_access_token, metrics_token,
-# and operator_token_<name> for each operator below.
+# and operator_token_<name> for each operator below. In place of
+# shopify_access_token, the Shopify app's shopify_client_id and
+# shopify_client_secret may be given; configure one or the other, not both.
 
 # staging or production
 environment = "staging"

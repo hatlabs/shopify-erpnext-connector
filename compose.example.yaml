@@ -24,6 +24,7 @@ services:
     secrets:
       - erpnext_api_key
       - erpnext_api_secret
+      # Or shopify_client_id and shopify_client_secret in its place.
       - shopify_access_token
       - metrics_token
       - operator_token_alice

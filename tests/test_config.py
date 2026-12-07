@@ -11,6 +11,7 @@ from shopify_erpnext_connector.config import (
     EmailConfig,
     Environment,
     Secret,
+    ShopifyClientCredentials,
     WorkerConfig,
     load_config,
 )
@@ -80,7 +81,9 @@ def test_config_and_secrets_pin_the_environment(
     )
     assert config.secrets.erpnext_api_key.reveal() == "test-erpnext-key"
     assert config.secrets.erpnext_api_secret.reveal() == "test-erpnext-secret"
-    assert config.secrets.shopify_access_token.reveal() == "test-shopify-token"
+    shopify = config.secrets.shopify_credentials
+    assert isinstance(shopify, Secret)
+    assert shopify.reveal() == "test-shopify-token"
     assert config.secrets.metrics_token.reveal() == "test-metrics-token"
     assert {
         name: token.reveal() for name, token in config.secrets.operator_tokens.items()
@@ -126,11 +129,100 @@ def test_secret_in_environment_variable_is_ignored(
     monkeypatch.setenv("SHOPIFY_ACCESS_TOKEN", "token-from-env")
     monkeypatch.setenv("shopify_access_token", "token-from-env")
 
-    config = load_config(config_path, secrets_dir)
-    assert config.secrets.shopify_access_token.reveal() == "test-shopify-token"
+    monkeypatch.setenv("SHOPIFY_CLIENT_SECRET", "secret-from-env")
+
+    shopify = load_config(config_path, secrets_dir).secrets.shopify_credentials
+    assert isinstance(shopify, Secret)
+    assert shopify.reveal() == "test-shopify-token"
 
     (secrets_dir / "shopify_access_token").unlink()
     with pytest.raises(ConfigError, match="shopify_access_token"):
+        load_config(config_path, secrets_dir)
+
+
+CLIENT_ID = "test-shopify-client-id"
+CLIENT_SECRET = "test-shopify-client-secret"
+
+
+def use_client_credentials(secrets_dir: Path) -> None:
+    (secrets_dir / "shopify_access_token").unlink()
+    (secrets_dir / "shopify_client_id").write_text(CLIENT_ID)
+    (secrets_dir / "shopify_client_secret").write_text(CLIENT_SECRET)
+
+
+def test_shopify_client_credentials_replace_the_access_token(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    use_client_credentials(secrets_dir)
+
+    shopify = load_config(config_path, secrets_dir).secrets.shopify_credentials
+
+    assert isinstance(shopify, ShopifyClientCredentials)
+    assert shopify.client_id.reveal() == CLIENT_ID
+    assert shopify.client_secret.reveal() == CLIENT_SECRET
+    assert CLIENT_SECRET not in repr(shopify)
+
+
+@pytest.mark.parametrize("name", ["shopify_client_id", "shopify_client_secret"])
+def test_access_token_beside_client_credentials_is_rejected(
+    config_path: Path, secrets_dir: Path, name: str
+) -> None:
+    (secrets_dir / name).write_text(f"test-{name}")
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_path, secrets_dir)
+
+    message = str(excinfo.value)
+    assert "shopify_access_token" in message
+    assert name in message
+    assert "not both" in message
+    assert f"test-{name}" not in message
+    assert "test-shopify-token" not in message
+
+
+@pytest.mark.parametrize(
+    ("kept", "missing"),
+    [
+        ("shopify_client_id", "shopify_client_secret"),
+        ("shopify_client_secret", "shopify_client_id"),
+    ],
+)
+def test_one_client_credential_without_the_other_is_rejected(
+    config_path: Path, secrets_dir: Path, kept: str, missing: str
+) -> None:
+    use_client_credentials(secrets_dir)
+    (secrets_dir / missing).unlink()
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_path, secrets_dir)
+
+    message = str(excinfo.value)
+    assert f"missing secret file {secrets_dir / missing}" in message
+    assert CLIENT_ID not in message
+    assert CLIENT_SECRET not in message
+
+
+def test_no_shopify_credentials_names_both_modes(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    (secrets_dir / "shopify_access_token").unlink()
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_path, secrets_dir)
+
+    message = str(excinfo.value)
+    assert str(secrets_dir / "shopify_access_token") in message
+    assert str(secrets_dir / "shopify_client_id") in message
+    assert str(secrets_dir / "shopify_client_secret") in message
+
+
+def test_empty_client_secret_file_is_rejected(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    use_client_credentials(secrets_dir)
+    (secrets_dir / "shopify_client_secret").write_text("\n")
+
+    with pytest.raises(ConfigError, match="shopify_client_secret is empty"):
         load_config(config_path, secrets_dir)
 
 

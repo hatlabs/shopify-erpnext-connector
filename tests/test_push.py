@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
@@ -8,9 +9,11 @@ import httpx
 import pytest
 from helpers import LOCATION_ID, SHOP_DOMAIN, make_config
 
+from shopify_erpnext_connector.config import Secret, ShopifyClientCredentials
 from shopify_erpnext_connector.poller import mark_dirty
 from shopify_erpnext_connector.problems import Problem, ProblemKind
 from shopify_erpnext_connector.push import (
+    CREDENTIALS_REFUSED,
     LEVELS_PAGE_SIZE,
     TRANSPORT_FAILURE,
     Level,
@@ -645,6 +648,33 @@ def test_failed_batch_stays_pending_and_is_not_resent(
     assert len(shopify.requests) == 1
     assert pending(store) == [(variant_id(1), 7, 4, utc_timestamp(NOW))]
     assert [row[5] for row in history(store)] == ["failed"]
+
+
+def test_credentials_refused_during_a_push_fail_the_batch_as_such(
+    store: sqlite3.Connection,
+) -> None:
+    token = httpx.Response(
+        200, json={"access_token": "test-fetched-token", "expires_in": 86399}
+    )
+    shopify = Shopify(token, httpx.Response(401), httpx.Response(400))
+    config = make_config()
+    credentials = ShopifyClientCredentials(
+        client_id=Secret("test-client-id"), client_secret=Secret("test-client-secret")
+    )
+    config = dataclasses.replace(
+        config,
+        secrets=dataclasses.replace(config.secrets, shopify_credentials=credentials),
+    )
+    http = httpx.Client(
+        base_url=f"https://{SHOP_DOMAIN}", transport=httpx.MockTransport(shopify)
+    )
+    client = ShopifyClient(config, http, sleep=lambda _: None)
+
+    result = push(store, client, LOCATION_ID, [target(1, 7, 4)], NOW)
+
+    assert result.outcomes == {variant_id(1): PushOutcome.FAILED}
+    assert result.codes == {variant_id(1): CREDENTIALS_REFUSED}
+    assert pending(store) == [(variant_id(1), 7, 4, utc_timestamp(NOW))]
 
 
 def test_more_targets_than_a_batch_holds_are_sent_in_several_batches(

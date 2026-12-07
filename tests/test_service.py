@@ -268,6 +268,59 @@ def test_upstream_failure_at_the_location_check_exits_unavailable(
     assert runs == []
 
 
+def use_client_credentials(tmp_path: Path) -> None:
+    (tmp_path / "shopify_access_token").unlink()
+    for name in ["shopify_client_id", "shopify_client_secret"]:
+        (tmp_path / name).write_text(f"placeholder-{name}")
+
+
+def test_client_credentials_fetch_the_token_for_the_location_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_port: int
+) -> None:
+    write_config(tmp_path, monkeypatch, tmp_path / "connector.sqlite3", api_port)
+    use_client_credentials(tmp_path)
+    runs: list[Worker] = []
+    monkeypatch.setattr(Worker, "run", lambda self, stop: runs.append(self))
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/admin/oauth/access_token":
+            return httpx.Response(
+                200, json={"access_token": "test-fetched-token", "expires_in": 86399}
+            )
+        location = {"id": LOCATION_ID, "isActive": True}
+        return httpx.Response(200, json={"data": {"location": location}})
+
+    transport = httpx.MockTransport(handler)
+
+    assert serve(stopped(), shopify_transport=transport) == os.EX_OK
+
+    assert paths[0] == "/admin/oauth/access_token"
+    assert len(paths) == 2
+    assert len(runs) == 1
+
+
+def test_refused_client_credentials_are_a_configuration_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api_port: int,
+) -> None:
+    write_config(tmp_path, monkeypatch, tmp_path / "connector.sqlite3", api_port)
+    use_client_credentials(tmp_path)
+    runs: list[Worker] = []
+    monkeypatch.setattr(Worker, "run", lambda self, stop: runs.append(self))
+    transport = httpx.MockTransport(lambda request: httpx.Response(400))
+
+    assert serve(threading.Event(), shopify_transport=transport) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert f"Shopify refused the client credentials for shop {SHOP_DOMAIN}" in err
+    assert "placeholder" not in err
+    assert runs == []
+
+
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
 def test_stop_signals_set_the_stop_event(signum: signal.Signals) -> None:
     previous = signal.getsignal(signum)

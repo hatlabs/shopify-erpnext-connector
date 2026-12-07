@@ -1,22 +1,29 @@
 import json
 import logging
 from collections.abc import Callable, Mapping
+from dataclasses import replace
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
 from helpers import LOCATION_ID, SHOP_DOMAIN, SHOPIFY_ACCESS_TOKEN, make_config
 
+from shopify_erpnext_connector.config import Secret, ShopifyClientCredentials
 from shopify_erpnext_connector.pinning import PinningError
 from shopify_erpnext_connector.retry import MAX_ATTEMPTS, RETRY_DELAY_SECONDS
 from shopify_erpnext_connector.shopify import (
     API_VERSION,
     BATCH_LIMIT,
     MAX_THROTTLE_RETRIES,
+    TOKEN_LIFETIME_SECONDS,
+    TOKEN_PATH,
+    TOKEN_REFRESH_MARGIN_SECONDS,
     ChangeFromQuantityStaleError,
     InventoryBatch,
     LocationError,
     QuantityChange,
     ShopifyClient,
+    ShopifyCredentialsError,
     ShopifyError,
     ShopifyGraphQLError,
     ShopifyHTTPError,
@@ -707,3 +714,262 @@ def test_location_check_raises_on_an_unexpected_location_shape() -> None:
         make_client(Recorder(malformed)).check_location()
 
     assert not isinstance(raised.value, LocationError)
+
+
+CLIENT_ID = "test-shopify-client-id"
+CLIENT_SECRET = "test-shopify-client-secret"
+FETCHED_TOKEN = "test-fetched-token-1"
+NEXT_TOKEN = "test-fetched-token-2"
+TOKEN_LIFETIME = 86399
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def token_response(
+    token: str = FETCHED_TOKEN, expires_in: int | None = TOKEN_LIFETIME
+) -> httpx.Response:
+    body: dict[str, object] = {"access_token": token, "scope": "read_locations"}
+    if expires_in is not None:
+        body["expires_in"] = expires_in
+    return httpx.Response(200, json=body)
+
+
+def make_credentials_client(
+    handler: Handler,
+    *,
+    base_url: str = f"https://{SHOP_DOMAIN}",
+    sleep: Sleeps | None = None,
+    clock: Clock | None = None,
+) -> ShopifyClient:
+    config = make_config()
+    config = replace(
+        config,
+        secrets=replace(
+            config.secrets,
+            shopify_credentials=ShopifyClientCredentials(
+                client_id=Secret(CLIENT_ID), client_secret=Secret(CLIENT_SECRET)
+            ),
+        ),
+    )
+    http = httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler))
+    return ShopifyClient(config, http, sleep=sleep or Sleeps(), clock=clock or Clock())
+
+
+def sent_tokens(recorder: Recorder) -> list[str | None]:
+    return [
+        r.headers.get("X-Shopify-Access-Token")
+        for r in recorder.requests
+        if r.url.path == GRAPHQL_PATH
+    ]
+
+
+def token_requests(recorder: Recorder) -> list[httpx.Request]:
+    return [r for r in recorder.requests if r.url.path == TOKEN_PATH]
+
+
+def test_client_credentials_fetch_a_token_and_send_it() -> None:
+    recorder = Recorder(token_response(), active_location())
+
+    make_credentials_client(recorder).check_location()
+
+    token_request, _ = recorder.requests
+    assert token_request.method == "POST"
+    assert token_request.url == f"https://{SHOP_DOMAIN}{TOKEN_PATH}"
+    assert token_request.headers["Content-Type"] == (
+        "application/x-www-form-urlencoded"
+    )
+    assert parse_qs(token_request.content.decode()) == {
+        "client_id": [CLIENT_ID],
+        "client_secret": [CLIENT_SECRET],
+        "grant_type": ["client_credentials"],
+    }
+    assert "X-Shopify-Access-Token" not in token_request.headers
+    assert sent_tokens(recorder) == [FETCHED_TOKEN]
+
+
+def test_fetched_token_is_reused_until_shortly_before_it_expires() -> None:
+    clock = Clock()
+    recorder = Recorder(
+        token_response(),
+        active_location(),
+        active_location(),
+        token_response(NEXT_TOKEN),
+        active_location(),
+    )
+    client = make_credentials_client(recorder, clock=clock)
+    fetched_at = clock.now
+
+    client.check_location()
+    clock.now = fetched_at + TOKEN_LIFETIME - TOKEN_REFRESH_MARGIN_SECONDS - 1
+    client.check_location()
+    clock.now += 1
+    client.check_location()
+
+    assert len(token_requests(recorder)) == 2
+    assert sent_tokens(recorder) == [FETCHED_TOKEN, FETCHED_TOKEN, NEXT_TOKEN]
+
+
+def test_token_without_expires_in_lives_the_documented_lifetime() -> None:
+    clock = Clock()
+    recorder = Recorder(
+        token_response(expires_in=None),
+        active_location(),
+        active_location(),
+        token_response(NEXT_TOKEN),
+        active_location(),
+    )
+    client = make_credentials_client(recorder, clock=clock)
+    fetched_at = clock.now
+
+    client.check_location()
+    clock.now = fetched_at + TOKEN_LIFETIME_SECONDS - TOKEN_REFRESH_MARGIN_SECONDS - 1
+    client.check_location()
+    clock.now += 1
+    client.check_location()
+
+    assert sent_tokens(recorder) == [FETCHED_TOKEN, FETCHED_TOKEN, NEXT_TOKEN]
+
+
+def test_rejected_token_is_fetched_again_once_and_the_request_resent() -> None:
+    recorder = Recorder(
+        token_response(),
+        httpx.Response(401),
+        token_response(NEXT_TOKEN),
+        set_quantities_response(),
+    )
+    batch = batch_changes([change(1)])[0]
+
+    make_credentials_client(recorder).set_quantities(batch)
+
+    assert sent_tokens(recorder) == [FETCHED_TOKEN, NEXT_TOKEN]
+    first, second = (
+        json.loads(r.content) for r in recorder.requests if r.url.path == GRAPHQL_PATH
+    )
+    assert first == second
+
+
+def test_second_rejection_after_a_new_token_raises() -> None:
+    recorder = Recorder(
+        token_response(),
+        httpx.Response(401),
+        token_response(NEXT_TOKEN),
+        httpx.Response(401),
+    )
+
+    with pytest.raises(ShopifyHTTPError) as raised:
+        make_credentials_client(recorder).execute("{ shop { name } }")
+
+    assert raised.value.status == 401
+    assert len(recorder.requests) == 4
+
+
+def test_static_token_rejection_is_not_retried() -> None:
+    recorder = Recorder(httpx.Response(401))
+
+    with pytest.raises(ShopifyHTTPError) as raised:
+        make_client(recorder).execute("{ shop { name } }")
+
+    assert raised.value.status == 401
+    assert len(recorder.requests) == 1
+    assert sent_tokens(recorder) == [SHOPIFY_ACCESS_TOKEN]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_refused_client_credentials_raise_without_leaking_them(
+    status: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    refused = httpx.Response(
+        status, json={"error": "invalid_client", "detail": CLIENT_SECRET}
+    )
+
+    with pytest.raises(ShopifyCredentialsError) as raised:
+        make_credentials_client(Recorder(refused)).execute("{ shop { name } }")
+
+    message = str(raised.value)
+    assert SHOP_DOMAIN in message
+    assert str(status) in message
+    for text in (message, caplog.text):
+        assert CLIENT_SECRET not in text
+        assert "invalid_client" not in text
+
+
+def test_refused_client_credentials_at_the_location_check_are_a_config_error() -> None:
+    with pytest.raises(LocationError) as raised:
+        make_credentials_client(Recorder(httpx.Response(401))).check_location()
+
+    assert "client credentials" in str(raised.value)
+    assert CLIENT_SECRET not in str(raised.value)
+
+
+@pytest.mark.parametrize("status", [404, 429])
+def test_other_token_endpoint_errors_are_not_refused_credentials(status: int) -> None:
+    with pytest.raises(ShopifyHTTPError) as raised:
+        make_credentials_client(Recorder(httpx.Response(status))).execute(
+            "{ shop { name } }"
+        )
+
+    assert raised.value.status == status
+    assert not isinstance(raised.value, ShopifyCredentialsError)
+
+
+def test_token_endpoint_server_error_is_retried() -> None:
+    sleeps = Sleeps()
+    recorder = Recorder(httpx.Response(503), token_response(), active_location())
+
+    make_credentials_client(recorder, sleep=sleeps).check_location()
+
+    assert len(token_requests(recorder)) == 2
+    assert sleeps.calls == [RETRY_DELAY_SECONDS]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"scope": "read_locations", "expires_in": TOKEN_LIFETIME},
+        {"access_token": "", "expires_in": TOKEN_LIFETIME},
+        {"access_token": FETCHED_TOKEN, "expires_in": "soon"},
+        {"access_token": FETCHED_TOKEN, "expires_in": 0},
+    ],
+    ids=["no-token", "empty-token", "text-expiry", "zero-expiry"],
+)
+def test_unexpected_token_response_raises(body: dict[str, object]) -> None:
+    recorder = Recorder(httpx.Response(200, json=body))
+
+    with pytest.raises(ShopifyError, match="unexpected response") as raised:
+        make_credentials_client(recorder).execute("{ shop { name } }")
+
+    assert FETCHED_TOKEN not in str(raised.value)
+
+
+def test_fetched_token_and_client_secret_never_reach_the_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    recorder = Recorder(
+        token_response(), httpx.Response(401), token_response(NEXT_TOKEN)
+    )
+    recorder.responses.append(active_location())
+
+    make_credentials_client(recorder).check_location()
+
+    assert caplog.text
+    for secret in (CLIENT_ID, CLIENT_SECRET, FETCHED_TOKEN, NEXT_TOKEN):
+        assert secret not in caplog.text
+
+
+def test_token_request_goes_only_to_the_pinned_shop() -> None:
+    recorder = Recorder(token_response())
+
+    with pytest.raises(PinningError):
+        make_credentials_client(
+            recorder, base_url="https://other.example.myshopify.com"
+        ).execute("{ shop { name } }")
+
+    assert recorder.requests == []
