@@ -137,6 +137,58 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "connector's log and the variants' push history show."
         ),
     ),
+    ProblemKind.ORDER_ACCESS: KindText(
+        title="Shopify withholds order data",
+        subject_label="Shopify shop",
+        what_is_wrong=(
+            "Shopify returned orders without their customer fields, so the "
+            "connector stopped reading orders. Inventory sync continues."
+        ),
+        what_to_do=(
+            "Check the app's access scopes and its approval for protected "
+            "customer data (name, email, address) in the Shopify Partner "
+            "Dashboard."
+        ),
+    ),
+    ProblemKind.ERPNEXT_FIRST_ORDER: KindText(
+        title="ERPNext-first order without its Sales Order",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "The order is tagged as created in ERPNext first, so the "
+            "connector books nothing for it, but the Sales Order the tag names "
+            "is missing, belongs to another Shopify order, or the order has "
+            "more than one such tag."
+        ),
+        what_to_do=(
+            "Correct the tag to name this order's Sales Order, or set the "
+            "Sales Order's Shopify order ID."
+        ),
+    ),
+    ProblemKind.PRE_CUTOVER_ORDER_EVENT: KindText(
+        title="Change to an order placed before the cutover",
+        subject_label="Shopify event",
+        what_is_wrong=(
+            "An order placed before the connector took over orders was "
+            "edited, refunded, cancelled or fulfilled. The connector does not "
+            "change ERPNext for such orders."
+        ),
+        what_to_do=(
+            "Apply the listed changes to the order's ERPNext documents by "
+            "hand. This notice closes once it has been emailed."
+        ),
+    ),
+    ProblemKind.MANUAL_ORDER_EVENT: KindText(
+        title="Order change needs manual handling",
+        subject_label="Shopify event",
+        what_is_wrong=(
+            "The order was edited, refunded or cancelled in Shopify. The "
+            "connector does not yet apply such changes to ERPNext."
+        ),
+        what_to_do=(
+            "Apply the listed changes to the order's ERPNext documents by "
+            "hand. This notice closes once it has been emailed."
+        ),
+    ),
 }
 
 
