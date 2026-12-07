@@ -89,6 +89,29 @@ def test_every_missing_field_is_named() -> None:
     assert "field shopify_order_number on Sales Invoice" in message
 
 
+def test_field_dropped_from_a_returned_row_is_named() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.unknown_field_status = None
+    erpnext.records["Sales Order"] = {"SO-SHOP-1": {}}
+    erpnext.fields["Sales Order"].remove(CONNECTOR_KEY_FIELD)
+
+    message = refusal(erpnext)
+
+    assert f"field {CONNECTOR_KEY_FIELD} on Sales Order" in message
+    assert message.count("field ") == 1
+
+
+def test_field_refused_with_417_is_named() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.unknown_field_status = 417
+    erpnext.fields["Customer"].remove("shopify_customer_id")
+
+    message = refusal(erpnext)
+
+    assert "field shopify_customer_id on Customer" in message
+    assert message.count("field ") == 1
+
+
 def test_unreadable_doctype_is_named_without_probing_its_fields() -> None:
     erpnext = FakeErpNext(ORDERS)
     erpnext.unreadable.add("Journal Entry")

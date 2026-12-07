@@ -143,7 +143,8 @@ class FakeErpNext:
     """ERPNext's resource list as a mock transport, set up for `orders`.
 
     Like Frappe v16, a list asking for a field the user cannot read, or one
-    the doctype lacks, is refused with 403.
+    the doctype lacks, is refused with `unknown_field_status` (403); with
+    None the list answers and drops the field from its rows instead.
     """
 
     def __init__(self, orders: OrdersConfig) -> None:
@@ -152,6 +153,7 @@ class FakeErpNext:
             doctype: {"name", *fields} for doctype, fields in CUSTOM_FIELDS.items()
         }
         self.unreadable: set[str] = set()
+        self.unknown_field_status: int | None = 403
         self.records: dict[str, dict[str, Row]] = {
             "Company": {company: {}},
             "Cost Center": {
@@ -180,17 +182,23 @@ class FakeErpNext:
         filters: list[list[object]] = json.loads(request.url.params["filters"])
         records = self.records.get(doctype, {})
         readable = self.fields.get(doctype)
-        if doctype in self.unreadable or (
-            readable is not None and not readable.issuperset(fields)
-        ):
+        unknown = set() if readable is None else set(fields) - readable
+        if doctype in self.unreadable:
             return httpx.Response(403, json={"exc_type": "PermissionError"})
+        if unknown and self.unknown_field_status is not None:
+            return httpx.Response(self.unknown_field_status, json={})
         rows = [
             {"name": name, **row}
             for name, row in records.items()
             if all(_matches(name, f) for f in filters)
         ]
         return httpx.Response(
-            200, json={"data": [{f: row.get(f) for f in fields} for row in rows]}
+            200,
+            json={
+                "data": [
+                    {f: row.get(f) for f in fields if f not in unknown} for row in rows
+                ]
+            },
         )
 
 
