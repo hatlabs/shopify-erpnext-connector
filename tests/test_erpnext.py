@@ -498,7 +498,7 @@ class FakeErpNext:
             self.lookups += 1
             ((field, op, value),) = json.loads(request.url.params["filters"])
             assert (field, op) == (CONNECTOR_KEY_FIELD, "=")
-            return listed(*self.keyed(value))
+            return listed(*map(_parent_fields, self.keyed(value)))
         if request.method == "POST":
             self.inserts += 1
             body = json.loads(request.content)
@@ -539,6 +539,11 @@ class FakeErpNext:
         if fault is Fault.COMMIT_THEN_TIMEOUT:
             raise httpx.ReadTimeout("timed out", request=request)
         return httpx.Response(200, json={"data": doc})
+
+
+def _parent_fields(doc: Document) -> Document:
+    """A document as Frappe's list API returns it: without child tables."""
+    return {k: v for k, v in doc.items() if not isinstance(v, list)}
 
 
 def test_insert_once_posts_the_body_with_the_key_as_a_draft() -> None:
@@ -582,6 +587,8 @@ def test_insert_committed_but_failed_is_found_not_repeated(fault: Fault) -> None
     doc = make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY)
 
     assert doc["name"] == "SO-0001"
+    # Found by the lookup, so without child tables.
+    assert "items" not in doc
     assert erpnext.inserts == 1
     assert len(erpnext.keyed()) == 1
 
