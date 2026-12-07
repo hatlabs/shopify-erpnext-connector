@@ -606,6 +606,8 @@ def test_a_tag_added_before_any_booking_makes_the_order_erpnext_first(
     order = stored_order(world.store, "1001")
     assert order is not None
     assert order.classification is Classification.ERPNEXT_FIRST
+    assert order.sales_order == SALES_ORDER
+    assert world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER) == []
     assert {status for _, status in world.statuses("1001")} == {EventStatus.SKIPPED}
     assert [e.action for e in order_record(world.store, "1001")] == [
         "classified",
