@@ -54,6 +54,7 @@ from shopify_erpnext_connector.intake import (
     Stream,
     append_record,
     order_events,
+    order_record,
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
@@ -1341,7 +1342,7 @@ class _Booking:
             entry["in ERPNext"] = list(self._documents)
         with transaction(self._connection):
             _set_status(self._connection, event, EventStatus.FAILED, halted=halt)
-            if event.status is not EventStatus.FAILED:
+            if not self._recorded(order, event, action, entry):
                 append_record(
                     self._connection, order.order_id, self._now, action, entry
                 )
@@ -1362,6 +1363,26 @@ class _Booking:
                 problem = _problem(order, event, reasons, self._documents)
                 record_found(self._connection, [problem], self._now)
         _log.warning("order %s: %s %s", order.order_id, event.key, "; ".join(reasons))
+
+    def _recorded(
+        self,
+        order: StoredOrder,
+        event: StoredEvent,
+        action: str,
+        entry: Mapping[str, object],
+    ) -> bool:
+        """Whether the failed event's last record entry says the same."""
+        if event.status is not EventStatus.FAILED:
+            return False
+        last = next(
+            (
+                e
+                for e in reversed(order_record(self._connection, order.order_id))
+                if e.action == action and e.detail.get("event") == event.key
+            ),
+            None,
+        )
+        return last is not None and last.detail == entry
 
     def _done(self, order: StoredOrder, event: StoredEvent, done: _Done) -> None:
         with transaction(self._connection):
