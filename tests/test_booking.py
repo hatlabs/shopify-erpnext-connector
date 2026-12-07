@@ -894,6 +894,25 @@ def test_a_refused_order_fails_alone(world: World) -> None:
     assert messages == [(ORDER_ID,)]
 
 
+def test_a_refused_invoice_names_the_documents_before_it(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.refusals["Sales Invoice"] = 2
+
+    world.run()
+    world.run(SETTLED + MINUTE)
+
+    documents = [
+        "Customer for Shopify customer 1",
+        "Billing Address",
+        "Sales Order SO-0001",
+    ]
+    # The retry finds what the first try wrote; the problem stays the same.
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["In ERPNext so far"] == ", ".join(documents)
+    assert order_record(world.store, ORDER_ID)[-1].detail["in ERPNext"] == documents
+
+
 def test_totals_a_cent_off_submit_nothing(world: World) -> None:
     world.bind(1)
     world.place(1001, DOMESTIC)

@@ -849,6 +849,10 @@ class _Booking:
         self._countries: dict[str, str | None] = {}
         # The document the current write is for, named in a refusal.
         self._doing = ""
+        # The documents the current event has in ERPNext so far, named in its
+        # failure. Customer and Address names are personal, so those go by
+        # what they are.
+        self._documents: list[str] = []
 
     def open_orders(self) -> list[StoredOrder]:
         """Connector-owned orders with accounting events to apply.
@@ -912,6 +916,7 @@ class _Booking:
         action: Callable[[StoredOrder, StoredEvent], _Done],
     ) -> _Outcome:
         self._doing = ""
+        self._documents = []
         try:
             done = action(order, event)
         except BookingBlocked as blocked:
@@ -1020,6 +1025,7 @@ class _Booking:
             sales_order_body(placement, parties, date, self._orders, self._warehouse),
             placement.totals.fields(),
         )
+        self._documents.append(f"Sales Order {sales_order}")
         self._doing = "Sales Order"
         rows = self._erpnext.get_doc("Sales Order", sales_order).get("items")
         invoice = self._submit(
@@ -1178,6 +1184,11 @@ class _Booking:
         A returning customer is not changed, except that a VAT ID is set
         where the Customer has none.
         """
+        name = self._find_or_create_customer(buyer, event)
+        self._documents.append(f"Customer for Shopify customer {buyer.customer_id}")
+        return name
+
+    def _find_or_create_customer(self, buyer: Buyer, event: StoredEvent) -> str:
         self._doing = "Customer"
         rows = self._erpnext.get_list(
             "Customer",
@@ -1234,11 +1245,13 @@ class _Booking:
                 country,
             )
             if place == wanted:
+                self._documents.append(f"{address_type} Address")
                 return _text(row.get("name"), "Address")
         self._doing = "Address"
         doc = self._erpnext.insert_once(
             "Address", key, address_body(address, address_type, customer, country)
         )
+        self._documents.append(f"{address_type} Address")
         return _text(doc.get("name"), "Address")
 
     def _country(self, code: str) -> str:
@@ -1319,15 +1332,18 @@ class _Booking:
         detail: FrappeErrorDetail | None = None,
     ) -> None:
         action = "would block" if self._dry else "failed"
+        entry: dict[str, object] = {
+            "event": event.key,
+            "reasons": list(reasons),
+            "halted": halt,
+        }
+        if self._documents:
+            entry["in ERPNext"] = list(self._documents)
         with transaction(self._connection):
             _set_status(self._connection, event, EventStatus.FAILED, halted=halt)
             if event.status is not EventStatus.FAILED:
                 append_record(
-                    self._connection,
-                    order.order_id,
-                    self._now,
-                    action,
-                    {"event": event.key, "reasons": list(reasons), "halted": halt},
+                    self._connection, order.order_id, self._now, action, entry
                 )
             message = _message(detail)
             if message is not None:
@@ -1343,7 +1359,7 @@ class _Booking:
                     ),
                 )
             if not self._dry:
-                problem = _problem(order, event, reasons)
+                problem = _problem(order, event, reasons, self._documents)
                 record_found(self._connection, [problem], self._now)
         _log.warning("order %s: %s %s", order.order_id, event.key, "; ".join(reasons))
 
@@ -1375,12 +1391,20 @@ class _Booking:
             )
 
 
-def _problem(order: StoredOrder, event: StoredEvent, reasons: Sequence[str]) -> Problem:
-    return Problem(
-        ProblemKind.ORDER_EVENT_FAILED,
-        order.order_id,
-        {"Order": order.name, "Event": event.describe(), "Reason": "; ".join(reasons)},
-    )
+def _problem(
+    order: StoredOrder,
+    event: StoredEvent,
+    reasons: Sequence[str],
+    documents: Sequence[str] = (),
+) -> Problem:
+    details = {
+        "Order": order.name,
+        "Event": event.describe(),
+        "Reason": "; ".join(reasons),
+    }
+    if documents:
+        details["In ERPNext so far"] = ", ".join(documents)
+    return Problem(ProblemKind.ORDER_EVENT_FAILED, order.order_id, details)
 
 
 def _set_status(
