@@ -36,6 +36,8 @@ _DRAFT = 0
 _SUBMITTED = 1
 _CANCELLED = 2
 
+# Answers with the doctype's metadata, then its child tables', in `docs`.
+_GET_DOCTYPE = "frappe.desk.form.load.getdoctype"
 _UPDATE_SALES_ORDER_STATUS = (
     "erpnext.selling.doctype.sales_order.sales_order.update_status"
 )
@@ -178,6 +180,21 @@ class ErpNextClient:
         if not isinstance(data, dict):
             raise _unexpected(request)
         return data
+
+    def get_meta(self, doctype: str) -> Document:
+        """The doctype's metadata as the desk loads it: its `fields` include
+        custom fields, with property setters applied.
+
+        Frappe checks no doctype permission here, only that the user is
+        logged in.
+        """
+        request = self._build(
+            "GET", f"/api/method/{_GET_DOCTYPE}", params={"doctype": doctype}
+        )
+        docs = self._send(request, idempotent=True).get("docs")
+        if not isinstance(docs, list) or not docs or not isinstance(docs[0], dict):
+            raise _unexpected(request)
+        return docs[0]
 
     def find_by_key(self, doctype: str, key: str) -> Document | None:
         """The live (draft or submitted) document carrying `key`, if any.

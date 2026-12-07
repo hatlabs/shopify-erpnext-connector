@@ -162,6 +162,52 @@ def test_get_doc_missing_raises_not_found() -> None:
     assert excinfo.value.status == 404
 
 
+GET_DOCTYPE = "frappe.desk.form.load.getdoctype"
+# The desk's metadata answer, trimmed: the doctype, then its child tables'.
+META_DOCS = [
+    {
+        "name": "Sales Order",
+        "fields": [{"fieldname": "customer"}, {"fieldname": CONNECTOR_KEY_FIELD}],
+    },
+    {"name": "Sales Order Item", "fields": []},
+]
+
+
+def test_get_meta_gets_the_desk_metadata_of_the_doctype() -> None:
+    recorder = Recorder(
+        httpx.Response(200, json={"docs": META_DOCS, "user_settings": "{}"})
+    )
+
+    assert make_client(recorder).get_meta("Sales Order") == META_DOCS[0]
+
+    (request,) = recorder.requests
+    assert request.method == "GET"
+    assert request.url.path == f"/api/method/{GET_DOCTYPE}"
+    assert dict(request.url.params) == {"doctype": "Sales Order"}
+
+
+@pytest.mark.parametrize(
+    "answer", [{}, {"docs": []}, {"docs": ["Sales Order"]}, {"message": META_DOCS}]
+)
+def test_get_meta_rejects_an_answer_without_a_doctype(
+    answer: dict[str, object],
+) -> None:
+    recorder = Recorder(httpx.Response(200, json=answer))
+
+    with pytest.raises(ErpNextError):
+        make_client(recorder).get_meta("Sales Order")
+
+
+def test_get_meta_is_retried_after_a_server_error() -> None:
+    recorder = Recorder(
+        httpx.Response(503, json=SERVER_ERROR_BODY),
+        httpx.Response(200, json={"docs": META_DOCS}),
+    )
+
+    assert make_client(recorder).get_meta("Sales Order") == META_DOCS[0]
+    assert len(recorder.requests) == 2
+
+
 def test_call_method_posts_json_and_returns_message() -> None:
     recorder = Recorder(httpx.Response(200, json={"message": {"name": "COMM-0001"}}))
 
