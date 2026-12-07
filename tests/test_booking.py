@@ -57,6 +57,7 @@ from shopify_erpnext_connector.problems import (
     ProblemKind,
     StoredProblem,
     count_unsent_emails,
+    get_problem,
     open_problems,
 )
 from shopify_erpnext_connector.shopify import ShopifyClient
@@ -1591,6 +1592,58 @@ def test_a_fulfillment_cancelled_while_short_withdraws_its_draft(
     withdrawn = order_record(world.store, ORDER_ID)[-2]
     assert withdrawn.action == "skipped"
     assert withdrawn.detail["deleted draft"] == "DN-0001"
+
+
+def test_a_short_fulfillment_settled_by_hand_then_cancelled_is_delivered(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+    world.run()
+    hand_made = hand_made_note()
+    world.erpnext.docs["Delivery Note"].append(hand_made)
+    world.shop.update(
+        1001, AFTER, fulfillments=[shipped(1, [(1, 2)], "CANCELLED", updated=AFTER)]
+    )
+
+    result = world.run(AFTER + MINUTE)
+
+    assert result.progressed == (ORDER_ID,)
+    assert world.erpnext.of("Delivery Note") == [hand_made]
+    statuses = world.statuses()
+    assert statuses[fulfillment_key(1)] is EventStatus.APPLIED
+    assert statuses[fulfillment_key(1, "CANCELLED")] is EventStatus.APPLIED
+    delivered = order_record(world.store, ORDER_ID)[-2]
+    assert delivered.action == "delivered"
+    assert delivered.detail["delivery note"] == "DN-HAND"
+    assert delivered.detail["made by hand"] is True
+    assert delivered.detail["deleted draft"] == "DN-0001"
+    (notice,) = world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED)
+    assert notice.details["Delivery Note"] == "DN-HAND"
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+
+
+def test_a_hand_made_draft_after_a_shortfall_replaces_it_with_a_failure(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+    world.run()
+    world.erpnext.docs["Delivery Note"].append(hand_made_note(docstatus=0))
+
+    result = world.run(AFTER)
+
+    assert result.failed == (ORDER_ID,)
+    (problem,) = open_problems(world.store)
+    assert problem.kind is ProblemKind.ORDER_DELIVERY_FAILED
+    assert problem.details["Reason"] == (
+        "Delivery Notes DN-0001, DN-HAND already carry this fulfillment"
+    )
+    shortfall = get_problem(world.store, ProblemKind.ORDER_STOCK_SHORTFALL, ORDER_ID)
+    assert shortfall is not None
+    assert shortfall.resolved_at is not None
 
 
 def test_a_refused_delivery_note_fails_only_the_fulfillment(world: World) -> None:
