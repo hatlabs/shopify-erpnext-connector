@@ -1439,6 +1439,26 @@ def test_a_shortfall_keeps_the_draft_until_stock_is_booked(world: World) -> None
     assert world.actions()[-1] == "delivered"
 
 
+def test_a_payment_halt_stops_the_fulfillments_of_the_same_pass(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(
+        1001,
+        DOMESTIC,
+        transactions=[sale_event(1)],
+        fulfillments=[shipped(1, [(1, 2)])],
+    )
+    world.erpnext.drops_key.add("Payment Entry")
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    assert len(world.open_of(ProblemKind.ORDER_EVENT_HALTED)) == 1
+    assert world.erpnext.of("Delivery Note") == []
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+
+
 def test_a_shortfall_holds_back_later_fulfillments_but_not_payments(
     world: World,
 ) -> None:

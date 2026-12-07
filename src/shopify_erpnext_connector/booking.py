@@ -1105,7 +1105,7 @@ class _Booking:
     def book(self, order: StoredOrder) -> _Outcome:
         """Apply the order's open accounting events, then its fulfillments
         once its placement is applied. A failure in one stream holds back
-        only that stream's later events."""
+        only that stream's later events; a halt holds back the whole order."""
         events = order_events(self._connection, order.order_id)
         accounting = [e for e in events if e.stream is Stream.ACCOUNTING]
         placement = next(
@@ -1119,7 +1119,11 @@ class _Booking:
         if placement is None:
             return _Outcome.WAITING
         outcome = self._book_accounting(order, accounting, placement)
-        if outcome is _Outcome.ENDED or not self._applied(placement):
+        if (
+            outcome is _Outcome.ENDED
+            or not self._applied(placement)
+            or self._halted(order)
+        ):
             return outcome
         fulfillments = [e for e in events if e.stream is Stream.FULFILLMENT]
         return _worse(outcome, self._book_fulfillments(order, fulfillments, placement))
@@ -1381,6 +1385,13 @@ class _Booking:
 
     def _applied(self, event: StoredEvent) -> bool:
         return self._status(event.source_id, event.state) is EventStatus.APPLIED
+
+    def _halted(self, order: StoredOrder) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM order_events WHERE order_id = ? AND halted = 1",
+            (order.order_id,),
+        ).fetchone()
+        return row is not None
 
     def _status(self, source_id: str, state: str) -> EventStatus | None:
         row = self._connection.execute(
