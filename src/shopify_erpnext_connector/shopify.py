@@ -7,6 +7,10 @@ are not: they raise typed errors, and the caller decides whether to resend the
 same batch (see `InventoryBatch`). Logs and errors carry
 method, host, path and status only: no headers or bodies. Redirects are never
 followed, whatever the injected client's policy: a 3xx raises its status.
+
+The access token is either a configured non-expiring one, or fetched from the
+pinned shop with the client-credentials grant: before the first request, again
+shortly before it expires, and once more when Shopify answers 401.
 """
 
 import logging
@@ -18,12 +22,20 @@ from http import HTTPStatus
 
 import httpx
 
-from shopify_erpnext_connector.config import Config
+from shopify_erpnext_connector.config import Config, Secret, ShopifyClientCredentials
+from shopify_erpnext_connector.numeric import is_integer
 from shopify_erpnext_connector.pinning import PinningError, describe, require_pinned
 from shopify_erpnext_connector.retry import MAX_ATTEMPTS, backoff_seconds
 
 API_VERSION = "2026-10"
 GRAPHQL_PATH = f"/admin/api/{API_VERSION}/graphql.json"
+TOKEN_PATH = "/admin/oauth/access_token"
+# Shopify documents a client-credentials token as valid for 24 hours and says
+# its `expires_in` is always 86399; this is used only if a response lacks it.
+TOKEN_LIFETIME_SECONDS = 86399
+# Fetch a new token this long before the current one expires, so a request
+# that is slow or retried does not carry an expired one.
+TOKEN_REFRESH_MARGIN_SECONDS = 300
 BATCH_LIMIT = 250
 MAX_THROTTLE_RETRIES = 5
 # Used when a THROTTLED response carries no throttle status to compute a wait.
@@ -34,6 +46,12 @@ ACCESS_DENIED = "ACCESS_DENIED"
 CHANGE_FROM_QUANTITY_STALE = "CHANGE_FROM_QUANTITY_STALE"
 
 _log = logging.getLogger(__name__)
+# Token endpoint statuses that mean the client ID or secret is wrong.
+_REFUSED_CREDENTIALS = (
+    HTTPStatus.BAD_REQUEST,
+    HTTPStatus.UNAUTHORIZED,
+    HTTPStatus.FORBIDDEN,
+)
 
 _SET_QUANTITIES = """\
 mutation SetAvailable(
@@ -126,6 +144,10 @@ class ShopifyGraphQLError(ShopifyError):
         self.codes = codes
 
 
+class ShopifyCredentialsError(ShopifyError):
+    """Shopify refused the client credentials when asked for an access token."""
+
+
 class LocationError(ShopifyError):
     """The pinned location cannot be used: missing, inactive or not readable."""
 
@@ -166,14 +188,18 @@ class ShopifyClient:
         http: httpx.Client,
         *,
         sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._shop_domain = config.shop_domain
         self._pinned = httpx.URL(f"https://{config.shop_domain}")
         self._location_id = config.location_id
-        self._token = config.secrets.shopify_access_token
+        self._credentials = config.secrets.shopify_credentials
         self._http = http
         self._sleep = sleep
+        self._clock = clock
         self._throttle: _Throttle | None = None
+        self._fetched_token: Secret | None = None
+        self._refresh_at = 0.0
 
     def execute(
         self,
@@ -186,12 +212,30 @@ class ShopifyClient:
 
         Pass `idempotent=True` for a query to retry it on network errors and
         5xx. Never for a mutation: it may have been applied before failing.
+        A 401 with a fetched token fetches a new one and sends the request
+        once more: Shopify applies nothing it refuses as unauthorized.
         """
+        try:
+            return self._execute(query, variables, idempotent=idempotent)
+        except ShopifyHTTPError as error:
+            if error.status != HTTPStatus.UNAUTHORIZED or self._fetched_token is None:
+                raise
+        _log.warning("Shopify rejected the fetched access token, fetching a new one")
+        self._fetched_token = None
+        return self._execute(query, variables, idempotent=idempotent)
+
+    def _execute(
+        self,
+        query: str,
+        variables: Mapping[str, object] | None,
+        *,
+        idempotent: bool,
+    ) -> dict[str, object]:
         request = self._http.build_request(
             "POST",
             GRAPHQL_PATH,
             json={"query": query, "variables": dict(variables or {})},
-            headers={"X-Shopify-Access-Token": self._token.reveal()},
+            headers={"X-Shopify-Access-Token": self._access_token().reveal()},
         )
         require_pinned(request, self._pinned)
         where = describe(request)
@@ -223,6 +267,8 @@ class ShopifyClient:
         where = f"location {self._location_id} in shop {self._shop_domain}"
         try:
             data = self.execute(_LOCATION, {"id": self._location_id}, idempotent=True)
+        except ShopifyCredentialsError as error:
+            raise LocationError(str(error)) from None
         except ShopifyGraphQLError as error:
             if ACCESS_DENIED in error.codes:
                 raise LocationError(
@@ -280,6 +326,46 @@ class ShopifyClient:
         user_errors = _user_errors(result.get("userErrors"))
         if user_errors:
             raise _user_error(user_errors, batch.changes)
+
+    def _access_token(self) -> Secret:
+        if isinstance(self._credentials, Secret):
+            return self._credentials
+        if self._fetched_token is None or self._clock() >= self._refresh_at:
+            self._fetched_token = self._fetch_token(self._credentials)
+        return self._fetched_token
+
+    def _fetch_token(self, credentials: ShopifyClientCredentials) -> Secret:
+        """A new access token from the client-credentials grant."""
+        request = self._http.build_request(
+            "POST",
+            TOKEN_PATH,
+            data={
+                "client_id": credentials.client_id.reveal(),
+                "client_secret": credentials.client_secret.reveal(),
+                "grant_type": "client_credentials",
+            },
+        )
+        require_pinned(request, self._pinned)
+        where = describe(request)
+        fetched_at = self._clock()
+        try:
+            body = self._send(request, where, idempotent=True)
+        except ShopifyHTTPError as error:
+            if error.status not in _REFUSED_CREDENTIALS:
+                raise
+            raise ShopifyCredentialsError(
+                f"Shopify refused the client credentials for shop "
+                f"{self._shop_domain} ({error.status})"
+            ) from None
+        token = body.get("access_token")
+        lifetime = body.get("expires_in", TOKEN_LIFETIME_SECONDS)
+        if not isinstance(token, str) or not token:
+            raise ShopifyError(f"{where}: unexpected response")
+        if not is_integer(lifetime) or lifetime <= 0:
+            raise ShopifyError(f"{where}: unexpected response")
+        _log.info("fetched a Shopify access token valid for %d s", lifetime)
+        self._refresh_at = fetched_at + lifetime - TOKEN_REFRESH_MARGIN_SECONDS
+        return Secret(token)
 
     def _wait_for_budget(self) -> None:
         if self._throttle is None:

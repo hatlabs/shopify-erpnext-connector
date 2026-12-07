@@ -33,6 +33,7 @@ from shopify_erpnext_connector.shopify import (
     InventoryBatch,
     QuantityChange,
     ShopifyClient,
+    ShopifyCredentialsError,
     ShopifyError,
     ShopifyGraphQLError,
     ShopifyHTTPError,
@@ -50,6 +51,7 @@ AVAILABLE = "available"
 
 # Error codes recorded for failures that carry no Shopify code.
 TRANSPORT_FAILURE = "transport"
+CREDENTIALS_REFUSED = "credentials_refused"
 UNEXPECTED_RESPONSE = "unexpected_response"
 UNKNOWN_USER_ERROR = "unknown"
 
@@ -321,6 +323,8 @@ def _unplaced_code(error: ShopifyUserError, changes: tuple[QuantityChange, ...])
 def _failure_code(error: ShopifyError) -> str:
     if isinstance(error, ShopifyTransportError):
         return TRANSPORT_FAILURE
+    if isinstance(error, ShopifyCredentialsError):
+        return CREDENTIALS_REFUSED
     if isinstance(error, ShopifyHTTPError):
         return f"http_{error.status}"
     if isinstance(error, ShopifyGraphQLError):

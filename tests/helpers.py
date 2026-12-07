@@ -56,7 +56,7 @@ def make_config(
         secrets=Secrets(
             erpnext_api_key=Secret(ERPNEXT_API_KEY),
             erpnext_api_secret=Secret(ERPNEXT_API_SECRET),
-            shopify_access_token=Secret(SHOPIFY_ACCESS_TOKEN),
+            shopify_credentials=Secret(SHOPIFY_ACCESS_TOKEN),
             metrics_token=Secret("test-metrics-token"),
             operator_tokens={},
         ),
