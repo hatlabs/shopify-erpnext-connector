@@ -157,7 +157,8 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "The order is tagged as created in ERPNext first, so the "
             "connector books nothing for it, but the Sales Order the tag names "
             "is missing, belongs to another Shopify order, or the order has "
-            "more than one such tag."
+            "more than one such tag or has lost its tag. An order that lost "
+            "its tag stays ERPNext-first: the connector will not book it."
         ),
         what_to_do=(
             "Correct the tag to name this order's Sales Order, or set the "

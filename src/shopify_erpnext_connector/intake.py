@@ -693,8 +693,8 @@ def _record_order(
         connection.execute(
             "INSERT INTO orders (order_id, name, created_at, updated_at,"
             " classification, classified_at, dry_run, sales_order,"
-            " erpnext_first_check_due)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " erpnext_first_check_due, erpnext_first_tags)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 read.order_id,
                 read.name,
@@ -707,6 +707,7 @@ def _record_order(
                 if classification is Classification.ERPNEXT_FIRST
                 else None,
                 int(classification is Classification.ERPNEXT_FIRST),
+                len(tagged),
             ),
         )
         _append_record(
@@ -740,17 +741,20 @@ def _record_order(
                 },
             )
         erpnext_first = classification is Classification.ERPNEXT_FIRST
+        # With its tag removed the order keeps the Sales Order it was tagged
+        # with, for the operator to see.
         connection.execute(
             "UPDATE orders SET updated_at = ?, classification = ?,"
             " sales_order = CASE WHEN ? THEN ? ELSE sales_order END,"
-            " erpnext_first_check_due = ?"
+            " erpnext_first_check_due = ?, erpnext_first_tags = ?"
             " WHERE order_id = ?",
             (
                 utc_timestamp(read.updated_at),
                 classification.value,
-                erpnext_first,
+                erpnext_first and bool(tagged),
                 tag_sales_order,
                 int(erpnext_first),
+                len(tagged),
                 read.order_id,
             ),
         )
@@ -902,40 +906,45 @@ def _check_erpnext_first(
     kind = ProblemKind.ERPNEXT_FIRST_ORDER
     flagged = {p.subject for p in open_problems(connection) if p.kind == kind}
     rows = connection.execute(
-        "SELECT order_id, name, sales_order FROM orders"
+        "SELECT order_id, name, sales_order, erpnext_first_tags FROM orders"
         " WHERE classification = ? AND (erpnext_first_check_due = 1 OR order_id IN"
         " (SELECT subject FROM problems WHERE kind = ? AND resolved_at IS NULL))"
         " ORDER BY order_id",
         (Classification.ERPNEXT_FIRST.value, kind.value),
     ).fetchall()
-    checked = flagged | {order_id for order_id, _, _ in rows}
+    checked = flagged | {row[0] for row in rows}
     if not checked:
         return
     sales_orders = _sales_order_owners(
-        erpnext, [sales_order for _, _, sales_order in rows if sales_order]
+        erpnext, [sales_order for _, _, sales_order, tags in rows if tags == 1]
     )
     found: list[Problem] = []
-    for order_id, name, sales_order in rows:
-        reason = _erpnext_first_mismatch(order_id, sales_order, sales_orders)
+    for order_id, name, sales_order, tags in rows:
+        reason = _erpnext_first_mismatch(order_id, sales_order, tags, sales_orders)
         if reason is not None:
-            details = {
-                "Order": name,
-                "Sales Order": sales_order or "(several tags)",
-                "Reason": reason,
-            }
+            shown = "(several tags)" if tags > 1 else sales_order or "(none)"
+            details = {"Order": name, "Sales Order": shown, "Reason": reason}
             found.append(Problem(kind, order_id, details))
     record_check(connection, kind, found, now, checked=checked)
     with transaction(connection):
         connection.executemany(
             "UPDATE orders SET erpnext_first_check_due = 0 WHERE order_id = ?",
-            [(order_id,) for order_id, _, _ in rows],
+            [(row[0],) for row in rows],
         )
 
 
 def _erpnext_first_mismatch(
-    order_id: str, sales_order: str | None, owners: Mapping[str, str | None]
+    order_id: str,
+    sales_order: str | None,
+    tags: int,
+    owners: Mapping[str, str | None],
 ) -> str | None:
-    if sales_order is None:
+    if tags == 0:
+        return (
+            "The ERPNext-first tag was removed; the order stays ERPNext-first"
+            " and will not be booked by the connector"
+        )
+    if tags > 1 or sales_order is None:
         return "The order has more than one ERPNext-first tag"
     if sales_order not in owners:
         return "The tag's Sales Order was not found in ERPNext"

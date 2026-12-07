@@ -152,7 +152,8 @@ MIGRATIONS: tuple[str, ...] = (
     -- `shopify_order_id`. `updated_at` is the order's `updatedAt` when last
     -- read. Rows written in dry-run are deleted when orders are turned on.
     -- `erpnext_first_check_due` marks an ERPNext-first order recorded since
-    -- its tag's Sales Order was last checked.
+    -- its tag's Sales Order was last checked; `erpnext_first_tags` counts the
+    -- distinct Sales Orders its tags named when last read.
     CREATE TABLE orders (
         order_id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -166,7 +167,8 @@ MIGRATIONS: tuple[str, ...] = (
         sales_order TEXT,
         sales_invoice TEXT,
         erpnext_first_check_due INTEGER NOT NULL DEFAULT 0
-            CHECK (erpnext_first_check_due IN (0, 1))
+            CHECK (erpnext_first_check_due IN (0, 1)),
+        erpnext_first_tags INTEGER NOT NULL DEFAULT 0
     );
 
     -- One row per Shopify event, keyed by its source and the source's state

@@ -598,6 +598,39 @@ def test_a_flagged_erpnext_first_order_clears_once_its_sales_order_appears(
     assert world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER) == []
 
 
+def test_an_order_with_two_erpnext_first_tags_is_flagged(world: World) -> None:
+    world.erpnext.sales_orders[SALES_ORDER] = "1001"
+    other = "erpnext:SAL-ORD-2026-00002"
+    world.shop.add(placed(1001, CUTOVER + MINUTE, tags=(TAG, other)))
+
+    world.poll()
+
+    (problem,) = world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER)
+    assert problem.details["Sales Order"] == "(several tags)"
+    assert "more than one" in problem.details["Reason"]
+
+
+def test_a_removed_erpnext_first_tag_keeps_the_sales_order(world: World) -> None:
+    world.erpnext.sales_orders[SALES_ORDER] = "1001"
+    at = CUTOVER + MINUTE
+    world.shop.add(placed(1001, at, tags=(TAG,)))
+    world.poll()
+
+    world.shop.update(1001, at + MINUTE, tags=[])
+    world.poll(NOW + SECOND)
+
+    order = stored_order(world.store, "1001")
+    assert order is not None
+    assert order.classification is Classification.ERPNEXT_FIRST
+    assert order.sales_order == SALES_ORDER
+    (problem,) = world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER)
+    assert problem.details["Sales Order"] == SALES_ORDER
+    assert problem.details["Reason"] == (
+        "The ERPNext-first tag was removed; the order stays ERPNext-first"
+        " and will not be booked by the connector"
+    )
+
+
 def test_an_erpnext_outage_during_the_tag_check_defers_it(world: World) -> None:
     world.shop.add(placed(1001, CUTOVER + MINUTE, tags=(TAG,)))
     world.erpnext.down = True
