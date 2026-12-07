@@ -1,22 +1,30 @@
 """Shared test configuration: placeholder hosts, addresses and secrets."""
 
+import json
 import threading
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import unquote
+
+import httpx
 
 from shopify_erpnext_connector.config import (
     DEFAULT_API_PORT,
     DEFAULT_STORE_PATH,
+    EU_MEMBER_STATES,
     ApiConfig,
     Config,
     EmailConfig,
     Environment,
+    NamingSeries,
+    OrdersConfig,
     Secret,
     Secrets,
     WorkerConfig,
 )
+from shopify_erpnext_connector.order_checks import CUSTOM_FIELDS
 from shopify_erpnext_connector.worker import PassResult
 
 SHOP_DOMAIN = "example.myshopify.com"
@@ -97,3 +105,98 @@ class FakeWorker:
         if self.during_pass is not None:
             self.during_pass()
         return self.pass_result
+
+
+def make_orders_config() -> OrdersConfig:
+    return OrdersConfig(
+        company="Example Company",
+        cost_center="Main - EX",
+        customer_group="Shopify Customers",
+        default_customer="Shopify Guest",
+        naming_series=NamingSeries(
+            sales_order="SO-SHOP-.YYYY.-",
+            sales_invoice="SI-SHOP-.YYYY.-",
+            delivery_note="DN-SHOP-.YYYY.-",
+            payment_entry="PE-SHOP-.YYYY.-",
+        ),
+        debtors_account="Debtors - EX",
+        income_account="Sales - EX",
+        shipping_income_account="Shipping Income - EX",
+        vat_accounts={c: f"VAT {c} - EX" for c in sorted(EU_MEMBER_STATES)},
+        payment_accounts={
+            "shopify_payments": "Shopify Payments - EX",
+            "paypal": "PayPal - EX",
+        },
+        shipping_item="SHIPPING",
+        adjustment_item="ADJUSTMENT",
+        erpnext_first_tag_prefix="erpnext:",
+        poll_interval=None,
+        settle_time=timedelta(seconds=120),
+        shortfall_email_delay=timedelta(hours=24),
+    )
+
+
+Row = dict[str, object]
+
+
+class FakeErpNext:
+    """ERPNext's resource list as a mock transport, set up for `orders`.
+
+    Like Frappe v16, a list asking for a field the user cannot read, or one
+    the doctype lacks, is refused with 403.
+    """
+
+    def __init__(self, orders: OrdersConfig) -> None:
+        company = orders.company
+        self.fields: dict[str, set[str]] = {
+            doctype: {"name", *fields} for doctype, fields in CUSTOM_FIELDS.items()
+        }
+        self.unreadable: set[str] = set()
+        self.records: dict[str, dict[str, Row]] = {
+            "Company": {company: {}},
+            "Cost Center": {
+                orders.cost_center: {"company": company, "is_group": 0, "disabled": 0}
+            },
+            "Customer Group": {orders.customer_group: {"is_group": 0}},
+            "Customer": {orders.default_customer: {"disabled": 0}},
+            "Account": {
+                account: {"company": company, "is_group": 0, "disabled": 0}
+                for account in orders.accounts
+            },
+            "Item": {
+                item: {"disabled": 0, "is_stock_item": 0}
+                for item in (orders.shipping_item, orders.adjustment_item)
+            },
+        }
+        for doctype, rows in self.records.items():
+            if doctype in self.fields:
+                self.fields[doctype] |= {key for row in rows.values() for key in row}
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        doctype = unquote(request.url.path.removeprefix("/api/resource/"))
+        fields: list[str] = json.loads(request.url.params["fields"])
+        filters: list[list[object]] = json.loads(request.url.params["filters"])
+        records = self.records.get(doctype, {})
+        readable = self.fields.get(doctype)
+        if doctype in self.unreadable or (
+            readable is not None and not readable.issuperset(fields)
+        ):
+            return httpx.Response(403, json={"exc_type": "PermissionError"})
+        rows = [
+            {"name": name, **row}
+            for name, row in records.items()
+            if all(_matches(name, f) for f in filters)
+        ]
+        return httpx.Response(
+            200, json={"data": [{f: row.get(f) for f in fields} for row in rows]}
+        )
+
+
+def _matches(name: str, condition: list[object]) -> bool:
+    field_name, operator, value = condition
+    assert field_name == "name"
+    assert operator == "in"
+    assert isinstance(value, list)
+    return name in value
