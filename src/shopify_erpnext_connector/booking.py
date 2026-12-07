@@ -159,12 +159,11 @@ class Line:
 
 @dataclass(frozen=True)
 class TaxRow:
-    """An Actual row; `vat` rows keep Shopify's amount as entered."""
+    """An Actual row: ERPNext keeps its amount as entered."""
 
     account: str
     description: str
     amount: Decimal
-    vat: bool = False
 
 
 @dataclass(frozen=True)
@@ -285,7 +284,7 @@ def plan_placement(
             if reason not in reasons:
                 reasons.append(reason)
             return
-        taxes.append(TaxRow(vat_account, f"{_tax_title(sale)}: {what}", tax, True))
+        taxes.append(TaxRow(vat_account, f"{_tax_title(sale)}: {what}", tax))
 
     for sale in sales:
         if not isinstance(sale, dict):
@@ -564,7 +563,6 @@ def _selling_body(
                 "description": row.description,
                 "tax_amount": float(row.amount),
                 "cost_center": orders.cost_center,
-                "dont_recompute_tax": int(row.vat),
             }
             for row in placement.taxes
         ],

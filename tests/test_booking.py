@@ -130,9 +130,9 @@ def test_a_domestic_order_with_discount_and_shipping_matches_shopify() -> None:
         (item(1), 1, Decimal("14.35")),
     ]
     assert placement.taxes == (
-        TaxRow("VAT FI - EX", f"VAT 25.5%: {item(1)}", Decimal("7.31"), vat=True),
+        TaxRow("VAT FI - EX", f"VAT 25.5%: {item(1)}", Decimal("7.31")),
         TaxRow("Shipping Income - EX", "Shipping: Standard", Decimal("7.97")),
-        TaxRow("VAT FI - EX", "VAT 25.5%: shipping", Decimal("2.03"), vat=True),
+        TaxRow("VAT FI - EX", "VAT 25.5%: shipping", Decimal("2.03")),
     )
     assert placement.totals == Totals(
         net_total=Decimal("28.69"),
@@ -334,6 +334,9 @@ def test_sales_order_carries_the_shopify_order_and_ordered_lines() -> None:
         ("VAT FI - EX", 2.03),
     ]
     assert all(t["charge_type"] == "Actual" for t in taxes)
+    # ERPNext keeps an Actual row's amount anyway; without the flag it also
+    # fills the item-wise tax breakdown.
+    assert all("dont_recompute_tax" not in t for t in taxes)
 
 
 def test_sales_invoice_links_each_line_to_its_sales_order_line() -> None:
