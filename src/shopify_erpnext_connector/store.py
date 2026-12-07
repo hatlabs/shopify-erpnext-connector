@@ -228,7 +228,8 @@ MIGRATIONS: tuple[str, ...] = (
     """,
     """
     -- A failed event the connector must not retry by itself: retrying could
-    -- write a second document. Only an operator's re-run clears it.
+    -- write a second document. Nothing clears it yet: the operator's
+    -- order commands will.
     ALTER TABLE order_events ADD COLUMN halted INTEGER NOT NULL DEFAULT 0
         CHECK (halted IN (0, 1));
     """,
