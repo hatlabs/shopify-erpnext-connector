@@ -285,8 +285,13 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         ),
         what_to_do=(
             "Check whether the goods left the warehouse. If they did not, "
-            "cancel the listed Delivery Note in ERPNext by hand. This notice "
-            "closes once it has been emailed."
+            "cancel the listed Delivery Note in ERPNext by hand. If they did "
+            "and a new Shopify fulfillment replaces this one, cancel the "
+            "listed Delivery Note too: the connector then makes the new "
+            "fulfillment's Delivery Note. Do not amend it instead: the amended "
+            "copy of a Delivery Note the connector made keeps its key, which "
+            "ERPNext refuses as a duplicate. This notice closes once it has "
+            "been emailed."
         ),
     ),
     ProblemKind.PRE_CUTOVER_ORDER_EVENT: KindText(

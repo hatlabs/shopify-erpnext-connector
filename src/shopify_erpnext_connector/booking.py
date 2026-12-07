@@ -18,7 +18,9 @@ little stock keeps its draft and is retried with the order's backoff, as a
 stock shortfall whose email waits; it holds back the order's later
 fulfillments, never its payments. A fulfillment cancelled after its Delivery
 Note is flagged; cancelled while its Delivery Note waits for stock, the
-draft is deleted.
+draft is deleted. A fulfillment beyond what is left to deliver names the
+submitted Delivery Notes of the order's cancelled fulfillments, which a
+replacement fulfillment needs cancelled.
 
 Building the documents from Shopify's data is kept apart from the I/O
 that looks up and writes them. Every write is keyed (`insert_once`), so a
@@ -1211,12 +1213,18 @@ class _Booking:
         sales_order = _read_sales_order(
             self._erpnext.get_doc("Sales Order", booked.sales_order)
         )
+        try:
+            allocated = allocate_delivery(lines, sales_order)
+        except BookingBlocked as blocked:
+            raise BookingBlocked(
+                [*blocked.reasons, *self._replaced_notes(order)]
+            ) from None
         body = delivery_note_body(
             order_id=order.order_id,
             order_name=order.name,
             fulfillment_id=_fulfillment_id(event),
             sales_order=sales_order,
-            allocated=allocate_delivery(lines, sales_order),
+            allocated=allocated,
             orders=self._orders,
             warehouse=self._warehouse,
         )
@@ -1302,6 +1310,41 @@ class _Booking:
                 ("docstatus", "!=", _CANCELLED),
             ],
         )
+
+    def _replaced_notes(self, order: StoredOrder) -> list[str]:
+        """What to do about the submitted Delivery Notes of the order's
+        cancelled fulfillments, which may hold the goods a replacement
+        fulfillment ships. Cancelling one returns its quantities to the Sales
+        Order; amending it instead would copy its connector key, which the
+        key's unique index refuses."""
+        cancelled = sorted(
+            {
+                _fulfillment_id(e)
+                for e in order_events(self._connection, order.order_id)
+                if e.stream is Stream.FULFILLMENT and e.state == CANCELLED_STATE
+            }
+        )
+        if not cancelled:
+            return []
+        self._doing = _DELIVERY_NOTE
+        notes = self._erpnext.get_list(
+            _DELIVERY_NOTE,
+            fields=["name", "shopify_fulfillment_id"],
+            filters=[
+                ("shopify_fulfillment_id", "in", cancelled),
+                ("docstatus", "=", _SUBMITTED),
+            ],
+        )
+        reasons: list[str] = []
+        for note in notes:
+            name = _text(note.get("name"), _DELIVERY_NOTE)
+            reasons.append(
+                f"Delivery Note {name} still delivers cancelled fulfillment"
+                f" {note.get('shopify_fulfillment_id')}: if this fulfillment"
+                f" replaces it, cancel {name} and the connector then makes this"
+                " fulfillment's Delivery Note"
+            )
+        return reasons
 
     def _delete_drafts(self, notes: Sequence[Document]) -> dict[str, object]:
         """Delete the connector's drafts among `notes`; the record's entry."""

@@ -3,7 +3,8 @@
 Documents are kept per doctype. Inserts and submits compute what booking
 reads back, as ERPNext would for the connector's bodies: Sales Order and
 Sales Invoice totals, an invoice's outstanding amount and status, a Sales
-Order's delivered quantities and status after a Delivery Note. Names are
+Order's delivered quantities and status after a Delivery Note, and after
+its cancellation. Names are
 synthetic; customer data comes from the synthetic order fixtures.
 """
 
@@ -29,6 +30,7 @@ _PREFIXES = {
 _SELLING = ("Sales Order", "Sales Invoice")
 _CENT = Decimal("0.01")
 _SUBMITTED = 1
+_CANCELLED = 2
 _VALIDATION_BODY = {"exc_type": "ValidationError", "_server_messages": "[]"}
 # How Frappe answers a stock ledger that would go negative (read from code).
 _SHORTFALL_BODY = {"exc_type": "NegativeStockError", "_server_messages": "[]"}
@@ -207,6 +209,14 @@ class FakeDocuments:
             self._submit(doctype, doc)
         self.held_submits.clear()
 
+    def cancel(self, doctype: str, name: object) -> None:
+        """Cancel a submitted document by hand, as the operator would."""
+        doc = self.doc(doctype, name)
+        assert doc["docstatus"] == _SUBMITTED
+        doc["docstatus"] = _CANCELLED
+        if doctype == "Delivery Note":
+            self._deliver(doc, sign=-1)
+
     def _submit(self, doctype: str, doc: Document) -> None:
         if doctype == "Sales Order":
             for row in _rows(doc):
@@ -220,14 +230,15 @@ class FakeDocuments:
         if doctype == "Payment Entry":
             self._settle(doc)
 
-    def _deliver(self, note: Document) -> None:
+    def _deliver(self, note: Document, sign: int = 1) -> None:
         for row in _rows(note):
             order = self.doc("Sales Order", row["against_sales_order"])
             (line,) = [r for r in _rows(order) if r["name"] == row["so_detail"]]
-            line["delivered_qty"] = _float(line["delivered_qty"]) + _float(row["qty"])
+            delivered = sign * _float(row["qty"])
+            line["delivered_qty"] = _float(line["delivered_qty"]) + delivered
             rows = _rows(order)
-            if all(_float(r["delivered_qty"]) >= _float(r["qty"]) for r in rows):
-                order["status"] = "Completed"
+            done = all(_float(r["delivered_qty"]) >= _float(r["qty"]) for r in rows)
+            order["status"] = "Completed" if done else "To Deliver and Bill"
 
     def _settle(self, payment: Document) -> None:
         references = payment["references"]

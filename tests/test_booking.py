@@ -1569,6 +1569,45 @@ def test_a_fulfillment_cancelled_after_its_delivery_note_is_flagged(
     assert world.actions()[-1] == "flagged"
 
 
+def test_a_refulfillment_names_the_cancelled_fulfillments_delivery_note(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.run()
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[
+            shipped(1, [(1, 2)], "CANCELLED", updated=AFTER),
+            shipped(2, [(1, 2)], at=AFTER),
+        ],
+    )
+
+    result = world.run(AFTER + MINUTE)
+
+    assert result.failed == (ORDER_ID,)
+    (old,) = world.erpnext.submitted("Delivery Note")
+    assert old["shopify_fulfillment_id"] == "1"
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        f"Item {item(1)}: 2 fulfilled, 0 left to deliver on Sales Order SO-0001;"
+        f" Delivery Note {old['name']} still delivers cancelled fulfillment 1:"
+        f" if this fulfillment replaces it, cancel {old['name']} and the"
+        " connector then makes this fulfillment's Delivery Note"
+    )
+
+    world.erpnext.cancel("Delivery Note", old["name"])
+    result = world.run(AFTER + 2 * MINUTE)
+
+    assert result.progressed == (ORDER_ID,)
+    (new,) = world.erpnext.submitted("Delivery Note")
+    assert new["shopify_fulfillment_id"] == "2"
+    assert rows_of(new) == rows_of(old)
+    assert world.statuses()[fulfillment_key(2)] is EventStatus.APPLIED
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+
+
 def test_a_fulfillment_cancelled_while_short_withdraws_its_draft(
     world: World,
 ) -> None:

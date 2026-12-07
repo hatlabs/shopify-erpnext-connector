@@ -537,6 +537,13 @@ def test_delivery_emails_say_payments_may_wait_for_the_next_retry(
     assert "next retry" in text.what_is_wrong
 
 
+def test_cancelled_fulfillment_email_covers_a_replacement_fulfillment() -> None:
+    text = KIND_TEXTS[ProblemKind.ORDER_FULFILLMENT_CANCELLED]
+
+    assert "a new Shopify fulfillment replaces this one" in text.what_to_do
+    assert "Do not amend it" in text.what_to_do
+
+
 def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
     text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
 
