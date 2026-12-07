@@ -203,13 +203,20 @@ class ErpNextClient:
         status are set here, over anything in `body`. An insert whose outcome
         is unknown and that a lookup does not find raises
         `ErpNextOutcomeUnknownError` without being sent again.
+
+        Raises `ErpNextError` if the document ERPNext returns does not carry
+        the key, as when the API user may not write the key field: no lookup
+        would find it, so every call would insert another.
         """
         found = self.find_by_key(doctype, key)
         if found is not None:
             return found
         draft = {**body, CONNECTOR_KEY_FIELD: key, "docstatus": _DRAFT}
         request = self._build("POST", f"/api/resource/{_segment(doctype)}", json=draft)
-        return self._write_once(request, doctype, key, "insert", _is_any)
+        doc = self._write_once(request, doctype, key, "insert", _is_any)
+        if doc.get(CONNECTOR_KEY_FIELD) != key:
+            raise ErpNextError(f"{doctype} insert did not store {CONNECTOR_KEY_FIELD}")
+        return doc
 
     def insert_and_submit(
         self, doctype: str, key: str, body: Document, totals_match: TotalsCheck

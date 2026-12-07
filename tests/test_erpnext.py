@@ -586,6 +586,24 @@ def test_insert_once_posts_to_the_doctype_resource() -> None:
     assert post.url.raw_path == b"/api/resource/Sales%20Order"
 
 
+@pytest.mark.parametrize(
+    "stored", [{}, {CONNECTOR_KEY_FIELD: None}, {CONNECTOR_KEY_FIELD: "other"}]
+)
+def test_insert_that_did_not_store_the_key_raises_without_submitting(
+    stored: Document,
+) -> None:
+    answered: Document = {"name": "SO-0001", "docstatus": 0, **stored}
+    recorder = Recorder(listed(), httpx.Response(200, json={"data": answered}))
+
+    with pytest.raises(ErpNextError) as excinfo:
+        make_client(recorder).insert_and_submit(
+            "Sales Order", KEY, ORDER_BODY, lambda _draft: True
+        )
+
+    assert "connector_key" in str(excinfo.value)
+    assert [r.method for r in recorder.requests] == ["GET", "POST"]
+
+
 def test_insert_once_returns_a_found_document_without_inserting() -> None:
     erpnext = FakeErpNext(SUBMITTED)
 
