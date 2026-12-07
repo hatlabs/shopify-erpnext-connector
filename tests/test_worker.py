@@ -275,7 +275,8 @@ class FakeErpNext:
     """Items, Bins of one warehouse, Sales Orders and problem emails.
 
     `failing` names the reads that answer 500: "Bin poll", "Bin", "Item",
-    "Sales Order", or "Booking" for order booking's document reads.
+    "Sales Order", "Booking" for order booking's document reads, or
+    "Time zone".
     """
 
     def __init__(self) -> None:
@@ -349,6 +350,8 @@ class FakeErpNext:
             return self._make()
         if path.endswith("get_time_zone"):
             self.time_zone_reads += 1
+            if "Time zone" in self.failing:
+                return httpx.Response(500, json={})
         if self._booking(request):
             if (
                 "Booking" in self.failing
@@ -2375,6 +2378,34 @@ def test_a_server_error_on_a_booking_read_leaves_the_order_and_the_push(
     }
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
     assert world.shopify.available(1) == 5
+    world.store.close()
+
+
+def test_a_failed_time_zone_read_leaves_the_push_and_is_read_again(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    assert world.erpnext.time_zone_reads == 0
+    world.erpnext.failing.add("Time zone")
+    world.erpnext.set_bin(item_code(1), actual=5)
+
+    ticket = world.worker.request_pass()
+    world.worker.run_pass(NOW + SETTLE)
+
+    assert world.worker.wait_for_pass(ticket, 0) is PassResult.COMPLETED
+    assert world.erpnext.time_zone_reads > 0
+    assert world.erpnext.documents.writes == []
+    assert world.shopify.available(1) == 5
+
+    failed_reads = world.erpnext.time_zone_reads
+    world.erpnext.failing.discard("Time zone")
+    world.worker.run_pass(NOW + SETTLE + SECOND)
+
+    assert world.erpnext.time_zone_reads == failed_reads + 1
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
     world.store.close()
 
 
