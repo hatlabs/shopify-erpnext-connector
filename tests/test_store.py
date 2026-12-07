@@ -7,13 +7,18 @@ import pytest
 
 from shopify_erpnext_connector.store import (
     MIGRATIONS,
+    ORDER_PAYLOAD_RETENTION,
     PUSH_HISTORY_RETENTION,
+    OrderMode,
     StoreError,
     dry_run,
     migrate,
     open_store,
+    order_settings,
+    purge_order_payloads,
     purge_push_history,
     set_dry_run,
+    set_order_mode,
     transaction,
     utc_timestamp,
 )
@@ -270,6 +275,178 @@ def test_held_sku_changes_survive_the_accepted_sku_migration(db_path: Path) -> N
         "SELECT variant_id, bound_item_code, accepted_sku FROM sku_changes"
     ).fetchone()
     assert row == (VARIANT_ID, "TEST-OLD", None)
+    connection.close()
+
+
+ORDER_ID = "1001"
+OTHER_ORDER_ID = "1002"
+ORDER_TABLES = (
+    "orders",
+    "order_events",
+    "order_payloads",
+    "order_messages",
+    "order_records",
+)
+
+
+def add_order(connection: sqlite3.Connection, order_id: str, *, dry: bool) -> None:
+    stamp = utc_timestamp(NOW)
+    connection.execute(
+        "INSERT INTO orders (order_id, name, created_at, updated_at,"
+        " classification, classified_at, dry_run)"
+        " VALUES (?, ?, ?, ?, 'connector-owned', ?, ?)",
+        (order_id, f"#{order_id}", stamp, stamp, stamp, int(dry)),
+    )
+    connection.execute(
+        "INSERT INTO order_events (source_id, state, order_id, source, kind,"
+        " stream, occurred_at, recorded_at, status, data)"
+        " VALUES (?, '', ?, 'agreement', 'ORDER', 'accounting', ?, ?,"
+        " 'pending', '{}')",
+        (f"gid://shopify/OrderAgreement/{order_id}", order_id, stamp, stamp),
+    )
+    add_payload(connection, order_id, NOW)
+    add_message(connection, order_id, NOW)
+    connection.execute(
+        "INSERT INTO order_records (order_id, recorded_at, action, detail)"
+        " VALUES (?, ?, 'classified', '{}')",
+        (order_id, stamp),
+    )
+
+
+def add_payload(
+    connection: sqlite3.Connection, order_id: str, fetched_at: datetime
+) -> None:
+    connection.execute(
+        "INSERT INTO order_payloads (order_id, fetched_at, digest, payload)"
+        " VALUES (?, ?, ?, '{}')",
+        (order_id, utc_timestamp(fetched_at), utc_timestamp(fetched_at)),
+    )
+
+
+def add_message(
+    connection: sqlite3.Connection, order_id: str, recorded_at: datetime
+) -> None:
+    connection.execute(
+        "INSERT INTO order_messages (order_id, recorded_at, message)"
+        " VALUES (?, ?, 'synthetic validation message')",
+        (order_id, utc_timestamp(recorded_at)),
+    )
+
+
+def order_ids(connection: sqlite3.Connection, table: str) -> list[str]:
+    rows = connection.execute(f"SELECT order_id FROM {table} ORDER BY order_id")
+    return [order_id for (order_id,) in rows]
+
+
+def test_a_fresh_store_reads_no_orders(store: sqlite3.Connection) -> None:
+    settings = order_settings(store)
+
+    assert settings.mode is OrderMode.OFF
+    assert settings.cutover_at is None
+    assert settings.dry_run_started_at is None
+    assert settings.effective_cutover is None
+
+
+def test_dry_run_takes_its_start_as_a_provisional_cutover(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.DRY_RUN, NOW)
+    with transaction(store):
+        set_order_mode(store, OrderMode.OFF, NOW + timedelta(hours=1))
+    with transaction(store):
+        set_order_mode(store, OrderMode.DRY_RUN, NOW + timedelta(hours=2))
+
+    settings = order_settings(store)
+    assert settings.mode is OrderMode.DRY_RUN
+    assert settings.dry_run_started_at == NOW
+    assert settings.effective_cutover == NOW
+    assert settings.cutover_at is None
+
+
+def test_turning_orders_on_records_the_cutover_and_drops_dry_run_rows(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.DRY_RUN, NOW)
+    add_order(store, ORDER_ID, dry=True)
+    add_order(store, OTHER_ORDER_ID, dry=False)
+    store.execute(
+        "INSERT INTO order_watermark (id, updated_at) VALUES (1, ?)",
+        (utc_timestamp(NOW),),
+    )
+    cutover = NOW + timedelta(days=1)
+
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, cutover)
+
+    settings = order_settings(store)
+    assert settings.mode is OrderMode.ON
+    assert settings.cutover_at == cutover
+    assert settings.effective_cutover == cutover
+    assert settings.dry_run_started_at is None
+    for table in ORDER_TABLES:
+        assert order_ids(store, table) == [OTHER_ORDER_ID]
+    assert store.execute("SELECT count(*) FROM order_watermark").fetchone() == (0,)
+
+
+def test_turning_orders_on_again_keeps_the_cutover_and_the_ledger(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+    add_order(store, ORDER_ID, dry=False)
+    with transaction(store):
+        set_order_mode(store, OrderMode.OFF, NOW + timedelta(hours=1))
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW + timedelta(hours=2))
+
+    assert order_settings(store).cutover_at == NOW
+    assert order_ids(store, "orders") == [ORDER_ID]
+
+
+def test_dry_run_is_refused_after_the_cutover(store: sqlite3.Connection) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+
+    with pytest.raises(ValueError, match="cutover"), transaction(store):
+        set_order_mode(store, OrderMode.DRY_RUN, NOW)
+
+    assert order_settings(store).mode is OrderMode.ON
+
+
+def test_purge_deletes_order_payloads_and_messages_past_retention(
+    store: sqlite3.Connection,
+) -> None:
+    add_order(store, ORDER_ID, dry=False)
+    old = NOW - ORDER_PAYLOAD_RETENTION - timedelta(microseconds=1)
+    at_cutoff = NOW - ORDER_PAYLOAD_RETENTION
+    for moment in (old, at_cutoff):
+        add_payload(store, OTHER_ORDER_ID, moment)
+        add_message(store, OTHER_ORDER_ID, moment)
+
+    purged = purge_order_payloads(store, NOW)
+
+    assert purged == 2
+    assert order_ids(store, "order_payloads") == [ORDER_ID, OTHER_ORDER_ID]
+    assert order_ids(store, "order_messages") == [ORDER_ID, OTHER_ORDER_ID]
+    for table in ("orders", "order_events", "order_records"):
+        assert order_ids(store, table) == [ORDER_ID]
+
+
+def test_order_payload_retention_is_ninety_days() -> None:
+    assert timedelta(days=90) == ORDER_PAYLOAD_RETENTION
+
+
+def test_a_store_from_before_order_intake_keeps_its_settings(db_path: Path) -> None:
+    connection = sqlite3.connect(db_path, isolation_level=None)
+    migrate(connection, MIGRATIONS[:5])
+    set_dry_run(connection, False)
+
+    migrate(connection, MIGRATIONS)
+
+    assert dry_run(connection) is False
+    assert order_settings(connection).mode is OrderMode.OFF
     connection.close()
 
 
