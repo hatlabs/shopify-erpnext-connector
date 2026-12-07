@@ -11,8 +11,7 @@ Expired, is retried on a later pass. A failed `make` can have committed its
 Communication before answering, so a retry may duplicate the email; that is
 accepted. Attempts are bounded per problem version and spaced apart, so a
 broken mail account does not repeat the email every pass. A stock shortfall
-is not emailed until it has been open for `shortfall_email_delay`, counted
-from when it opened, so a change in it does not restart the wait.
+is not emailed until its delay is over (`email_waits`).
 """
 
 import html
@@ -31,6 +30,7 @@ from shopify_erpnext_connector.problems import (
     CLI_NAME,
     ProblemKind,
     StoredProblem,
+    email_waits,
     forget_communication,
     problem_key,
     record_communication,
@@ -39,7 +39,7 @@ from shopify_erpnext_connector.problems import (
     show_command,
     unsent_emails,
 )
-from shopify_erpnext_connector.store import parse_utc_timestamp, utc_timestamp
+from shopify_erpnext_connector.store import utc_timestamp
 
 MAKE_METHOD = "frappe.core.doctype.communication.email.make"
 # Read replaces Sent when the recipient opens the email and the mail account
@@ -386,10 +386,8 @@ def _advance(
 def _may_send(problem: StoredProblem, config: Config, now: datetime) -> bool:
     if problem.email_attempts >= MAX_EMAIL_ATTEMPTS:
         return False
-    if problem.kind is ProblemKind.ORDER_STOCK_SHORTFALL and config.orders is not None:
-        opened = parse_utc_timestamp(problem.opened_at)
-        if now < opened + config.orders.shortfall_email_delay:
-            return False
+    if email_waits(problem, config.orders, now):
+        return False
     last = problem.last_email_attempt_at
     # Stored timestamps are fixed-width UTC, so they order as strings.
     return last is None or last <= utc_timestamp(now - EMAIL_RETRY_INTERVAL)

@@ -388,7 +388,7 @@ class ApiServer:
                 ),
                 "push_lag_seconds": self._push_lag(connection),
                 "open_problems": sum(count_open_problems(connection).values()),
-                "unsent_emails": count_unsent_emails(connection),
+                "unsent_emails": self._unsent_emails(connection),
             },
         )
 
@@ -712,8 +712,8 @@ class ApiServer:
             ),
             _Gauge(
                 "connector_unsent_emails",
-                "Open problems whose email has not been confirmed sent.",
-                {"": count_unsent_emails(connection)},
+                "Open problems whose email is due and not confirmed sent.",
+                {"": self._unsent_emails(connection)},
             ),
             _Gauge(
                 "connector_dry_run",
@@ -729,6 +729,9 @@ class ApiServer:
         ]
         text = "\n".join(gauge.render() for gauge in gauges) + "\n"
         return _Response(HTTPStatus.OK, text.encode(), METRICS_CONTENT_TYPE)
+
+    def _unsent_emails(self, connection: sqlite3.Connection) -> int:
+        return count_unsent_emails(connection, self._config.orders, self._clock())
 
     def _push_lag(self, connection: sqlite3.Connection) -> float:
         """Seconds the oldest value not yet pushed has waited; 0 if none waits."""

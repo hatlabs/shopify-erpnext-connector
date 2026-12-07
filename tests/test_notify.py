@@ -35,6 +35,7 @@ from shopify_erpnext_connector.problems import (
 from shopify_erpnext_connector.store import open_store
 
 NOW = datetime(2026, 11, 12, 10, 0, tzinfo=UTC)
+ORDERS = make_orders_config()
 VARIANT = "gid://shopify/ProductVariant/1001"
 OTHER_VARIANT = "gid://shopify/ProductVariant/1002"
 # run_pass sends from production by default.
@@ -281,14 +282,14 @@ def test_delivery_not_sent_keeps_the_email_pending_and_counted(
     run_pass(store, erpnext, [unbound()])
 
     assert is_pending(store)
-    assert count_unsent_emails(store) == 1
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
 
     erpnext.set_status("comm0001", "Sent")
     run_pass(store, erpnext, [unbound()])
 
     assert len(erpnext.make_calls) == 1
     assert not is_pending(store)
-    assert count_unsent_emails(store) == 0
+    assert count_unsent_emails(store, ORDERS, NOW) == 0
 
 
 def test_email_read_before_its_status_was_seen_counts_as_delivered(
@@ -349,7 +350,7 @@ def test_no_email_after_the_attempts_run_out_and_it_counts_as_unsent(
 
     assert len(erpnext.make_calls) == MAX_EMAIL_ATTEMPTS
     assert is_pending(store)
-    assert count_unsent_emails(store) == 1
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
 
 
 def test_changed_fingerprint_resets_the_attempts(
@@ -407,7 +408,7 @@ def test_sending_disabled_records_the_problem_without_calling_erpnext(
 
     assert erpnext.requests == []
     assert is_pending(store)
-    assert count_unsent_emails(store) == 1
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
 
 
 def test_resolved_problem_is_not_sent(
@@ -499,7 +500,7 @@ def test_queued_email_is_rechecked_each_pass_without_resending(
 
     assert len(erpnext.make_calls) == 1
     assert email_attempts(store) == 1
-    assert count_unsent_emails(store) == 1
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
 
     erpnext.set_status("comm0001", "Sent")
     run_pass(
@@ -532,7 +533,6 @@ def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
     assert "books the order itself" not in text.what_to_do
 
 
-ORDERS = make_orders_config()
 SHORTFALL_DELAY = ORDERS.shortfall_email_delay
 
 

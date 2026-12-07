@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from helpers import FakeWorker, PassRequest, make_config
+from helpers import FakeWorker, PassRequest, make_config, make_orders_config
 
 from shopify_erpnext_connector import api
 from shopify_erpnext_connector.api import (
@@ -91,6 +91,7 @@ def server(store_path: Path, worker: FakeWorker, clock: Clock) -> Iterator[ApiSe
         config,
         store_path=store_path,
         api=ApiConfig(port=0),
+        orders=make_orders_config(),
         secrets=replace(
             config.secrets,
             metrics_token=Secret(METRICS_TOKEN),
@@ -508,6 +509,21 @@ def test_push_lag_ignores_a_dirty_item_that_is_not_bound(
     clock.now = NOW + timedelta(seconds=20)
 
     assert metrics(client)["connector_push_lag_seconds"] == 0
+
+
+def test_a_shortfall_within_its_email_delay_is_not_an_unsent_email(
+    client: httpx.Client, store: sqlite3.Connection, clock: Clock
+) -> None:
+    shortfall = Problem(ProblemKind.ORDER_STOCK_SHORTFALL, "1001", {"Order": "#1001"})
+    record_check(store, ProblemKind.ORDER_STOCK_SHORTFALL, [shortfall], NOW)
+
+    assert metrics(client)["connector_unsent_emails"] == 0
+    assert client.get("/status", headers=operator()).json()["unsent_emails"] == 0
+
+    clock.now = NOW + make_orders_config().shortfall_email_delay
+
+    assert metrics(client)["connector_unsent_emails"] == 1
+    assert client.get("/status", headers=operator()).json()["unsent_emails"] == 1
 
 
 def test_metrics_report_problems_by_kind_emails_and_dry_run(

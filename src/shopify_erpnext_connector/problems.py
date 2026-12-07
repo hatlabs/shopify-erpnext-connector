@@ -20,8 +20,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
-from shopify_erpnext_connector.config import Environment
-from shopify_erpnext_connector.store import transaction, utc_timestamp
+from shopify_erpnext_connector.config import Environment, OrdersConfig
+from shopify_erpnext_connector.store import (
+    parse_utc_timestamp,
+    transaction,
+    utc_timestamp,
+)
 
 CLI_NAME = "shopify-erpnext-connector"
 
@@ -216,16 +220,29 @@ def unsent_emails(connection: sqlite3.Connection) -> list[StoredProblem]:
     return [problem for problem in open_problems(connection) if problem.email_pending]
 
 
-def count_unsent_emails(connection: sqlite3.Connection) -> int:
-    """The unsent-email metric: open problems whose email is not yet Sent.
+def email_waits(
+    problem: StoredProblem, orders: OrdersConfig | None, now: datetime
+) -> bool:
+    """Whether the problem's email is not due yet: a stock shortfall is
+    emailed only once it has been open for `shortfall_email_delay`, counted
+    from when it opened, so a change in it does not restart the wait."""
+    if problem.kind is not ProblemKind.ORDER_STOCK_SHORTFALL or orders is None:
+        return False
+    return now < parse_utc_timestamp(problem.opened_at) + orders.shortfall_email_delay
+
+
+def count_unsent_emails(
+    connection: sqlite3.Connection, orders: OrdersConfig | None, now: datetime
+) -> int:
+    """The unsent-email metric: open problems whose email is due and not yet
+    Sent.
 
     An email whose send attempts ran out stays pending, so it counts here
     until the problem resolves or changes.
     """
-    row = connection.execute(
-        "SELECT count(*) FROM problems WHERE resolved_at IS NULL AND email_pending = 1"
-    ).fetchone()
-    return row[0]
+    return sum(
+        not email_waits(problem, orders, now) for problem in unsent_emails(connection)
+    )
 
 
 # The email-state updates below match the fingerprint, so an outcome for a
