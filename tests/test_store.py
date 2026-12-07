@@ -338,6 +338,26 @@ def order_ids(connection: sqlite3.Connection, table: str) -> list[str]:
     return [order_id for (order_id,) in rows]
 
 
+def test_order_events_survive_the_halted_migration_not_halted(
+    db_path: Path,
+) -> None:
+    connection = sqlite3.connect(db_path, isolation_level=None)
+    migrate(connection, MIGRATIONS[:6])
+    connection.execute(
+        "INSERT INTO order_events (source_id, state, order_id, source, kind,"
+        " stream, occurred_at, recorded_at, status, data) VALUES"
+        " ('gid://shopify/OrderAgreement/1', '', '1001', 'agreement', 'ORDER',"
+        " 'accounting', '2026-11-12T10:00:00.000000Z',"
+        " '2026-11-12T10:00:00.000000Z', 'failed', '{}')"
+    )
+
+    migrate(connection, MIGRATIONS)
+
+    row = connection.execute("SELECT status, halted FROM order_events").fetchone()
+    assert row == ("failed", 0)
+    connection.close()
+
+
 def test_a_fresh_store_reads_no_orders(store: sqlite3.Connection) -> None:
     settings = order_settings(store)
 
