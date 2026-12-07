@@ -42,6 +42,11 @@ CUSTOM_FIELDS: Mapping[str, tuple[str, ...]] = {
 # How Frappe refuses a list naming a field that is missing or unreadable.
 _REFUSED_FIELD_STATUSES = (HTTPStatus.FORBIDDEN, HTTPStatus.EXPECTATION_FAILED)
 
+# The DocField flags `connector_key` needs set, and the permission level
+# every role with access to a doctype can write.
+_KEY_FLAGS = ("unique", "no_copy")
+_BASE_PERMLEVEL = 0
+
 
 # The Account fields that say what an account may book, and their labels.
 _ACCOUNT_TYPE_FIELDS: Mapping[str, str] = {
@@ -56,42 +61,47 @@ class OrderSetupError(Exception):
 
 def check_order_setup(erpnext: ErpNextClient, orders: OrdersConfig) -> None:
     """Raise `OrderSetupError` naming every missing or unusable field and master,
-    and every `connector_key` Custom Field not marked unique.
+    and every property a `connector_key` field lacks.
 
     ERPNext errors other than a refused read propagate: they say nothing
     about the setup.
     """
     problems: list[str] = []
     for doctype, fields in CUSTOM_FIELDS.items():
-        problems += _field_problems(erpnext, doctype, fields)
-    problems += _key_uniqueness_problems(erpnext)
+        missing = _unreadable_fields(erpnext, doctype, fields)
+        if missing is None:
+            problems.append(f"the connector's ERPNext user cannot read {doctype}")
+            continue
+        problems += [
+            f"ERPNext has no field {field} on {doctype} that the connector can read"
+            for field in fields
+            if field in missing
+        ]
+        if CONNECTOR_KEY_FIELD in fields and CONNECTOR_KEY_FIELD not in missing:
+            problems += _key_field_problems(erpnext, doctype)
     problems += _master_problems(erpnext, orders)
     if problems:
         raise OrderSetupError("; ".join(problems))
 
 
-def _field_problems(
+def _unreadable_fields(
     erpnext: ErpNextClient, doctype: str, fields: Sequence[str]
-) -> list[str]:
+) -> set[str] | None:
+    """The fields the connector cannot read, or None if it cannot read the
+    doctype at all."""
     # Frappe v16 refuses a list naming a field the user cannot read, including
     # one the doctype lacks, with 403, as it refuses an unreadable doctype
     # (read from code); other versions may answer 417, or drop the field from
     # the rows. One list asks for all fields; only a refusal is narrowed down
     # field by field.
     missing = _missing_fields(erpnext, doctype, ["name", *fields])
-    if missing is None:
-        if _missing_fields(erpnext, doctype, ["name"]) is None:
-            return [f"the connector's ERPNext user cannot read {doctype}"]
-        missing = {
-            field
-            for field in fields
-            if _missing_fields(erpnext, doctype, [field]) != set()
-        }
-    return [
-        f"ERPNext has no field {field} on {doctype} that the connector can read"
-        for field in fields
-        if field in missing
-    ]
+    if missing is not None:
+        return missing
+    if _missing_fields(erpnext, doctype, ["name"]) is None:
+        return None
+    return {
+        field for field in fields if _missing_fields(erpnext, doctype, [field]) != set()
+    }
 
 
 def _missing_fields(
@@ -110,30 +120,42 @@ def _missing_fields(
     return {field for field in fields if rows and field not in rows[0]}
 
 
-def _key_uniqueness_problems(erpnext: ErpNextClient) -> list[str]:
-    # A write that commits after the connector gave up on it can race the next
-    # pass's insert; only a unique index stops that from making a second
-    # document. Frappe stores an empty unique value as NULL, so documents
-    # without a key do not collide.
-    doctypes = [
-        doctype
-        for doctype, fields in CUSTOM_FIELDS.items()
-        if CONNECTOR_KEY_FIELD in fields
-    ]
+def _key_field_problems(erpnext: ErpNextClient, doctype: str) -> list[str]:
+    """Why the doctype's `connector_key` cannot hold one document per key.
+
+    A write that commits after the connector gave up on it can race the next
+    pass's insert; only a unique index stops a second document. Frappe stores
+    an empty unique value as NULL, so documents without a key do not collide.
+    Cancel then Amend, and Duplicate, copy every field not marked `no_copy`,
+    so the copy would collide with the original. A field above permission
+    level 0 is dropped from an insert by a role that may not write that
+    level, leaving a document no lookup by key finds.
+    """
     try:
-        rows = erpnext.get_list(
-            "Custom Field",
-            fields=["dt", "unique"],
-            filters=[("dt", "in", doctypes), ("fieldname", "=", CONNECTOR_KEY_FIELD)],
-        )
+        meta = erpnext.get_meta(doctype)
     except ErpNextPermissionError:
-        return ["the connector's ERPNext user cannot read Custom Field"]
-    unique = {row.get("dt") for row in rows if row.get("unique")}
-    return [
-        f"ERPNext's Custom Field {CONNECTOR_KEY_FIELD} on {doctype} is not unique"
-        for doctype in doctypes
-        if doctype not in unique
+        return [f"the connector's ERPNext user cannot read the metadata of {doctype}"]
+    fields = meta.get("fields")
+    key_field = next(
+        (
+            field
+            for field in (fields if isinstance(fields, list) else [])
+            if isinstance(field, dict) and field.get("fieldname") == CONNECTOR_KEY_FIELD
+        ),
+        None,
+    )
+    if key_field is None:
+        return [f"ERPNext has no field {CONNECTOR_KEY_FIELD} on {doctype}"]
+    what = f"ERPNext's {CONNECTOR_KEY_FIELD} on {doctype}"
+    problems = [
+        f"{what} is not {flag}" for flag in _KEY_FLAGS if not key_field.get(flag)
     ]
+    permlevel = key_field.get("permlevel", _BASE_PERMLEVEL)
+    if permlevel != _BASE_PERMLEVEL:
+        problems.append(
+            f"{what} has permission level {permlevel}, not {_BASE_PERMLEVEL}"
+        )
+    return problems
 
 
 def _master_problems(erpnext: ErpNextClient, orders: OrdersConfig) -> list[str]:

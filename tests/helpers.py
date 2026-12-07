@@ -146,8 +146,9 @@ class FakeErpNext:
     Like Frappe v16, a list asking for a field the user cannot read, or one
     the doctype lacks, is refused with `unknown_field_status` (403); with
     None the list answers and drops the field from its rows instead.
-    `key_unique` holds each doctype's `connector_key` Custom Field and its
-    `unique` flag.
+    Its desk metadata lists each doctype's `fields`, with `connector_key`
+    carrying the properties in `key_field`; `meta_status` answers a
+    doctype's metadata with an error status instead.
     """
 
     def __init__(self, orders: OrdersConfig) -> None:
@@ -157,11 +158,12 @@ class FakeErpNext:
         }
         self.unreadable: set[str] = set()
         self.unknown_field_status: int | None = 403
-        self.key_unique: dict[str, int] = {
-            doctype: 1
+        self.key_field: dict[str, dict[str, int]] = {
+            doctype: {"unique": 1, "no_copy": 1, "permlevel": 0}
             for doctype, fields in CUSTOM_FIELDS.items()
             if CONNECTOR_KEY_FIELD in fields
         }
+        self.meta_status: dict[str, int] = {}
         self.records: dict[str, dict[str, Row]] = {
             "Company": {company: {}},
             "Cost Center": {
@@ -201,6 +203,8 @@ class FakeErpNext:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.url.path.startswith("/api/method/"):
+            return self._meta(request)
         doctype = unquote(request.url.path.removeprefix("/api/resource/"))
         fields: list[str] = json.loads(request.url.params["fields"])
         filters: list[list[object]] = json.loads(request.url.params["filters"])
@@ -209,8 +213,6 @@ class FakeErpNext:
         unknown = set() if readable is None else set(fields) - readable
         if doctype in self.unreadable:
             return httpx.Response(403, json={"exc_type": "PermissionError"})
-        if doctype == "Custom Field":
-            return self._key_custom_fields(fields, filters)
         if unknown and self.unknown_field_status is not None:
             return httpx.Response(self.unknown_field_status, json={})
         rows = [
@@ -227,22 +229,20 @@ class FakeErpNext:
             },
         )
 
-    def _key_custom_fields(
-        self, fields: list[str], filters: list[list[object]]
-    ) -> httpx.Response:
-        dt_filter, fieldname_filter = filters
-        assert dt_filter[:2] == ["dt", "in"]
-        assert fieldname_filter == ["fieldname", "=", CONNECTOR_KEY_FIELD]
-        doctypes = dt_filter[2]
-        assert isinstance(doctypes, list)
-        rows = [
-            {"dt": dt, "fieldname": CONNECTOR_KEY_FIELD, "unique": unique}
-            for dt, unique in self.key_unique.items()
-            if dt in doctypes
+    def _meta(self, request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/api/method/frappe.desk.form.load.getdoctype"
+        doctype = request.url.params["doctype"]
+        if doctype in self.meta_status:
+            return httpx.Response(self.meta_status[doctype], json={})
+        fields = [
+            {
+                "fieldname": fieldname,
+                **(self.key_field[doctype] if fieldname == CONNECTOR_KEY_FIELD else {}),
+            }
+            for fieldname in sorted(self.fields[doctype])
         ]
-        return httpx.Response(
-            200, json={"data": [{f: row[f] for f in fields} for row in rows]}
-        )
+        return httpx.Response(200, json={"docs": [{"name": doctype, "fields": fields}]})
 
 
 def _matches(name: str, condition: list[object]) -> bool:
