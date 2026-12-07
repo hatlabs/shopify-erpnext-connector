@@ -514,3 +514,12 @@ def test_order_failed_email_warns_that_booking_by_hand_books_twice() -> None:
 
     assert "book the order by hand" not in text.what_to_do
     assert "twice" in text.what_to_do
+
+
+def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
+    text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
+
+    assert "will not retry" in text.what_is_wrong
+    assert "by hand" in text.what_to_do
+    assert "twice" not in text.what_to_do
+    assert "books the order itself" not in text.what_to_do

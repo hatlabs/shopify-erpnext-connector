@@ -38,6 +38,9 @@ class ProblemKind(StrEnum):
     ORDER_UNREADABLE = "order_unreadable"
     # An order event that could not be applied; the order's later events wait.
     ORDER_EVENT_FAILED = "order_event_failed"
+    # An order event the connector will not retry, since a retry could write a
+    # second document; the operator finishes the order by hand.
+    ORDER_EVENT_HALTED = "order_event_halted"
     # Notices: opened once for new order events, resolved once emailed.
     PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
     MANUAL_ORDER_EVENT = "manual_order_event"

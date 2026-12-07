@@ -184,9 +184,9 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         subject_label="Shopify order",
         what_is_wrong=(
             "The connector could not book the listed event of this order in "
-            "ERPNext, so the order's later payments wait. Unless the reason "
-            "says the connector stopped, it tries again at growing intervals "
-            "and closes this problem once the event is booked."
+            "ERPNext, so the order's later payments wait. It tries again at "
+            "growing intervals and closes this problem once the event is "
+            "booked."
         ),
         what_to_do=(
             "Fix what the reason names: bind the SKU to a sales Item, or "
@@ -194,6 +194,21 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "the order itself once the cause is gone. Do not book it by hand "
             "while this problem is open: the connector would book it twice. "
             "The connector's record of the order shows what it wrote so far."
+        ),
+    ),
+    ProblemKind.ORDER_EVENT_HALTED: KindText(
+        title="Shopify order the connector stopped booking",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "The connector stopped booking the listed event of this order in "
+            "ERPNext and will not retry it, since a retry could write a second "
+            "document. The order's later payments wait."
+        ),
+        what_to_do=(
+            "Compare the order's documents in ERPNext with the connector's "
+            "record of the order, which shows what it wrote so far, and "
+            "finish booking the order there by hand. The connector does not "
+            "book this order again."
         ),
     ),
     ProblemKind.ORDER_VAT_ID: KindText(

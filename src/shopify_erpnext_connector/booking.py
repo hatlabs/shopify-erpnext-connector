@@ -1360,8 +1360,18 @@ class _Booking:
                     ),
                 )
             if not self._dry:
-                problem = _problem(order, event, reasons, self._documents)
+                problem = _problem(order, event, reasons, self._documents, halt=halt)
                 record_found(self._connection, [problem], self._now)
+        if halt and not self._dry:
+            # The halt replaces an earlier failure of the order, which said the
+            # connector would retry.
+            record_check(
+                self._connection,
+                ProblemKind.ORDER_EVENT_FAILED,
+                [],
+                self._now,
+                checked={order.order_id},
+            )
         _log.warning("order %s: %s %s", order.order_id, event.key, "; ".join(reasons))
 
     def _recorded(
@@ -1417,6 +1427,8 @@ def _problem(
     event: StoredEvent,
     reasons: Sequence[str],
     documents: Sequence[str] = (),
+    *,
+    halt: bool = False,
 ) -> Problem:
     details = {
         "Order": order.name,
@@ -1425,7 +1437,8 @@ def _problem(
     }
     if documents:
         details["In ERPNext so far"] = ", ".join(documents)
-    return Problem(ProblemKind.ORDER_EVENT_FAILED, order.order_id, details)
+    kind = ProblemKind.ORDER_EVENT_HALTED if halt else ProblemKind.ORDER_EVENT_FAILED
+    return Problem(kind, order.order_id, details)
 
 
 def _set_status(

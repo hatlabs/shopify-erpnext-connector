@@ -973,8 +973,9 @@ def test_an_insert_stored_without_its_key_halts_the_order(world: World) -> None:
     assert first.failed == (ORDER_ID,)
     assert second == BookingPass(failed=(), progressed=())
     assert len(world.erpnext.of("Sales Order")) == 1
-    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
     assert "will not retry" in problem.details["Reason"]
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
 
 
 def test_a_repeated_failure_is_recorded_and_reported_once(world: World) -> None:
@@ -999,8 +1000,9 @@ def test_a_halt_after_a_failure_is_recorded(world: World) -> None:
     assert world.actions() == ["classified", "failed", "failed"]
     last = order_record(world.store, ORDER_ID)[-1].detail
     assert last["halted"] is True
-    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
     assert "will not retry" in problem.details["Reason"]
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
 
 
 def test_an_unknown_outcome_is_left_to_the_next_pass(world: World) -> None:
