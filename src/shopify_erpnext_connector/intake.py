@@ -21,7 +21,8 @@ the cutover, are not booked: their events after the cutover that change the
 order (edits, refunds, cancellations, fulfillments) are recorded as manual
 and emailed once; the rest are skipped. ERPNext-first orders, tagged with
 the configured prefix and a Sales Order name, are skipped entirely; the tag's
-Sales Order is checked whenever the order is read and while it is flagged.
+Sales Order is checked after each read of the order, by a later poll if this
+one fails first, and while the order is flagged.
 Every other order is connector-owned. A connector-owned order that gets the
 tag before any of its events was applied becomes ERPNext-first: the tag can
 be added after the order is created. Until edits, refunds and cancellations
@@ -41,7 +42,7 @@ import hashlib
 import json
 import logging
 import sqlite3
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -368,12 +369,14 @@ def poll_orders(
         )
         record_check(connection, ProblemKind.ORDER_ACCESS, [access], now)
         _log.warning("order intake stopped: Shopify withholds customer data")
-        return
-    record_check(connection, ProblemKind.ORDER_ACCESS, [], now)
-    record_check(connection, ProblemKind.ORDER_UNREADABLE, [], now, checked=readable)
-    if read_ids:
-        _log.info("order intake read %d changed orders", len(read_ids))
-    _check_erpnext_first(connection, erpnext, read_ids, now)
+    else:
+        record_check(connection, ProblemKind.ORDER_ACCESS, [], now)
+        record_check(
+            connection, ProblemKind.ORDER_UNREADABLE, [], now, checked=readable
+        )
+        if read_ids:
+            _log.info("order intake read %d changed orders", len(read_ids))
+    _check_erpnext_first(connection, erpnext, now)
 
 
 def stored_order(connection: sqlite3.Connection, order_id: str) -> StoredOrder | None:
@@ -689,8 +692,9 @@ def _record_order(
         classification, reason = _classify(read, tagged, cutover)
         connection.execute(
             "INSERT INTO orders (order_id, name, created_at, updated_at,"
-            " classification, classified_at, dry_run, sales_order)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " classification, classified_at, dry_run, sales_order,"
+            " erpnext_first_check_due)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 read.order_id,
                 read.name,
@@ -702,6 +706,7 @@ def _record_order(
                 tag_sales_order
                 if classification is Classification.ERPNEXT_FIRST
                 else None,
+                int(classification is Classification.ERPNEXT_FIRST),
             ),
         )
         _append_record(
@@ -734,15 +739,18 @@ def _record_order(
                     "sales orders": list(tagged),
                 },
             )
+        erpnext_first = classification is Classification.ERPNEXT_FIRST
         connection.execute(
             "UPDATE orders SET updated_at = ?, classification = ?,"
-            " sales_order = CASE WHEN ? THEN ? ELSE sales_order END"
+            " sales_order = CASE WHEN ? THEN ? ELSE sales_order END,"
+            " erpnext_first_check_due = ?"
             " WHERE order_id = ?",
             (
                 utc_timestamp(read.updated_at),
                 classification.value,
-                classification is Classification.ERPNEXT_FIRST,
+                erpnext_first,
                 tag_sales_order,
+                int(erpnext_first),
                 read.order_id,
             ),
         )
@@ -883,28 +891,26 @@ def _resolve_delivered_notices(connection: sqlite3.Connection, now: datetime) ->
 
 
 def _check_erpnext_first(
-    connection: sqlite3.Connection,
-    erpnext: ErpNextClient,
-    read_ids: Collection[str],
-    now: datetime,
+    connection: sqlite3.Connection, erpnext: ErpNextClient, now: datetime
 ) -> None:
     """Flag ERPNext-first orders whose tag's Sales Order is not theirs.
 
-    Checks the orders just read and those still flagged, so a fixed Sales
-    Order clears its problem without the Shopify order changing.
+    Checks the orders recorded since their last check and those still
+    flagged, so a fixed Sales Order clears its problem without the Shopify
+    order changing.
     """
     kind = ProblemKind.ERPNEXT_FIRST_ORDER
-    checked = set(read_ids) | {
-        p.subject for p in open_problems(connection) if p.kind == kind
-    }
-    if not checked:
-        return
-    placeholders = ", ".join("?" * len(checked))
+    flagged = {p.subject for p in open_problems(connection) if p.kind == kind}
     rows = connection.execute(
         "SELECT order_id, name, sales_order FROM orders"
-        f" WHERE classification = ? AND order_id IN ({placeholders})",
-        (Classification.ERPNEXT_FIRST.value, *sorted(checked)),
+        " WHERE classification = ? AND (erpnext_first_check_due = 1 OR order_id IN"
+        " (SELECT subject FROM problems WHERE kind = ? AND resolved_at IS NULL))"
+        " ORDER BY order_id",
+        (Classification.ERPNEXT_FIRST.value, kind.value),
     ).fetchall()
+    checked = flagged | {order_id for order_id, _, _ in rows}
+    if not checked:
+        return
     sales_orders = _sales_order_owners(
         erpnext, [sales_order for _, _, sales_order in rows if sales_order]
     )
@@ -919,6 +925,11 @@ def _check_erpnext_first(
             }
             found.append(Problem(kind, order_id, details))
     record_check(connection, kind, found, now, checked=checked)
+    with transaction(connection):
+        connection.executemany(
+            "UPDATE orders SET erpnext_first_check_due = 0 WHERE order_id = ?",
+            [(order_id,) for order_id, _, _ in rows],
+        )
 
 
 def _erpnext_first_mismatch(

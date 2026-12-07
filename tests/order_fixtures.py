@@ -170,15 +170,18 @@ class FakeOrderShop:
     `updated_at:>=` and sorts by `updatedAt`; connections page by the
     `first` each query sends, with list indices as cursors. With
     `customers_denied` customer fields come back null beside ACCESS_DENIED
-    errors, as without protected customer data access; with `down` every
-    query answers 500.
+    errors, as without protected customer data access, for every order or
+    for those in `denied_orders`; with `down` every query answers 500, and
+    reads of the orders in `broken_orders` do.
     """
 
     orders: dict[str, Node] = field(default_factory=dict)
     searches: list[str] = field(default_factory=list)
     order_reads: list[str] = field(default_factory=list)
     customers_denied: bool = False
+    denied_orders: set[str] = field(default_factory=set)
     down: bool = False
+    broken_orders: set[str] = field(default_factory=set)
 
     def add(self, node: Node) -> None:
         self.orders[str(node["id"])] = node
@@ -201,6 +204,8 @@ class FakeOrderShop:
         if "query OrderChanges" in query:
             return self._changes(variables)
         node = self.orders[str(variables["id"])]
+        if node["id"] in self.broken_orders:
+            return httpx.Response(500, json={})
         if "query IntakeOrder" in query:
             self.order_reads.append(str(node["id"]))
             return self._order(node, variables)
@@ -248,7 +253,7 @@ class FakeOrderShop:
         rendered["agreements"] = self._agreements(node, variables, None)
         rendered["fulfillments"] = node["fulfillments"]
         errors: list[Node] = []
-        if self.customers_denied:
+        if self.customers_denied or node["id"] in self.denied_orders:
             for key in ("customer", "billingAddress", "shippingAddress"):
                 rendered[key] = None
                 errors.append(

@@ -24,7 +24,7 @@ from order_fixtures import (
 
 from shopify_erpnext_connector import intake
 from shopify_erpnext_connector.config import Config
-from shopify_erpnext_connector.erpnext import ErpNextClient
+from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import (
     ORDER_POLL_OVERLAP,
     Classification,
@@ -64,12 +64,18 @@ SALES_ORDER = "SAL-ORD-2026-00001"
 
 
 class FakeSalesOrders:
-    """ERPNext's Sales Orders by name, with their `shopify_order_id`."""
+    """ERPNext's Sales Orders by name, with their `shopify_order_id`.
+
+    With `down` every request answers 503.
+    """
 
     def __init__(self) -> None:
         self.sales_orders: dict[str, str | None] = {}
+        self.down = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            return httpx.Response(503, json={})
         assert request.url.path == "/api/resource/Sales Order"
         filters = json.loads(request.url.params["filters"])
         assert filters[0][:2] == ["name", "in"]
@@ -590,6 +596,50 @@ def test_a_flagged_erpnext_first_order_clears_once_its_sales_order_appears(
     world.poll(NOW + SECOND)
 
     assert world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER) == []
+
+
+def test_an_erpnext_outage_during_the_tag_check_defers_it(world: World) -> None:
+    world.shop.add(placed(1001, CUTOVER + MINUTE, tags=(TAG,)))
+    world.erpnext.down = True
+    with pytest.raises(ErpNextError):
+        world.poll()
+    assert stored_order(world.store, "1001") is not None
+
+    world.erpnext.down = False
+    world.poll(NOW + SECOND)
+    world.poll(NOW + 2 * SECOND)
+
+    (problem,) = world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER)
+    assert problem.subject == "1001"
+
+
+def test_a_shopify_failure_after_an_erpnext_first_order_defers_its_check(
+    world: World,
+) -> None:
+    world.shop.add(placed(1001, CUTOVER + MINUTE, tags=(TAG,)))
+    world.shop.add(placed(1002, CUTOVER + 2 * MINUTE))
+    world.shop.broken_orders.add("gid://shopify/Order/1002")
+    with pytest.raises(ShopifyError):
+        world.poll()
+    assert stored_order(world.store, "1001") is not None
+
+    world.shop.broken_orders.clear()
+    world.poll(NOW + SECOND)
+
+    (problem,) = world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER)
+    assert problem.subject == "1001"
+
+
+def test_the_tag_check_runs_when_customer_data_is_withheld(world: World) -> None:
+    world.shop.add(placed(1001, CUTOVER + MINUTE, tags=(TAG,)))
+    world.shop.add(placed(1002, CUTOVER + 2 * MINUTE))
+    world.shop.denied_orders.add("gid://shopify/Order/1002")
+
+    world.poll()
+
+    assert len(world.open_of(ProblemKind.ORDER_ACCESS)) == 1
+    (problem,) = world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER)
+    assert problem.subject == "1001"
 
 
 def test_a_tag_added_before_any_booking_makes_the_order_erpnext_first(
