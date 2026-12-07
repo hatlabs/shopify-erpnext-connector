@@ -43,11 +43,14 @@ _GET_DOCTYPE = "frappe.desk.form.load.getdoctype"
 _UPDATE_SALES_ORDER_STATUS = (
     "erpnext.selling.doctype.sales_order.sales_order.update_status"
 )
+# Answers with the site's time zone; open to any user (read from code).
+_GET_TIME_ZONE = "frappe.client.get_time_zone"
 
 _log = logging.getLogger(__name__)
 
 FilterValue = str | int | float | list[str]
-Filter = tuple[str, str, FilterValue]
+# A child table's filter names the child doctype first.
+Filter = tuple[str, str, FilterValue] | tuple[str, str, str, FilterValue]
 Document = dict[str, object]
 
 # Raised before the request reached the server, so resending cannot duplicate it.
@@ -218,6 +221,15 @@ class ErpNextClient:
         if not isinstance(docs, list) or not docs or not isinstance(docs[0], dict):
             raise _unexpected(request)
         return docs[0]
+
+    def system_time_zone(self) -> str:
+        """The site's time zone name, in which ERPNext reads document dates."""
+        request = self._build("GET", f"/api/method/{_GET_TIME_ZONE}")
+        message = self._send(request, idempotent=True).get("message")
+        zone = message.get("time_zone") if isinstance(message, dict) else None
+        if not isinstance(zone, str) or not zone:
+            raise _unexpected(request)
+        return zone
 
     def find_by_key(self, doctype: str, key: str) -> Document | None:
         """The live (draft or submitted) document carrying `key`, if any.

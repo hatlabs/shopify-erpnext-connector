@@ -175,6 +175,45 @@ META_DOCS = [
 ]
 
 
+def test_get_list_sends_a_child_table_filter_with_its_doctype() -> None:
+    recorder = Recorder(httpx.Response(200, json={"data": []}))
+
+    make_client(recorder).get_list(
+        "Address",
+        fields=["name"],
+        filters=[("Dynamic Link", "link_name", "=", "CUST-0001")],
+    )
+
+    (request,) = recorder.requests
+    assert json.loads(request.url.params["filters"]) == [
+        ["Dynamic Link", "link_name", "=", "CUST-0001"]
+    ]
+
+
+def test_system_time_zone_reads_the_sites_zone() -> None:
+    recorder = Recorder(
+        httpx.Response(200, json={"message": {"time_zone": "Europe/Helsinki"}})
+    )
+
+    assert make_client(recorder).system_time_zone() == "Europe/Helsinki"
+
+    (request,) = recorder.requests
+    assert request.method == "GET"
+    assert request.url.path == "/api/method/frappe.client.get_time_zone"
+
+
+@pytest.mark.parametrize(
+    "answer", [{}, {"message": None}, {"message": {"time_zone": None}}]
+)
+def test_system_time_zone_rejects_an_answer_without_a_zone(
+    answer: dict[str, object],
+) -> None:
+    recorder = Recorder(httpx.Response(200, json=answer))
+
+    with pytest.raises(ErpNextError):
+        make_client(recorder).system_time_zone()
+
+
 def test_get_meta_gets_the_desk_metadata_of_the_doctype() -> None:
     recorder = Recorder(
         httpx.Response(200, json={"docs": META_DOCS, "user_settings": "{}"})
