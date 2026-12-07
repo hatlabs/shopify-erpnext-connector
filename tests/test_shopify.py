@@ -1162,6 +1162,32 @@ def test_rejected_token_at_the_order_access_check_names_the_shop(
     assert SHOPIFY_ACCESS_TOKEN not in message
 
 
+def test_refused_client_credentials_at_the_order_access_check_are_a_config_error() -> (
+    None
+):
+    recorder = Recorder(token_response(), httpx.Response(401), httpx.Response(400))
+
+    with pytest.raises(OrderAccessError) as raised:
+        make_credentials_client(recorder).check_order_access()
+
+    assert "client credentials" in str(raised.value)
+    assert CLIENT_SECRET not in str(raised.value)
+    assert len(token_requests(recorder)) == 2
+
+
+def test_order_access_check_raises_after_persistent_server_errors() -> None:
+    sleeps = Sleeps()
+    recorder = Recorder(*[httpx.Response(503) for _ in range(MAX_ATTEMPTS)])
+
+    with pytest.raises(ShopifyHTTPError) as raised:
+        make_client(recorder, sleep=sleeps).check_order_access()
+
+    assert not isinstance(raised.value, OrderAccessError)
+    assert raised.value.status == 503
+    assert len(recorder.requests) == MAX_ATTEMPTS
+    assert len(sleeps.calls) == MAX_ATTEMPTS - 1
+
+
 def test_order_access_raises_on_an_unexpected_scopes_shape() -> None:
     malformed = graphql_response({"currentAppInstallation": None})
 

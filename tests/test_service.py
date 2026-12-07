@@ -10,6 +10,7 @@ import pytest
 from helpers import LOCATION_ID, SHOP_DOMAIN, FakeErpNext, make_orders_config
 
 from shopify_erpnext_connector import service
+from shopify_erpnext_connector import shopify as shopify_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
 from shopify_erpnext_connector.config import DEFAULT_API_PORT, Config, load_config
 from shopify_erpnext_connector.order_checks import CONNECTOR_KEY_FIELD
@@ -480,6 +481,32 @@ def test_guest_order_is_not_a_redaction(
     assert shopify.order["customer"] is None
     assert serve_orders(shopify, erpnext) == os.EX_OK
     assert len(runs) == 1
+
+
+def test_shopify_outage_at_the_order_access_check_exits_unavailable(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    monkeypatch.setattr(shopify_module, "backoff_seconds", lambda attempt: 0.0)
+
+    def scopes_unavailable(request: httpx.Request) -> httpx.Response:
+        if "currentAppInstallation" in json.loads(request.content)["query"]:
+            return httpx.Response(503)
+        return shopify(request)
+
+    result = serve(
+        threading.Event(),
+        shopify_transport=httpx.MockTransport(scopes_unavailable),
+        erpnext_transport=httpx.MockTransport(erpnext),
+    )
+
+    assert result == os.EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "cannot check the order setup" in err
+    assert "503" in err
+    assert runs == []
 
 
 def test_upstream_failure_at_the_order_setup_check_exits_unavailable(
