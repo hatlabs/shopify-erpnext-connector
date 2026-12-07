@@ -1,0 +1,973 @@
+"""Order intake: Shopify's changed orders into the event ledger.
+
+Each poll lists the orders whose `updatedAt` is at or after the watermark
+less `ORDER_POLL_OVERLAP`, or at or after the cutover without a watermark,
+and reads each one whose `updatedAt` moved since it was last read in full:
+its agreements with all their sales, its transactions and fulfillments. An
+order, its payload, its new events and the watermark are written in one
+transaction, so a pass that fails midway resumes from the order it was on.
+
+An event is keyed by its source and the source's state: an agreement by its
+ID, a transaction or fulfillment by its ID and status, so a state change is a
+new event, and a cancellation by the order's ID. A paid order cancelled
+without a refund leaves only `cancelledAt`, so the cancellation is derived
+from it. An event is inserted once; reading it again changes nothing.
+
+An order is classified when first read. Pre-cutover orders, created before
+the cutover, are not booked: their events after the cutover that change the
+order (edits, refunds, cancellations, fulfillments) are recorded as manual
+and emailed once; the rest are skipped. ERPNext-first orders, tagged with
+the configured prefix and a Sales Order name, are skipped entirely; the tag's
+Sales Order is checked whenever the order is read and while it is flagged.
+Every other order is connector-owned. A connector-owned order that gets the
+tag before any of its events was applied becomes ERPNext-first: the tag can
+be added after the order is created. Until edits, refunds and cancellations
+are applied automatically (step B2), those of connector-owned orders are
+recorded as manual and emailed once.
+
+Manual events are emailed as notices: one problem per order read that found
+new manual events, resolved once its email is delivered. In dry-run nothing
+is emailed.
+
+Raw payloads hold customer data and are kept beside the ledger for
+`ORDER_PAYLOAD_RETENTION`. Event data, the per-order record and problems
+hold identifiers and amounts only. Nothing here logs a payload.
+"""
+
+import hashlib
+import json
+import logging
+import sqlite3
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+
+from shopify_erpnext_connector.config import Config
+from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
+from shopify_erpnext_connector.problems import (
+    Problem,
+    ProblemKind,
+    open_problems,
+    record_check,
+    record_found,
+)
+from shopify_erpnext_connector.shopify import (
+    ACCESS_DENIED,
+    ShopifyClient,
+    ShopifyError,
+    ShopifyGraphQLError,
+)
+from shopify_erpnext_connector.store import (
+    OrderMode,
+    OrderSettings,
+    parse_utc_timestamp,
+    transaction,
+    utc_timestamp,
+)
+
+# Shopify's search index lagged an order change by up to 18 s when observed.
+ORDER_POLL_OVERLAP = timedelta(seconds=60)
+ORDER_PAGE_SIZE = 250
+# The agreement and sale page sizes unit 1 read whole orders with.
+AGREEMENT_PAGE_SIZE = 50
+SALE_PAGE_SIZE = 50
+# Order transactions and fulfillments are plain lists, not pageable: an order
+# reaching a limit cannot be read whole.
+TRANSACTION_LIMIT = 50
+FULFILLMENT_LIMIT = 20
+FULFILLMENT_LINE_LIMIT = 50
+# Sales Order names per ERPNext request, keeping the `in` filter's URL short.
+SALES_ORDER_CHUNK_SIZE = 100
+
+ORDER_REASON = "ORDER"
+REFUND_KIND = "REFUND"
+FULFILLMENT_KIND = "FULFILLMENT"
+CANCELLATION_KIND = "CANCELLATION"
+CANCELLED_STATE = "CANCELLED"
+_FULFILLED = "SUCCESS"
+
+_SEARCH_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_NOTICE_KINDS = (ProblemKind.PRE_CUTOVER_ORDER_EVENT, ProblemKind.MANUAL_ORDER_EVENT)
+
+_log = logging.getLogger(__name__)
+
+_MONEY = "shopMoney { amount currencyCode }"
+_SALE_FIELDS = f"""
+  __typename id actionType lineType quantity
+  totalAmount {{ {_MONEY} }}
+  totalTaxAmount {{ {_MONEY} }}
+  taxes {{ amount {{ {_MONEY} }} taxLine {{ title rate }} }}
+  ... on ProductSale {{ lineItem {{ id sku variant {{ id }} }} }}
+  ... on ShippingLineSale {{ shippingLine {{ id title }} }}
+"""
+_PAGE_INFO = "pageInfo { hasNextPage endCursor }"
+_AGREEMENTS = f"""
+  edges {{
+    cursor
+    node {{
+      __typename id happenedAt reason
+      sales(first: $salesFirst) {{ nodes {{ {_SALE_FIELDS} }} {_PAGE_INFO} }}
+    }}
+  }}
+  {_PAGE_INFO}
+"""
+_ADDRESS = (
+    "firstName lastName company address1 address2 city zip provinceCode countryCodeV2"
+)
+_ORDER_CHANGES = f"""\
+query OrderChanges($first: Int!, $after: String, $query: String!) {{
+  orders(first: $first, after: $after, query: $query, sortKey: UPDATED_AT) {{
+    nodes {{ id legacyResourceId updatedAt }}
+    {_PAGE_INFO}
+  }}
+}}
+"""
+_INTAKE_ORDER = f"""\
+query IntakeOrder($id: ID!, $agreementsFirst: Int!, $salesFirst: Int!) {{
+  order(id: $id) {{
+    id legacyResourceId name createdAt updatedAt cancelledAt cancelReason tags
+    email
+    customer {{ id firstName lastName email taxSettings {{ taxId }} }}
+    billingAddress {{ {_ADDRESS} }}
+    shippingAddress {{ {_ADDRESS} }}
+    agreements(first: $agreementsFirst) {{ {_AGREEMENTS} }}
+    transactions(first: {TRANSACTION_LIMIT}) {{
+      id kind status gateway processedAt createdAt
+      amountSet {{ {_MONEY} }}
+      parentTransaction {{ id }}
+    }}
+    fulfillments(first: {FULFILLMENT_LIMIT}) {{
+      id name status createdAt updatedAt
+      fulfillmentLineItems(first: {FULFILLMENT_LINE_LIMIT}) {{
+        nodes {{ lineItem {{ id }} quantity }}
+        pageInfo {{ hasNextPage }}
+      }}
+    }}
+  }}
+}}
+"""
+_ORDER_AGREEMENTS = f"""\
+query OrderAgreements(
+  $id: ID!, $after: String, $agreementsFirst: Int!, $salesFirst: Int!
+) {{
+  order(id: $id) {{
+    agreements(first: $agreementsFirst, after: $after) {{ {_AGREEMENTS} }}
+  }}
+}}
+"""
+# One agreement's further sales: the agreement is the one after `$after`,
+# the cursor of the agreement before it.
+_AGREEMENT_SALES = f"""\
+query AgreementSales(
+  $id: ID!, $after: String, $salesFirst: Int!, $salesAfter: String
+) {{
+  order(id: $id) {{
+    agreements(first: 1, after: $after) {{
+      nodes {{
+        id
+        sales(first: $salesFirst, after: $salesAfter) {{
+          nodes {{ {_SALE_FIELDS} }}
+          {_PAGE_INFO}
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+
+
+class Classification(StrEnum):
+    PRE_CUTOVER = "pre-cutover"
+    ERPNEXT_FIRST = "erpnext-first"
+    CONNECTOR_OWNED = "connector-owned"
+
+
+class Stream(StrEnum):
+    ACCOUNTING = "accounting"
+    FULFILLMENT = "fulfillment"
+
+
+class Source(StrEnum):
+    AGREEMENT = "agreement"
+    TRANSACTION = "transaction"
+    FULFILLMENT = "fulfillment"
+    CANCELLATION = "cancellation"
+
+
+class EventStatus(StrEnum):
+    PENDING = "pending"
+    APPLIED = "applied"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    # Emailed for manual handling and never applied.
+    MANUAL = "manual"
+
+
+# Within a stream, events of one time apply in this order of source.
+_SOURCE_RANK = {
+    Source.AGREEMENT: 0,
+    Source.FULFILLMENT: 0,
+    Source.TRANSACTION: 1,
+    Source.CANCELLATION: 2,
+}
+
+
+@dataclass(frozen=True)
+class Event:
+    """A Shopify event; `state` is '' for a source without one."""
+
+    source_id: str
+    state: str
+    source: Source
+    kind: str
+    stream: Stream
+    occurred_at: datetime
+    data: Mapping[str, object]
+
+    @property
+    def key(self) -> str:
+        return f"{self.source_id}#{self.state}" if self.state else self.source_id
+
+    def describe(self) -> str:
+        words = [str(self.source), self.kind]
+        if self.state and self.source is not Source.CANCELLATION:
+            words.append(self.state)
+        return f"{' '.join(words)} at {self.occurred_at.isoformat()}"
+
+
+@dataclass(frozen=True)
+class StoredEvent(Event):
+    status: EventStatus
+
+
+@dataclass(frozen=True)
+class StoredOrder:
+    order_id: str
+    name: str
+    created_at: datetime
+    classification: Classification
+    sales_order: str | None
+    dry_run: bool
+
+
+@dataclass(frozen=True)
+class RecordEntry:
+    recorded_at: datetime
+    operator: str | None
+    action: str
+    detail: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class _Change:
+    gid: str
+    order_id: str
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class _OrderRead:
+    gid: str
+    order_id: str
+    name: str
+    created_at: datetime
+    updated_at: datetime
+    tags: tuple[str, ...]
+    events: tuple[Event, ...]
+    payload: Mapping[str, object]
+
+
+class _AccessDenied(Exception):
+    """Shopify withheld orders or their customer fields."""
+
+
+def poll_orders(
+    connection: sqlite3.Connection,
+    shopify: ShopifyClient,
+    erpnext: ErpNextClient,
+    config: Config,
+    settings: OrderSettings,
+    now: datetime,
+) -> None:
+    """Read the orders changed since the last poll into the ledger.
+
+    Withheld customer data stops the poll with one problem; Shopify and
+    ERPNext errors raise, leaving what was recorded so far.
+    """
+    orders = config.orders
+    cutover = settings.effective_cutover
+    if orders is None or cutover is None:
+        raise ValueError("order intake needs an [orders] section and a cutover")
+    dry = settings.mode is OrderMode.DRY_RUN
+    _resolve_delivered_notices(connection, now)
+    read_ids: list[str] = []
+    try:
+        changes = _list_changes(shopify, _poll_start(connection, cutover))
+        for change in changes:
+            last_read = _last_read(connection, change.order_id)
+            read = None
+            if last_read is None or last_read < change.updated_at:
+                read = _read_order(shopify, change.gid)
+            with transaction(connection):
+                if read is not None:
+                    _record_order(
+                        connection,
+                        read,
+                        orders.erpnext_first_tag_prefix,
+                        cutover,
+                        dry,
+                        now,
+                    )
+                    read_ids.append(read.order_id)
+                _advance_watermark(connection, change.updated_at)
+    except _AccessDenied:
+        access = Problem(
+            ProblemKind.ORDER_ACCESS,
+            config.shop_domain,
+            {"Reason": "Customer fields of orders are withheld (ACCESS_DENIED)"},
+        )
+        record_check(connection, ProblemKind.ORDER_ACCESS, [access], now)
+        _log.warning("order intake stopped: Shopify withholds customer data")
+        return
+    record_check(connection, ProblemKind.ORDER_ACCESS, [], now)
+    if read_ids:
+        _log.info("order intake read %d changed orders", len(read_ids))
+    _check_erpnext_first(connection, erpnext, read_ids, now)
+
+
+def stored_order(connection: sqlite3.Connection, order_id: str) -> StoredOrder | None:
+    row = connection.execute(
+        "SELECT order_id, name, created_at, classification, sales_order, dry_run"
+        " FROM orders WHERE order_id = ?",
+        (order_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    order_id, name, created_at, classification, sales_order, dry_run = row
+    return StoredOrder(
+        order_id=order_id,
+        name=name,
+        created_at=parse_utc_timestamp(created_at),
+        classification=Classification(classification),
+        sales_order=sales_order,
+        dry_run=bool(dry_run),
+    )
+
+
+def order_events(connection: sqlite3.Connection, order_id: str) -> list[StoredEvent]:
+    """The order's events by stream, each stream in order of occurrence.
+
+    Events of one time follow `_SOURCE_RANK`, then the order they were
+    recorded in.
+    """
+    rank = " ".join(
+        f"WHEN '{source}' THEN {value}" for source, value in _SOURCE_RANK.items()
+    )
+    rows = connection.execute(
+        "SELECT source_id, state, source, kind, stream, occurred_at, data, status"
+        " FROM order_events WHERE order_id = ?"
+        f" ORDER BY stream, occurred_at, CASE source {rank} END, rowid",
+        (order_id,),
+    ).fetchall()
+    return [
+        StoredEvent(
+            source_id=source_id,
+            state=state,
+            source=Source(source),
+            kind=kind,
+            stream=Stream(stream),
+            occurred_at=parse_utc_timestamp(occurred_at),
+            data=json.loads(data),
+            status=EventStatus(status),
+        )
+        for source_id, state, source, kind, stream, occurred_at, data, status in rows
+    ]
+
+
+def order_record(connection: sqlite3.Connection, order_id: str) -> list[RecordEntry]:
+    rows = connection.execute(
+        "SELECT recorded_at, operator, action, detail FROM order_records"
+        " WHERE order_id = ? ORDER BY id",
+        (order_id,),
+    ).fetchall()
+    return [
+        RecordEntry(parse_utc_timestamp(at), operator, action, json.loads(detail))
+        for at, operator, action, detail in rows
+    ]
+
+
+def _poll_start(connection: sqlite3.Connection, cutover: datetime) -> datetime:
+    row = connection.execute("SELECT updated_at FROM order_watermark").fetchone()
+    if row is None:
+        return cutover
+    return parse_utc_timestamp(row[0]) - ORDER_POLL_OVERLAP
+
+
+def _advance_watermark(connection: sqlite3.Connection, updated_at: datetime) -> None:
+    connection.execute(
+        "INSERT INTO order_watermark (id, updated_at) VALUES (1, ?)"
+        " ON CONFLICT (id) DO UPDATE"
+        " SET updated_at = max(updated_at, excluded.updated_at)",
+        (utc_timestamp(updated_at),),
+    )
+
+
+def _last_read(connection: sqlite3.Connection, order_id: str) -> datetime | None:
+    row = connection.execute(
+        "SELECT updated_at FROM orders WHERE order_id = ?", (order_id,)
+    ).fetchone()
+    return None if row is None else parse_utc_timestamp(row[0])
+
+
+def _list_changes(shopify: ShopifyClient, since: datetime) -> list[_Change]:
+    search = f"updated_at:>='{since.strftime(_SEARCH_TIME_FORMAT)}'"
+    changes: list[_Change] = []
+    after: str | None = None
+    while True:
+        try:
+            data = shopify.execute(
+                _ORDER_CHANGES,
+                {"first": ORDER_PAGE_SIZE, "after": after, "query": search},
+                idempotent=True,
+            )
+        except ShopifyGraphQLError as error:
+            if ACCESS_DENIED in error.codes:
+                raise _AccessDenied from None
+            raise
+        page = _dict(data.get("orders"))
+        for node in _list(page.get("nodes")):
+            row = _dict(node)
+            changes.append(
+                _Change(
+                    gid=_str(row, "id"),
+                    order_id=_order_id(row),
+                    updated_at=_time(row, "updatedAt"),
+                )
+            )
+        cursor = _next_cursor(page, after)
+        if cursor is None:
+            return changes
+        after = cursor
+
+
+def _read_order(shopify: ShopifyClient, gid: str) -> _OrderRead | None:
+    """The order in full, or None if it was deleted since it was listed."""
+    result = shopify.execute_partial(
+        _INTAKE_ORDER,
+        {
+            "id": gid,
+            "agreementsFirst": AGREEMENT_PAGE_SIZE,
+            "salesFirst": SALE_PAGE_SIZE,
+        },
+    )
+    if result.access_denied:
+        raise _AccessDenied
+    node = result.data.get("order")
+    if node is None:
+        return None
+    order = _dict(node)
+    agreements = _all_agreements(shopify, gid, _dict(order.get("agreements")))
+    payload = {**order, "agreements": agreements}
+    order_id = _order_id(order)
+    return _OrderRead(
+        gid=_str(order, "id"),
+        order_id=order_id,
+        name=_str(order, "name"),
+        created_at=_time(order, "createdAt"),
+        updated_at=_time(order, "updatedAt"),
+        tags=tuple(_text(tag) for tag in _list(order.get("tags"))),
+        events=_events(order, agreements),
+        payload=payload,
+    )
+
+
+def _all_agreements(
+    shopify: ShopifyClient, gid: str, page: Mapping[str, object]
+) -> list[dict[str, object]]:
+    agreements: list[dict[str, object]] = []
+    previous: str | None = None
+    requested_after: str | None = None
+    while True:
+        for edge in _list(page.get("edges")):
+            edge_node = _dict(edge)
+            agreement = dict(_dict(edge_node.get("node")))
+            agreement["sales"] = _all_sales(shopify, gid, previous, agreement)
+            agreements.append(agreement)
+            previous = _str(edge_node, "cursor")
+        cursor = _next_cursor(page, requested_after)
+        if cursor is None:
+            return agreements
+        data = shopify.execute(
+            _ORDER_AGREEMENTS,
+            {
+                "id": gid,
+                "after": cursor,
+                "agreementsFirst": AGREEMENT_PAGE_SIZE,
+                "salesFirst": SALE_PAGE_SIZE,
+            },
+            idempotent=True,
+        )
+        requested_after = cursor
+        page = _dict(_dict(data.get("order")).get("agreements"))
+
+
+def _all_sales(
+    shopify: ShopifyClient,
+    gid: str,
+    agreement_after: str | None,
+    agreement: Mapping[str, object],
+) -> list[object]:
+    page = _dict(agreement.get("sales"))
+    sales = list(_list(page.get("nodes")))
+    cursor: str | None = None
+    while (cursor := _next_cursor(page, cursor)) is not None:
+        data = shopify.execute(
+            _AGREEMENT_SALES,
+            {
+                "id": gid,
+                "after": agreement_after,
+                "salesFirst": SALE_PAGE_SIZE,
+                "salesAfter": cursor,
+            },
+            idempotent=True,
+        )
+        agreements = _dict(_dict(data.get("order")).get("agreements"))
+        (found,) = _single(_list(agreements.get("nodes")))
+        found_agreement = _dict(found)
+        if found_agreement.get("id") != agreement.get("id"):
+            raise _unexpected()
+        page = _dict(found_agreement.get("sales"))
+        sales += _list(page.get("nodes"))
+    return sales
+
+
+def _events(
+    order: Mapping[str, object], agreements: Sequence[Mapping[str, object]]
+) -> tuple[Event, ...]:
+    events: list[Event] = []
+    for agreement in agreements:
+        events.append(
+            Event(
+                source_id=_str(agreement, "id"),
+                state="",
+                source=Source.AGREEMENT,
+                kind=_str(agreement, "reason"),
+                stream=Stream.ACCOUNTING,
+                occurred_at=_time(agreement, "happenedAt"),
+                data={
+                    "type": _str(agreement, "__typename"),
+                    "sales": agreement["sales"],
+                },
+            )
+        )
+    transactions = _list(order.get("transactions"))
+    if len(transactions) >= TRANSACTION_LIMIT:
+        raise _too_many(order, "transactions")
+    for item in transactions:
+        node = _dict(item)
+        processed = "createdAt" if node.get("processedAt") is None else "processedAt"
+        events.append(
+            Event(
+                source_id=_str(node, "id"),
+                state=_str(node, "status"),
+                source=Source.TRANSACTION,
+                kind=_str(node, "kind"),
+                stream=Stream.ACCOUNTING,
+                occurred_at=_time(node, processed),
+                data=node,
+            )
+        )
+    fulfillments = _list(order.get("fulfillments"))
+    if len(fulfillments) >= FULFILLMENT_LIMIT:
+        raise _too_many(order, "fulfillments")
+    for item in fulfillments:
+        node = _dict(item)
+        lines = _dict(node.get("fulfillmentLineItems"))
+        if _dict(lines.get("pageInfo")).get("hasNextPage") is not False:
+            raise _too_many(order, "fulfillment lines")
+        status = _str(node, "status")
+        # A fulfillment's later states have no time of their own; its
+        # `updatedAt` when the state is first read stands in.
+        moment = "createdAt" if status == _FULFILLED else "updatedAt"
+        events.append(
+            Event(
+                source_id=_str(node, "id"),
+                state=status,
+                source=Source.FULFILLMENT,
+                kind=FULFILLMENT_KIND,
+                stream=Stream.FULFILLMENT,
+                occurred_at=_time(node, moment),
+                data=node,
+            )
+        )
+    if order.get("cancelledAt") is not None:
+        reason = order.get("cancelReason")
+        events.append(
+            Event(
+                source_id=_str(order, "id"),
+                state=CANCELLED_STATE,
+                source=Source.CANCELLATION,
+                kind=CANCELLATION_KIND,
+                stream=Stream.ACCOUNTING,
+                occurred_at=_time(order, "cancelledAt"),
+                data={"reason": reason if isinstance(reason, str) else None},
+            )
+        )
+    return tuple(sorted(events, key=_occurrence))
+
+
+def _occurrence(event: Event) -> tuple[datetime, int, str]:
+    return event.occurred_at, _SOURCE_RANK[event.source], event.key
+
+
+def _record_order(
+    connection: sqlite3.Connection,
+    read: _OrderRead,
+    tag_prefix: str,
+    cutover: datetime,
+    dry: bool,
+    now: datetime,
+) -> None:
+    """Record one order read inside the caller's transaction."""
+    stamp = utc_timestamp(now)
+    tagged = _tagged_sales_orders(read.tags, tag_prefix)
+    tag_sales_order = tagged[0] if len(tagged) == 1 else None
+    existing = stored_order(connection, read.order_id)
+    if existing is None:
+        classification, reason = _classify(read, tagged, cutover)
+        connection.execute(
+            "INSERT INTO orders (order_id, name, created_at, updated_at,"
+            " classification, classified_at, dry_run, sales_order)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                read.order_id,
+                read.name,
+                utc_timestamp(read.created_at),
+                utc_timestamp(read.updated_at),
+                classification.value,
+                stamp,
+                int(dry),
+                tag_sales_order
+                if classification is Classification.ERPNEXT_FIRST
+                else None,
+            ),
+        )
+        _append_record(
+            connection,
+            read.order_id,
+            now,
+            "classified",
+            {"classification": classification.value, "reason": reason},
+        )
+    else:
+        classification = existing.classification
+        if (
+            classification is Classification.CONNECTOR_OWNED
+            and tagged
+            and not _any_applied(connection, read.order_id)
+        ):
+            classification = Classification.ERPNEXT_FIRST
+            connection.execute(
+                "UPDATE order_events SET status = ? WHERE order_id = ?",
+                (EventStatus.SKIPPED.value, read.order_id),
+            )
+            _append_record(
+                connection,
+                read.order_id,
+                now,
+                "reclassified",
+                {
+                    "classification": classification.value,
+                    "reason": "tagged as created in ERPNext first before any booking",
+                    "sales orders": list(tagged),
+                },
+            )
+        connection.execute(
+            "UPDATE orders SET updated_at = ?, classification = ?,"
+            " sales_order = CASE WHEN ? THEN ? ELSE sales_order END"
+            " WHERE order_id = ?",
+            (
+                utc_timestamp(read.updated_at),
+                classification.value,
+                classification is Classification.ERPNEXT_FIRST,
+                tag_sales_order,
+                read.order_id,
+            ),
+        )
+    _store_payload(connection, read, stamp)
+    manual: list[Event] = []
+    for event in read.events:
+        status = _initial_status(classification, event, cutover)
+        inserted = connection.execute(
+            "INSERT INTO order_events (source_id, state, order_id, source, kind,"
+            " stream, occurred_at, recorded_at, status, data)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (source_id, state) DO NOTHING",
+            (
+                event.source_id,
+                event.state,
+                read.order_id,
+                event.source.value,
+                event.kind,
+                event.stream.value,
+                utc_timestamp(event.occurred_at),
+                stamp,
+                status.value,
+                json.dumps(event.data, sort_keys=True),
+            ),
+        ).rowcount
+        if inserted and status is EventStatus.MANUAL:
+            manual.append(event)
+    if manual:
+        kind = (
+            ProblemKind.PRE_CUTOVER_ORDER_EVENT
+            if classification is Classification.PRE_CUTOVER
+            else ProblemKind.MANUAL_ORDER_EVENT
+        )
+        if not dry:
+            record_found(connection, [_notice(kind, read, manual)], now)
+        _append_record(
+            connection,
+            read.order_id,
+            now,
+            "manual",
+            {"events": [e.key for e in manual], "emailed": not dry},
+        )
+
+
+def _classify(
+    read: _OrderRead, tagged: Sequence[str], cutover: datetime
+) -> tuple[Classification, str]:
+    if tagged:
+        names = ", ".join(tagged)
+        return Classification.ERPNEXT_FIRST, f"tagged with Sales Order {names}"
+    if read.created_at < cutover:
+        return (
+            Classification.PRE_CUTOVER,
+            f"created before the cutover at {cutover.isoformat()}",
+        )
+    return Classification.CONNECTOR_OWNED, "created after the cutover"
+
+
+def _initial_status(
+    classification: Classification, event: Event, cutover: datetime
+) -> EventStatus:
+    if classification is Classification.ERPNEXT_FIRST:
+        return EventStatus.SKIPPED
+    if classification is Classification.PRE_CUTOVER:
+        # Its payments were the old connector's: only changes to the order
+        # need a person.
+        changes_order = event.source in (
+            Source.FULFILLMENT,
+            Source.CANCELLATION,
+        ) or _is_later_agreement(event)
+        if event.occurred_at >= cutover and changes_order:
+            return EventStatus.MANUAL
+        return EventStatus.SKIPPED
+    refund = event.source is Source.TRANSACTION and event.kind == REFUND_KIND
+    if _is_later_agreement(event) or refund or event.source is Source.CANCELLATION:
+        return EventStatus.MANUAL
+    return EventStatus.PENDING
+
+
+def _is_later_agreement(event: Event) -> bool:
+    return event.source is Source.AGREEMENT and event.kind != ORDER_REASON
+
+
+def _notice(kind: ProblemKind, read: _OrderRead, events: Sequence[Event]) -> Problem:
+    details = {"Order": read.name, "Order ID": read.order_id}
+    details |= {event.key: event.describe() for event in events}
+    return Problem(kind, events[0].key, details)
+
+
+def _tagged_sales_orders(tags: Sequence[str], prefix: str) -> tuple[str, ...]:
+    names = (tag.removeprefix(prefix).strip() for tag in tags if tag.startswith(prefix))
+    return tuple(dict.fromkeys(name for name in names if name))
+
+
+def _any_applied(connection: sqlite3.Connection, order_id: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM order_events WHERE order_id = ? AND status = ? LIMIT 1",
+        (order_id, EventStatus.APPLIED.value),
+    ).fetchone()
+    return row is not None
+
+
+def _store_payload(
+    connection: sqlite3.Connection, read: _OrderRead, stamp: str
+) -> None:
+    payload = json.dumps(read.payload, sort_keys=True)
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    connection.execute(
+        "INSERT INTO order_payloads (order_id, fetched_at, digest, payload)"
+        " VALUES (?, ?, ?, ?) ON CONFLICT (order_id, digest) DO NOTHING",
+        (read.order_id, stamp, digest, payload),
+    )
+
+
+def _append_record(
+    connection: sqlite3.Connection,
+    order_id: str,
+    now: datetime,
+    action: str,
+    detail: Mapping[str, object],
+) -> None:
+    connection.execute(
+        "INSERT INTO order_records (order_id, recorded_at, action, detail)"
+        " VALUES (?, ?, ?, ?)",
+        (order_id, utc_timestamp(now), action, json.dumps(detail, sort_keys=True)),
+    )
+
+
+def _resolve_delivered_notices(connection: sqlite3.Connection, now: datetime) -> None:
+    for kind in _NOTICE_KINDS:
+        delivered = {
+            p.subject
+            for p in open_problems(connection)
+            if p.kind == kind and not p.email_pending
+        }
+        if delivered:
+            record_check(connection, kind, [], now, checked=delivered)
+
+
+def _check_erpnext_first(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    read_ids: Collection[str],
+    now: datetime,
+) -> None:
+    """Flag ERPNext-first orders whose tag's Sales Order is not theirs.
+
+    Checks the orders just read and those still flagged, so a fixed Sales
+    Order clears its problem without the Shopify order changing.
+    """
+    kind = ProblemKind.ERPNEXT_FIRST_ORDER
+    checked = set(read_ids) | {
+        p.subject for p in open_problems(connection) if p.kind == kind
+    }
+    if not checked:
+        return
+    placeholders = ", ".join("?" * len(checked))
+    rows = connection.execute(
+        "SELECT order_id, name, sales_order FROM orders"
+        f" WHERE classification = ? AND order_id IN ({placeholders})",
+        (Classification.ERPNEXT_FIRST.value, *sorted(checked)),
+    ).fetchall()
+    sales_orders = _sales_order_owners(
+        erpnext, [sales_order for _, _, sales_order in rows if sales_order]
+    )
+    found: list[Problem] = []
+    for order_id, name, sales_order in rows:
+        reason = _erpnext_first_mismatch(order_id, sales_order, sales_orders)
+        if reason is not None:
+            details = {
+                "Order": name,
+                "Sales Order": sales_order or "(several tags)",
+                "Reason": reason,
+            }
+            found.append(Problem(kind, order_id, details))
+    record_check(connection, kind, found, now, checked=checked)
+
+
+def _erpnext_first_mismatch(
+    order_id: str, sales_order: str | None, owners: Mapping[str, str | None]
+) -> str | None:
+    if sales_order is None:
+        return "The order has more than one ERPNext-first tag"
+    if sales_order not in owners:
+        return "The tag's Sales Order was not found in ERPNext"
+    owner = owners[sales_order]
+    if owner and owner != order_id:
+        return f"The tag's Sales Order carries Shopify order {owner}"
+    return None
+
+
+def _sales_order_owners(
+    erpnext: ErpNextClient, names: Sequence[str]
+) -> dict[str, str | None]:
+    """Each found Sales Order's `shopify_order_id`, by name."""
+    unique = sorted(set(names))
+    owners: dict[str, str | None] = {}
+    for start in range(0, len(unique), SALES_ORDER_CHUNK_SIZE):
+        rows = erpnext.get_list(
+            "Sales Order",
+            fields=("name", "shopify_order_id"),
+            filters=[("name", "in", unique[start : start + SALES_ORDER_CHUNK_SIZE])],
+        )
+        for row in rows:
+            name = row.get("name")
+            owner = row.get("shopify_order_id")
+            if not isinstance(name, str) or not isinstance(owner, str | None):
+                raise ErpNextError("Sales Order list: unexpected row")
+            owners[name] = owner
+    return owners
+
+
+def _next_cursor(page: Mapping[str, object], after: str | None) -> str | None:
+    """The cursor of the next page, or None on the last page."""
+    info = _dict(page.get("pageInfo"))
+    more = info.get("hasNextPage")
+    if not isinstance(more, bool):
+        raise _unexpected()
+    if not more:
+        return None
+    cursor = info.get("endCursor")
+    if not isinstance(cursor, str) or cursor == after:
+        raise _unexpected()
+    return cursor
+
+
+def _order_id(node: Mapping[str, object]) -> str:
+    order_id = _str(node, "legacyResourceId")
+    if not order_id.isdigit():
+        raise _unexpected()
+    return order_id
+
+
+def _time(node: Mapping[str, object], key: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(_str(node, key))
+    except ValueError:
+        raise _unexpected() from None
+    if parsed.tzinfo is None:
+        raise _unexpected()
+    return parsed
+
+
+def _str(node: Mapping[str, object], key: str) -> str:
+    return _text(node.get(key))
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str):
+        raise _unexpected()
+    return value
+
+
+def _dict(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise _unexpected()
+    return value
+
+
+def _list(value: object) -> list[object]:
+    if not isinstance(value, list):
+        raise _unexpected()
+    return value
+
+
+def _single(values: list[object]) -> tuple[object]:
+    if len(values) != 1:
+        raise _unexpected()
+    return (values[0],)
+
+
+def _unexpected() -> ShopifyError:
+    return ShopifyError("order intake: unexpected response")
+
+
+def _too_many(order: Mapping[str, object], what: str) -> ShopifyError:
+    return ShopifyError(
+        f"order intake: order {order.get('name')} has more {what} than one read returns"
+    )
