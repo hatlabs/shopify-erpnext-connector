@@ -49,6 +49,9 @@ def check_fixtures(
         "token = " + "shp" + "at_0123456789abcdef",
         "token = " + "shp" + "ss_0123456789abcdef",
         "https://acme-shop" + ".myshopify.com/admin",
+        "customer" + "@mail-provider.net",
+        "Customer" + "@Example.COM.attacker.net",
+        "customer" + "@notexample.org",
     ],
 )
 def test_planted_value_fails_without_being_printed(
@@ -72,6 +75,20 @@ def test_denylisted_string_fails_without_being_printed(tmp_path: Path) -> None:
 @pytest.mark.parametrize("host", ["example.myshopify.com", "dev.example.myshopify.com"])
 def test_placeholder_shop_host_passes(tmp_path: Path, host: str) -> None:
     result = check_fixtures(tmp_path, f"https://{host}/admin", denylist=DENYLISTED)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "customer@example.com",
+        "Customer.Name+tag@Example.ORG",
+        "customer@mail.example.org",
+    ],
+)
+def test_placeholder_email_address_passes(tmp_path: Path, address: str) -> None:
+    result = check_fixtures(tmp_path, f'email = "{address}"', denylist=DENYLISTED)
 
     assert result.returncode == 0, result.stdout + result.stderr
 

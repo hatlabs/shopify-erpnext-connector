@@ -92,7 +92,7 @@ function build-image {
 # CI Commands
 
 function check-fixtures {
-  #@ Reject real shop hosts, credentials and deny-listed strings
+  #@ Reject real shop hosts, credentials, real email domains and deny-listed strings
   #@ Category: CI
   # Matches are reported as file:line only: printing them would publish the
   # very strings this check keeps out of a public repo.
@@ -115,6 +115,13 @@ function check-fixtures {
   if hits=$(git grep --untracked -nIioE '[a-z0-9.-]+\.myshopify\.com' -- tests/ |
     grep -viE ':([a-z0-9-]+\.)*example\.myshopify\.com$'); then
     echo "Non-placeholder myshopify.com hosts under tests/ (use example.myshopify.com):"
+    locations <<<"$hits"
+    failed=1
+  fi
+
+  if hits=$(git grep --untracked -nIioE '[[:alnum:]._%+-]+@[[:alnum:].-]+\.[[:alpha:]]{2,}' -- tests/ |
+    grep -viE '@([a-z0-9-]+\.)*example\.(com|org)$'); then
+    echo "Email addresses under tests/ outside example.com and example.org:"
     locations <<<"$hits"
     failed=1
   fi
