@@ -189,8 +189,10 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "and closes this problem once the event is booked."
         ),
         what_to_do=(
-            "Fix what the reason names: bind the SKU to a sales Item, correct "
-            "the draft or master data in ERPNext, or book the order by hand. "
+            "Fix what the reason names: bind the SKU to a sales Item, or "
+            "correct the draft or master data in ERPNext. The connector books "
+            "the order itself once the cause is gone. Do not book it by hand "
+            "while this problem is open: the connector would book it twice. "
             "The connector's record of the order shows what it wrote so far."
         ),
     ),
