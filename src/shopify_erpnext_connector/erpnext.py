@@ -96,6 +96,24 @@ class ErpNextDuplicateKeyError(ErpNextError):
         self.names = tuple(names)
 
 
+@dataclass(frozen=True)
+class Submitted:
+    """The keyed document is submitted: just now or by an earlier attempt."""
+
+    document: Document
+
+
+@dataclass(frozen=True)
+class HeldDraft:
+    """The keyed draft failed the caller's totals check and was not submitted."""
+
+    document: Document
+
+
+# Compares a draft's ERPNext-computed totals with the caller's expected ones.
+TotalsCheck = Callable[[Document], bool]
+
+
 class ErpNextClient:
     def __init__(
         self,
@@ -185,6 +203,47 @@ class ErpNextClient:
                 if attempt == MAX_ATTEMPTS:
                     raise
             _log.warning("%s insert not committed, retrying", doctype)
+            self._sleep(backoff_seconds(attempt))
+        raise AssertionError("unreachable: the last attempt returns or raises")
+
+    def insert_and_submit(
+        self, doctype: str, key: str, body: Document, totals_match: TotalsCheck
+    ) -> Submitted | HeldDraft:
+        """Insert and submit the document for `key`, each at most once.
+
+        A submitted document found by its key is returned as it is. A draft,
+        found or just inserted, is submitted only if `totals_match` accepts it;
+        otherwise it stays a draft and a later call checks it again.
+        """
+        doc = self.insert_once(doctype, key, body)
+        if _docstatus(doc, doctype) == _SUBMITTED:
+            return Submitted(doc)
+        if not totals_match(doc):
+            return HeldDraft(doc)
+        return Submitted(self._submit(doctype, key, _name(doc, doctype)))
+
+    def _submit(self, doctype: str, key: str, name: str) -> Document:
+        # Saving a draft with docstatus 1 is Frappe's submit; sending only that
+        # field leaves the rest of the draft as ERPNext computed it.
+        request = self._build(
+            "PUT",
+            f"/api/resource/{_segment(doctype)}/{_segment(name)}",
+            json={"docstatus": _SUBMITTED},
+        )
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                return self._document(request, doctype)
+            except ErpNextError as error:
+                if not _ambiguous(error):
+                    raise
+                found = self.find_by_key(doctype, key)
+                if found is None or _name(found, doctype) != name:
+                    raise
+                if _docstatus(found, doctype) == _SUBMITTED:
+                    return found
+                if attempt == MAX_ATTEMPTS:
+                    raise
+            _log.warning("%s submit not committed, retrying", doctype)
             self._sleep(backoff_seconds(attempt))
         raise AssertionError("unreachable: the last attempt returns or raises")
 

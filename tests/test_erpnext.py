@@ -18,6 +18,8 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextPermissionError,
     ErpNextTransportError,
     ErpNextValidationError,
+    HeldDraft,
+    Submitted,
 )
 from shopify_erpnext_connector.pinning import PinningError
 from shopify_erpnext_connector.retry import MAX_ATTEMPTS
@@ -644,3 +646,181 @@ def test_insert_with_two_live_matches_writes_nothing() -> None:
         make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY)
     assert erpnext.inserts == 0
     assert erpnext.submits == 0
+
+
+class TotalsCheck:
+    """Passes a draft whose computed grand total equals the expected one."""
+
+    def __init__(self, expected: float = COMPUTED_TOTAL) -> None:
+        self.expected = expected
+        self.checked: list[Document] = []
+
+    def __call__(self, draft: Document) -> bool:
+        self.checked.append(draft)
+        return draft.get("grand_total") == self.expected
+
+
+def submit(erpnext: FakeErpNext, check: TotalsCheck) -> Submitted | HeldDraft:
+    return make_client(erpnext).insert_and_submit("Sales Order", KEY, ORDER_BODY, check)
+
+
+def test_insert_and_submit_checks_the_draft_then_submits_it() -> None:
+    erpnext = FakeErpNext()
+    check = TotalsCheck()
+
+    result = submit(erpnext, check)
+
+    assert isinstance(result, Submitted)
+    assert result.document["name"] == "SO-0001"
+    assert result.document["docstatus"] == 1
+    (checked,) = check.checked
+    assert checked["docstatus"] == 0
+    assert erpnext.inserts == 1
+    assert erpnext.submits == 1
+    assert [d["docstatus"] for d in erpnext.keyed()] == [1]
+
+
+def test_submit_puts_docstatus_on_the_document() -> None:
+    recorder = Recorder(listed(DRAFT), httpx.Response(200, json={"data": SUBMITTED}))
+
+    make_client(recorder).insert_and_submit(
+        "Sales Order", KEY, ORDER_BODY, lambda _draft: True
+    )
+
+    put = recorder.requests[1]
+    assert put.method == "PUT"
+    assert put.url.raw_path == b"/api/resource/Sales%20Order/SO-0001"
+    assert json.loads(put.content) == {"docstatus": 1}
+
+
+def test_found_submitted_document_is_returned_unchecked() -> None:
+    erpnext = FakeErpNext(SUBMITTED)
+    check = TotalsCheck()
+
+    result = submit(erpnext, check)
+
+    assert result == Submitted(SUBMITTED)
+    assert check.checked == []
+    assert (erpnext.inserts, erpnext.submits) == (0, 0)
+
+
+def test_found_draft_is_checked_and_submitted_not_reinserted() -> None:
+    erpnext = FakeErpNext({**DRAFT, "grand_total": COMPUTED_TOTAL})
+    check = TotalsCheck()
+
+    result = submit(erpnext, check)
+
+    assert isinstance(result, Submitted)
+    assert len(check.checked) == 1
+    assert (erpnext.inserts, erpnext.submits) == (0, 1)
+    assert [d["docstatus"] for d in erpnext.keyed()] == [1]
+
+
+@pytest.mark.parametrize("existing", [(), ({**DRAFT, "grand_total": COMPUTED_TOTAL},)])
+def test_draft_failing_the_totals_check_stays_a_draft(
+    existing: tuple[Document, ...],
+) -> None:
+    erpnext = FakeErpNext(*existing)
+
+    result = submit(erpnext, TotalsCheck(expected=COMPUTED_TOTAL + 0.01))
+
+    assert isinstance(result, HeldDraft)
+    assert result.document["docstatus"] == 0
+    assert erpnext.submits == 0
+    assert [d["docstatus"] for d in erpnext.keyed()] == [0]
+
+
+@pytest.mark.parametrize("fault", [Fault.COMMIT_THEN_500, Fault.COMMIT_THEN_TIMEOUT])
+def test_submit_committed_but_failed_is_success_without_resubmit(
+    fault: Fault,
+) -> None:
+    erpnext = FakeErpNext()
+    erpnext.submit_faults = [fault]
+
+    result = submit(erpnext, TotalsCheck())
+
+    assert isinstance(result, Submitted)
+    assert result.document["docstatus"] == 1
+    assert erpnext.submits == 1
+
+
+@pytest.mark.parametrize("fault", [Fault.FAIL_500, Fault.TIMEOUT])
+def test_submit_failed_without_commit_is_retried_after_rereading(
+    fault: Fault,
+) -> None:
+    erpnext = FakeErpNext()
+    erpnext.submit_faults = [fault]
+
+    result = submit(erpnext, TotalsCheck())
+
+    assert isinstance(result, Submitted)
+    assert erpnext.submits == 2
+    assert [d["docstatus"] for d in erpnext.keyed()] == [1]
+
+
+def test_submit_failing_every_time_leaves_one_draft() -> None:
+    erpnext = FakeErpNext()
+    erpnext.submit_faults = [Fault.FAIL_500] * MAX_ATTEMPTS
+
+    with pytest.raises(ErpNextHTTPError):
+        submit(erpnext, TotalsCheck())
+
+    assert erpnext.submits == MAX_ATTEMPTS
+    assert [d["docstatus"] for d in erpnext.keyed()] == [0]
+
+
+def test_submit_validation_error_is_raised_without_retry() -> None:
+    erpnext = FakeErpNext()
+    erpnext.submit_faults = [Fault.VALIDATION]
+
+    with pytest.raises(ErpNextValidationError) as excinfo:
+        submit(erpnext, TotalsCheck())
+
+    assert excinfo.value.detail is not None
+    assert "Jane Example" not in str(excinfo.value)
+    assert erpnext.submits == 1
+    assert [d["docstatus"] for d in erpnext.keyed()] == [0]
+
+
+def test_submit_raises_when_the_draft_was_cancelled_meanwhile() -> None:
+    erpnext = FakeErpNext()
+
+    def cancel(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            erpnext.docs[0]["docstatus"] = 2
+            return httpx.Response(502, json=SERVER_ERROR_BODY)
+        return erpnext(request)
+
+    with pytest.raises(ErpNextHTTPError):
+        make_client(cancel).insert_and_submit(
+            "Sales Order", KEY, ORDER_BODY, TotalsCheck()
+        )
+    assert erpnext.submits == 0
+
+
+INSERT_FAULTS = [None, *Fault]
+SUBMIT_FAULTS = [None, *Fault]
+
+
+@pytest.mark.parametrize("insert_fault", INSERT_FAULTS)
+@pytest.mark.parametrize("submit_fault", SUBMIT_FAULTS)
+def test_no_fault_sequence_creates_two_documents_for_one_key(
+    insert_fault: Fault | None, submit_fault: Fault | None
+) -> None:
+    erpnext = FakeErpNext()
+    erpnext.insert_faults = [] if insert_fault is None else [insert_fault]
+    erpnext.submit_faults = [] if submit_fault is None else [submit_fault]
+    client = make_client(erpnext)
+
+    # A later pass repeats the write after any error, as the worker will: one
+    # pass per injected validation error, plus the one that succeeds.
+    passes = 3
+    for _pass in range(passes):
+        try:
+            client.insert_and_submit("Sales Order", KEY, ORDER_BODY, TotalsCheck())
+        except ErpNextValidationError:
+            continue
+        break
+
+    assert len(erpnext.keyed()) == 1
+    assert [d["docstatus"] for d in erpnext.keyed()] == [1]
