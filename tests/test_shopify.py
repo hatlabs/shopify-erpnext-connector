@@ -19,8 +19,10 @@ from shopify_erpnext_connector.shopify import (
     TOKEN_PATH,
     TOKEN_REFRESH_MARGIN_SECONDS,
     ChangeFromQuantityStaleError,
+    FieldError,
     InventoryBatch,
     LocationError,
+    OrderAccessError,
     QuantityChange,
     ShopifyClient,
     ShopifyCredentialsError,
@@ -973,3 +975,174 @@ def test_token_request_goes_only_to_the_pinned_shop() -> None:
         ).execute("{ shop { name } }")
 
     assert recorder.requests == []
+
+
+def access_denied(*path: str | int) -> dict[str, object]:
+    return {
+        "message": "This app is not approved to access the Customer object.",
+        "extensions": {"code": "ACCESS_DENIED"},
+        "path": list(path),
+    }
+
+
+def test_partial_query_returns_data_beside_access_denied_errors() -> None:
+    data = {"order": {"id": "gid://shopify/Order/1", "customer": None}}
+    recorder = Recorder(
+        graphql_response(data, errors=[access_denied("order", "customer")])
+    )
+
+    result = make_client(recorder).execute_partial("{ order { id customer { id } } }")
+
+    assert result.data == data
+    assert result.access_denied == (FieldError("ACCESS_DENIED", ("order", "customer")),)
+
+
+def test_partial_query_without_errors_has_no_access_denied() -> None:
+    data = {"order": {"id": "gid://shopify/Order/1", "customer": None}}
+
+    result = make_client(Recorder(graphql_response(data))).execute_partial("{ x }")
+
+    assert result.data == data
+    assert result.access_denied == ()
+
+
+def test_partial_query_raises_on_errors_other_than_access_denied() -> None:
+    other: dict[str, object] = {
+        "message": "Internal error",
+        "extensions": {"code": "INTERNAL"},
+    }
+    response = graphql_response({"order": None}, errors=[access_denied("order"), other])
+
+    with pytest.raises(ShopifyGraphQLError) as raised:
+        make_client(Recorder(response)).execute_partial("{ x }")
+
+    assert raised.value.codes == ("ACCESS_DENIED", "INTERNAL")
+
+
+def test_partial_query_raises_when_access_denied_leaves_no_data() -> None:
+    response = graphql_response(None, errors=[access_denied("order")])
+
+    with pytest.raises(ShopifyGraphQLError):
+        make_client(Recorder(response)).execute_partial("{ x }")
+
+
+def test_partial_query_still_waits_out_throttling() -> None:
+    recorder = Recorder(graphql_response(None, errors=THROTTLED), graphql_response({}))
+
+    assert make_client(recorder).execute_partial("{ x }").data == {}
+    assert len(recorder.requests) == 2
+
+
+def test_plain_execute_still_raises_on_access_denied_beside_data() -> None:
+    response = graphql_response(
+        {"order": {"customer": None}}, errors=[access_denied("order", "customer")]
+    )
+
+    with pytest.raises(ShopifyGraphQLError):
+        make_client(Recorder(response)).execute("{ x }")
+
+
+def scopes_response(*handles: str) -> httpx.Response:
+    scopes = [{"handle": handle} for handle in handles]
+    return graphql_response({"currentAppInstallation": {"accessScopes": scopes}})
+
+
+CUSTOMER = {
+    "id": "gid://shopify/Customer/1",
+    "firstName": "Testi",
+    "lastName": "Asiakas",
+    "email": "customer@example.com",
+}
+ADDRESS = {"name": "Testi Asiakas", "address1": "Esimerkkikatu 1"}
+
+
+def order(customer: Mapping[str, object] | None) -> dict[str, object]:
+    return {
+        "id": "gid://shopify/Order/1",
+        "email": None if customer is None else customer["email"],
+        "customer": customer,
+        "billingAddress": ADDRESS,
+        "shippingAddress": ADDRESS,
+    }
+
+
+def orders_response(
+    *orders: Mapping[str, object], errors: list[dict[str, object]] | None = None
+) -> httpx.Response:
+    return graphql_response({"orders": {"nodes": list(orders)}}, errors=errors)
+
+
+@pytest.mark.parametrize("scope", ["read_customers", "write_customers"])
+@pytest.mark.parametrize(
+    "orders",
+    [[order(CUSTOMER)], [order(None)], []],
+    ids=["with-customer", "guest", "no-orders"],
+)
+def test_order_access_passes_with_the_scope_and_readable_customers(
+    scope: str, orders: list[dict[str, object]]
+) -> None:
+    recorder = Recorder(scopes_response("read_orders", scope), orders_response(*orders))
+
+    make_client(recorder).check_order_access()
+
+    assert len(recorder.requests) == 2
+
+
+def test_order_access_without_read_customers_names_the_scope() -> None:
+    recorder = Recorder(scopes_response("read_orders", "read_inventory"))
+
+    with pytest.raises(OrderAccessError, match="read_customers") as raised:
+        make_client(recorder).check_order_access()
+
+    assert SHOP_DOMAIN in str(raised.value)
+    assert len(recorder.requests) == 1
+
+
+def test_redacted_customer_fields_name_protected_customer_data() -> None:
+    redacted = order(None) | {"billingAddress": None, "shippingAddress": None}
+    recorder = Recorder(
+        scopes_response("read_orders", "read_customers"),
+        orders_response(
+            redacted,
+            errors=[
+                access_denied("orders", "nodes", 0, "customer"),
+                access_denied("orders", "nodes", 0, "billingAddress"),
+            ],
+        ),
+    )
+
+    with pytest.raises(OrderAccessError, match="protected customer data") as raised:
+        make_client(recorder).check_order_access()
+
+    assert SHOP_DOMAIN in str(raised.value)
+
+
+def test_denied_orders_name_the_read_orders_scope() -> None:
+    recorder = Recorder(
+        scopes_response("read_customers"),
+        graphql_response({"orders": None}, errors=[access_denied("orders")]),
+    )
+
+    with pytest.raises(OrderAccessError, match="read_orders"):
+        make_client(recorder).check_order_access()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_rejected_token_at_the_order_access_check_names_the_shop(
+    status: int,
+) -> None:
+    with pytest.raises(OrderAccessError) as raised:
+        make_client(Recorder(httpx.Response(status))).check_order_access()
+
+    message = str(raised.value)
+    assert f"Shopify rejected the access token for shop {SHOP_DOMAIN}" in message
+    assert SHOPIFY_ACCESS_TOKEN not in message
+
+
+def test_order_access_raises_on_an_unexpected_scopes_shape() -> None:
+    malformed = graphql_response({"currentAppInstallation": None})
+
+    with pytest.raises(ShopifyError) as raised:
+        make_client(Recorder(malformed)).check_order_access()
+
+    assert not isinstance(raised.value, OrderAccessError)
