@@ -726,6 +726,91 @@ def test_a_shopify_outage_ends_intake_with_an_error(world: World) -> None:
     assert stored_order(world.store, "1001") is None
 
 
+def too_many_transactions(n: int, at: datetime) -> Node:
+    return order_node(
+        n,
+        created_at=at,
+        transactions=[
+            transaction(n * 100 + i, "SALE", "SUCCESS", at)
+            for i in range(intake.TRANSACTION_LIMIT)
+        ],
+    )
+
+
+def test_an_unreadable_order_is_skipped_with_a_problem(world: World) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(placed(1001, at))
+    world.shop.add(too_many_transactions(1002, at + MINUTE))
+    world.shop.add(placed(1003, at + 2 * MINUTE))
+
+    world.poll()
+
+    assert stored_order(world.store, "1001") is not None
+    assert stored_order(world.store, "1002") is None
+    assert stored_order(world.store, "1003") is not None
+    assert world.watermark() == "2026-12-07T10:03:00.000000Z"
+    (problem,) = world.open_of(ProblemKind.ORDER_UNREADABLE)
+    assert problem.subject == "gid://shopify/Order/1002"
+    assert problem.details["Order ID"] == "1002"
+    assert "transactions" in problem.details["Reason"]
+
+
+def test_an_order_with_too_many_fulfillments_is_unreadable(world: World) -> None:
+    at = CUTOVER + MINUTE
+    fulfillments = [
+        fulfillment(i, "SUCCESS", at) for i in range(intake.FULFILLMENT_LIMIT)
+    ]
+    world.shop.add(placed(1001, at, fulfillments=fulfillments))
+
+    world.poll()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_UNREADABLE)
+    assert "fulfillments" in problem.details["Reason"]
+    assert world.watermark() is not None
+
+
+def test_a_fulfillment_with_too_many_lines_is_unreadable(world: World) -> None:
+    at = CUTOVER + MINUTE
+    paged = fulfillment(5, "SUCCESS", at)
+    paged["fulfillmentLineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True}}
+    world.shop.add(placed(1001, at, fulfillments=[paged]))
+
+    world.poll()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_UNREADABLE)
+    assert "fulfillment lines" in problem.details["Reason"]
+
+
+def test_an_unreadable_order_is_read_again_until_it_resolves(world: World) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(too_many_transactions(1001, at))
+    world.shop.add(too_many_transactions(1002, at))
+    world.poll()
+    # A later order moves the watermark past the overlap: only the problems
+    # bring the unreadable orders back.
+    world.shop.add(placed(1003, at + timedelta(hours=1)))
+    world.poll(NOW + SECOND)
+    assert len(world.open_of(ProblemKind.ORDER_UNREADABLE)) == 2
+
+    world.shop.orders["gid://shopify/Order/1001"]["transactions"] = []
+    world.poll(NOW + 2 * SECOND)
+
+    assert stored_order(world.store, "1001") is not None
+    (problem,) = world.open_of(ProblemKind.ORDER_UNREADABLE)
+    assert problem.subject == "gid://shopify/Order/1002"
+    assert world.watermark() == "2026-12-07T11:01:00.000000Z"
+
+
+def test_a_misshapen_order_list_still_ends_the_poll(world: World) -> None:
+    world.shop.add(placed(1001, CUTOVER + MINUTE))
+    world.shop.orders["gid://shopify/Order/1001"]["legacyResourceId"] = "x"
+
+    with pytest.raises(ShopifyError):
+        world.poll()
+
+    assert world.open_of(ProblemKind.ORDER_UNREADABLE) == []
+
+
 def test_personal_data_stays_in_the_raw_payload_only(world: World) -> None:
     at = CUTOVER + MINUTE
     world.shop.add(placed(1001, at, cancelled_at=at + MINUTE, tags=()))

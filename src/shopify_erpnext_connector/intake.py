@@ -6,6 +6,9 @@ and reads each one whose `updatedAt` moved since it was last read in full:
 its agreements with all their sales, its transactions and fulfillments. An
 order, its payload, its new events and the watermark are written in one
 transaction, so a pass that fails midway resumes from the order it was on.
+An order that cannot be read whole (over a read limit, or an unexpected
+response shape) is skipped with a problem and read again on every poll until
+a read succeeds; it does not hold back the orders after it.
 
 An event is keyed by its source and the source's state: an agreement by its
 ID, a transaction or fulfillment by its ID and status, so a state change is a
@@ -282,6 +285,19 @@ class _AccessDenied(Exception):
     """Shopify withheld orders or their customer fields."""
 
 
+class _OrderUnreadable(ShopifyError):
+    """A response cannot be read whole or has an unexpected shape.
+
+    Raised while reading one order, it skips that order; elsewhere it ends
+    the poll like any Shopify error.
+    """
+
+    def __init__(self, reason: str, order_name: str | None = None) -> None:
+        super().__init__(f"order intake: {reason}")
+        self.reason = reason
+        self.order_name = order_name
+
+
 def poll_orders(
     connection: sqlite3.Connection,
     shopify: ShopifyClient,
@@ -302,25 +318,48 @@ def poll_orders(
     dry = settings.mode is OrderMode.DRY_RUN
     _resolve_delivered_notices(connection, now)
     read_ids: list[str] = []
+    attempted: set[str] = set()
+    readable: set[str] = set()
+
+    def take(gid: str, watermark: datetime | None) -> None:
+        attempted.add(gid)
+        read, problem = _read_or_problem(shopify, gid)
+        with transaction(connection):
+            if read is not None:
+                _record_order(
+                    connection,
+                    read,
+                    orders.erpnext_first_tag_prefix,
+                    cutover,
+                    dry,
+                    now,
+                )
+                read_ids.append(read.order_id)
+            if problem is None:
+                readable.add(gid)
+            else:
+                record_found(connection, [problem], now)
+            if watermark is not None:
+                _advance_watermark(connection, watermark)
+
     try:
         changes = _list_changes(shopify, _poll_start(connection, cutover))
         for change in changes:
             last_read = _last_read(connection, change.order_id)
-            read = None
             if last_read is None or last_read < change.updated_at:
-                read = _read_order(shopify, change.gid)
-            with transaction(connection):
-                if read is not None:
-                    _record_order(
-                        connection,
-                        read,
-                        orders.erpnext_first_tag_prefix,
-                        cutover,
-                        dry,
-                        now,
-                    )
-                    read_ids.append(read.order_id)
-                _advance_watermark(connection, change.updated_at)
+                take(change.gid, change.updated_at)
+            else:
+                with transaction(connection):
+                    _advance_watermark(connection, change.updated_at)
+        # Off the poll window once the watermark passed them, these come back
+        # only through their problems. The watermark is not theirs to move.
+        unreadable = {
+            p.subject
+            for p in open_problems(connection)
+            if p.kind == ProblemKind.ORDER_UNREADABLE
+        }
+        for gid in sorted(unreadable - attempted):
+            take(gid, None)
     except _AccessDenied:
         access = Problem(
             ProblemKind.ORDER_ACCESS,
@@ -331,6 +370,7 @@ def poll_orders(
         _log.warning("order intake stopped: Shopify withholds customer data")
         return
     record_check(connection, ProblemKind.ORDER_ACCESS, [], now)
+    record_check(connection, ProblemKind.ORDER_UNREADABLE, [], now, checked=readable)
     if read_ids:
         _log.info("order intake read %d changed orders", len(read_ids))
     _check_erpnext_first(connection, erpnext, read_ids, now)
@@ -449,6 +489,17 @@ def _list_changes(shopify: ShopifyClient, since: datetime) -> list[_Change]:
         if cursor is None:
             return changes
         after = cursor
+
+
+def _read_or_problem(
+    shopify: ShopifyClient, gid: str
+) -> tuple[_OrderRead | None, Problem | None]:
+    try:
+        return _read_order(shopify, gid), None
+    except _OrderUnreadable as error:
+        details = {} if error.order_name is None else {"Order": error.order_name}
+        details |= {"Order ID": gid.rpartition("/")[2], "Reason": error.reason}
+        return None, Problem(ProblemKind.ORDER_UNREADABLE, gid, details)
 
 
 def _read_order(shopify: ShopifyClient, gid: str) -> _OrderRead | None:
@@ -963,11 +1014,13 @@ def _single(values: list[object]) -> tuple[object]:
     return (values[0],)
 
 
-def _unexpected() -> ShopifyError:
-    return ShopifyError("order intake: unexpected response")
+def _unexpected() -> _OrderUnreadable:
+    return _OrderUnreadable("Shopify's response has an unexpected shape")
 
 
-def _too_many(order: Mapping[str, object], what: str) -> ShopifyError:
-    return ShopifyError(
-        f"order intake: order {order.get('name')} has more {what} than one read returns"
+def _too_many(order: Mapping[str, object], what: str) -> _OrderUnreadable:
+    name = order.get("name")
+    return _OrderUnreadable(
+        f"The order has more {what} than one read returns",
+        name if isinstance(name, str) else None,
     )

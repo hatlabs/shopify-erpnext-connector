@@ -35,6 +35,7 @@ class ProblemKind(StrEnum):
     STALE_PUSH = "stale_push"
     ORDER_ACCESS = "order_access"
     ERPNEXT_FIRST_ORDER = "erpnext_first_order"
+    ORDER_UNREADABLE = "order_unreadable"
     # Notices: opened once for new order events, resolved once emailed.
     PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
     MANUAL_ORDER_EVENT = "manual_order_event"

@@ -164,6 +164,20 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "Sales Order's Shopify order ID."
         ),
     ),
+    ProblemKind.ORDER_UNREADABLE: KindText(
+        title="Shopify order the connector cannot read",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "The connector could not read this order whole, so it recorded "
+            "nothing for it and went on with later orders. It reads the order "
+            "again on every poll and closes this problem once a read succeeds."
+        ),
+        what_to_do=(
+            "Handle the order in ERPNext by hand. If the reason is a response "
+            "the connector did not expect, report it to the connector's "
+            "maintainers."
+        ),
+    ),
     ProblemKind.PRE_CUTOVER_ORDER_EVENT: KindText(
         title="Change to an order placed before the cutover",
         subject_label="Shopify event",
