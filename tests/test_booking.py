@@ -1117,6 +1117,44 @@ def test_a_server_error_ends_the_booking_pass_and_keeps_its_result(
     assert problem.subject == ORDER_ID
 
 
+def test_a_transport_error_ends_the_booking_pass_without_failing(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.place(1002, DOMESTIC)
+    world.run(SETTLED - SECOND)
+    requests: list[httpx.Request] = []
+
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise httpx.ConnectError("connection refused", request=request)
+
+    erpnext = ErpNextClient(
+        world.config,
+        httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(unreachable)),
+        sleep=lambda _: None,
+    )
+    result = book_orders(
+        world.store,
+        erpnext,
+        world.config,
+        order_settings(world.store),
+        SETTLED,
+        HELSINKI,
+        bool,
+        lambda _order_id: 0,
+    )
+
+    assert result == BookingPass(unsettled=(ORDER_ID,), ended=True)
+    assert requests
+    assert all(request.method == "GET" for request in requests)
+    assert set(world.statuses().values()) == {EventStatus.PENDING}
+    assert set(world.statuses("1002").values()) == {EventStatus.PENDING}
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert world.actions("1002") == ["classified"]
+
+
 def test_dry_run_books_nothing_and_records_what_it_would(tmp_path: Path) -> None:
     world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
     world.bind(1)
