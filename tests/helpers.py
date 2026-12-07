@@ -24,6 +24,7 @@ from shopify_erpnext_connector.config import (
     Secrets,
     WorkerConfig,
 )
+from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD
 from shopify_erpnext_connector.order_checks import CUSTOM_FIELDS
 from shopify_erpnext_connector.worker import PassResult
 
@@ -145,6 +146,8 @@ class FakeErpNext:
     Like Frappe v16, a list asking for a field the user cannot read, or one
     the doctype lacks, is refused with `unknown_field_status` (403); with
     None the list answers and drops the field from its rows instead.
+    `key_unique` holds each doctype's `connector_key` Custom Field and its
+    `unique` flag.
     """
 
     def __init__(self, orders: OrdersConfig) -> None:
@@ -154,6 +157,11 @@ class FakeErpNext:
         }
         self.unreadable: set[str] = set()
         self.unknown_field_status: int | None = 403
+        self.key_unique: dict[str, int] = {
+            doctype: 1
+            for doctype, fields in CUSTOM_FIELDS.items()
+            if CONNECTOR_KEY_FIELD in fields
+        }
         self.records: dict[str, dict[str, Row]] = {
             "Company": {company: {}},
             "Cost Center": {
@@ -201,6 +209,8 @@ class FakeErpNext:
         unknown = set() if readable is None else set(fields) - readable
         if doctype in self.unreadable:
             return httpx.Response(403, json={"exc_type": "PermissionError"})
+        if doctype == "Custom Field":
+            return self._key_custom_fields(fields, filters)
         if unknown and self.unknown_field_status is not None:
             return httpx.Response(self.unknown_field_status, json={})
         rows = [
@@ -215,6 +225,23 @@ class FakeErpNext:
                     {f: row.get(f) for f in fields if f not in unknown} for row in rows
                 ]
             },
+        )
+
+    def _key_custom_fields(
+        self, fields: list[str], filters: list[list[object]]
+    ) -> httpx.Response:
+        dt_filter, fieldname_filter = filters
+        assert dt_filter[:2] == ["dt", "in"]
+        assert fieldname_filter == ["fieldname", "=", CONNECTOR_KEY_FIELD]
+        doctypes = dt_filter[2]
+        assert isinstance(doctypes, list)
+        rows = [
+            {"dt": dt, "fieldname": CONNECTOR_KEY_FIELD, "unique": unique}
+            for dt, unique in self.key_unique.items()
+            if dt in doctypes
+        ]
+        return httpx.Response(
+            200, json={"data": [{f: row[f] for f in fields} for row in rows]}
         )
 
 

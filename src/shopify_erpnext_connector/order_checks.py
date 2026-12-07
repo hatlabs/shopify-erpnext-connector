@@ -55,7 +55,8 @@ class OrderSetupError(Exception):
 
 
 def check_order_setup(erpnext: ErpNextClient, orders: OrdersConfig) -> None:
-    """Raise `OrderSetupError` naming every missing or unusable field and master.
+    """Raise `OrderSetupError` naming every missing or unusable field and master,
+    and every `connector_key` Custom Field not marked unique.
 
     ERPNext errors other than a refused read propagate: they say nothing
     about the setup.
@@ -63,6 +64,7 @@ def check_order_setup(erpnext: ErpNextClient, orders: OrdersConfig) -> None:
     problems: list[str] = []
     for doctype, fields in CUSTOM_FIELDS.items():
         problems += _field_problems(erpnext, doctype, fields)
+    problems += _key_uniqueness_problems(erpnext)
     problems += _master_problems(erpnext, orders)
     if problems:
         raise OrderSetupError("; ".join(problems))
@@ -106,6 +108,32 @@ def _missing_fields(
             return None
         raise
     return {field for field in fields if rows and field not in rows[0]}
+
+
+def _key_uniqueness_problems(erpnext: ErpNextClient) -> list[str]:
+    # A write that commits after the connector gave up on it can race the next
+    # pass's insert; only a unique index stops that from making a second
+    # document. Frappe stores an empty unique value as NULL, so documents
+    # without a key do not collide.
+    doctypes = [
+        doctype
+        for doctype, fields in CUSTOM_FIELDS.items()
+        if CONNECTOR_KEY_FIELD in fields
+    ]
+    try:
+        rows = erpnext.get_list(
+            "Custom Field",
+            fields=["dt", "unique"],
+            filters=[("dt", "in", doctypes), ("fieldname", "=", CONNECTOR_KEY_FIELD)],
+        )
+    except ErpNextPermissionError:
+        return ["the connector's ERPNext user cannot read Custom Field"]
+    unique = {row.get("dt") for row in rows if row.get("unique")}
+    return [
+        f"ERPNext's Custom Field {CONNECTOR_KEY_FIELD} on {doctype} is not unique"
+        for doctype in doctypes
+        if doctype not in unique
+    ]
 
 
 def _master_problems(erpnext: ErpNextClient, orders: OrdersConfig) -> list[str]:

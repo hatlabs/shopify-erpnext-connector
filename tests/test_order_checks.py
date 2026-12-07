@@ -16,6 +16,8 @@ from shopify_erpnext_connector.order_checks import (
 ORDERS = make_orders_config()
 # Company, Cost Center, Customer Group, Customer, Account and Item.
 MASTER_DOCTYPES = 6
+# One list of the connector_key Custom Fields.
+KEY_FIELD_LISTS = 1
 
 
 def check(erpnext: FakeErpNext, orders: OrdersConfig = ORDERS) -> None:
@@ -35,7 +37,9 @@ def test_complete_setup_passes_without_probing_fields_one_by_one() -> None:
 
     check(erpnext)
 
-    assert len(erpnext.requests) == len(CUSTOM_FIELDS) + MASTER_DOCTYPES
+    assert (
+        len(erpnext.requests) == len(CUSTOM_FIELDS) + KEY_FIELD_LISTS + MASTER_DOCTYPES
+    )
 
 
 def test_custom_fields_cover_every_document_the_connector_writes() -> None:
@@ -123,6 +127,25 @@ def test_unreadable_doctype_is_named_without_probing_its_fields() -> None:
 
     assert "cannot read Journal Entry" in message
     assert "field" not in message
+
+
+def test_every_key_field_not_marked_unique_is_named() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.key_unique["Sales Order"] = 0
+    del erpnext.key_unique["Address"]
+
+    message = refusal(erpnext)
+
+    assert f"{CONNECTOR_KEY_FIELD} on Sales Order is not unique" in message
+    assert f"{CONNECTOR_KEY_FIELD} on Address is not unique" in message
+    assert message.count("is not unique") == 2
+
+
+def test_unreadable_custom_field_doctype_is_named() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.unreadable.add("Custom Field")
+
+    assert "cannot read Custom Field" in refusal(erpnext)
 
 
 @pytest.mark.parametrize(
