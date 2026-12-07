@@ -30,6 +30,34 @@ The image runs as uid 10001, and Compose mounts secret files with their host own
 
 The image runs the service with `shopify-erpnext-connector serve`. The same process serves an HTTP API on every interface, on port 8080 unless `[api] port` says otherwise. It speaks plain HTTP, so terminate TLS in front of it: `compose.example.yaml` puts Caddy in front with [Caddyfile.example](Caddyfile.example), which publishes only port 443, serves a certificate from files, bounds how long a client may take to send a request and refuses bodies over 64 KiB. Behind Caddy, the API sees Caddy's address as every client's. The operator endpoints answer operators: each request carries an operator token as a bearer token and names the environment it expects in the `X-Connector-Environment` header, and a request for another environment is refused. `/status`, `/problems`, `/problem`, `/bindings`, `/record` and `/report` are `GET` reads. `/dry-run`, `/bindings/accept-sku-change`, `/push` and `/rerun` are `POST` mutations with a JSON object body; each records the operator's name in the audit log when it changes something. `/bindings/accept-sku-change` takes the variant GID and the SKU the operator accepts, `{"variant": ..., "sku": ...}`, and answers 409 without changing anything if the variant's recorded SKU is no longer that one. All but `/dry-run` wait up to 90 seconds for a running pass and answer 503 if the pass is still running. `/push` (`{"variant": <GID>}` or `{"all": true}`) and `/rerun` (`{"key": <kind:subject>}`) then ask the worker for a pass and wait up to 120 seconds for it to end. Their answer's `pass` is `completed`, `ended early` (an ERPNext or Shopify error stopped it, or no full pass has succeeded yet, so the work asked for may not have happened) or `not finished`; a pass not finished in time still answers 200. `/dry-run` does not wait: a pass reads the setting at its start, so a change takes effect from the next pass. Two operators with the same token are refused at start, so the audit log names the right one, and so is an operator token equal to the metrics token. `GET /metrics` serves Prometheus gauges and takes only the metrics token.
 
+### Orders
+
+Phase B books Shopify orders in ERPNext. It is configured in an optional `[orders]` section; without the section the connector syncs inventory only, exactly as in phase A. Order intake is not built yet, so for now the section adds only the start-up checks below.
+
+| Key | Holds |
+|---|---|
+| `company`, `cost_center` | the company and cost center of every document the connector creates |
+| `customer_group` | the group of the Customers the connector creates |
+| `default_customer` | the Customer of orders placed without a Shopify customer |
+| `shipping_item`, `adjustment_item` | non-stock service items for shipping and for refunds without item lines |
+| `[orders.naming_series]` `sales_order`, `sales_invoice`, `delivery_note`, `payment_entry` | the naming series of each document type |
+| `[orders.accounts]` `debtors`, `income`, `shipping_income` | the receivable, sales income and shipping income accounts |
+| `[orders.vat_accounts]` | the VAT account of sales to each EU member state, keyed by ISO 3166 alpha-2 code with Greece as `GR`. All 27 member states are required; a missing one or a key that is not a member state is a configuration error naming it |
+| `[orders.payment_accounts]` | the account each Shopify payment gateway's payments go to, keyed by the gateway name Shopify reports, such as `shopify_payments`, `paypal` or `manual`; a gateway name with spaces is a quoted key |
+| `erpnext_first_tag_prefix` | the tag prefix of orders created in ERPNext first; default `erpnext:` |
+| `poll_interval_seconds` | how often orders are polled; without it, every pass |
+| `settle_seconds` | how long a new order waits before its first write, for a tag added after it was created; default 120 |
+| `shortfall_email_delay_hours` | how long a Delivery Note's stock shortfall lasts before it is emailed; default 24 |
+
+With the section present, the connector refuses to start, after the location check and before the worker and API, with a message naming what is wrong:
+
+- the Shopify token lacks `read_customers` (`write_customers` also counts), or lacks `read_orders`;
+- Shopify withholds customer fields of the newest order, returning them null with an `ACCESS_DENIED` error, because the app has no access to protected customer data (name, email, address). A guest order, whose customer is null without an error, passes, and so does a shop without orders;
+- the connector's ERPNext user cannot read one of the connector's custom fields: `connector_key` on Sales Order, Sales Invoice, Payment Entry, Journal Entry, Delivery Note, Customer and Address; `shopify_order_id` and `shopify_order_number` on Sales Order, Sales Invoice and Delivery Note; `shopify_fulfillment_id` on Delivery Note; `shopify_customer_id` on Customer. Frappe answers a field that does not exist like one the user may not read, so the message says the field is missing or unreadable, naming the doctype and field;
+- a configured company, cost center, customer group, default customer, account or item does not exist, or cannot be used: a disabled one, a group, an account or cost center of another company, or a stock item as the shipping or adjustment item.
+
+All problems found are named in one message. These refusals exit with `EX_CONFIG`; an ERPNext or Shopify failure during the checks exits with `EX_UNAVAILABLE`. The checks only read: the connector's ERPNext role, its custom fields and accounts, and the Shopify app's scopes and protected customer data access are set up per environment outside this repository.
+
 ## Operator CLI
 
 The other `shopify-erpnext-connector` commands are the operator CLI, which reads and changes a connector through its API. Install it with `uv tool install git+https://github.com/hatlabs/shopify-erpnext-connector`.
