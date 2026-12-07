@@ -59,12 +59,17 @@ def write_config(
     monkeypatch: pytest.MonkeyPatch,
     store_path: Path,
     api_port: int,
+    *,
+    orders: bool = False,
 ) -> None:
     for name in SECRET_NAMES:
         # Distinct values: the config refuses an operator token that is
         # also the metrics token.
         (tmp_path / name).write_text(f"placeholder-{name}")
     example = EXAMPLE_CONFIG.read_text()
+    orders_section = example.index("\n[orders]\n")
+    if not orders:
+        example = example[:orders_section]
     default_port = f"port = {DEFAULT_API_PORT}"
     assert default_port in example
     config = tmp_path / "config.toml"

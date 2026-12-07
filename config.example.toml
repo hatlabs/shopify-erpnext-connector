@@ -44,3 +44,73 @@ push_stale_after_minutes = 30
 # The port of the operator CLI's API and the metrics endpoint, on every
 # interface of the container. TLS is terminated in front of it.
 port = 8080
+
+# Optional: booking Shopify orders in ERPNext. Leave the section out to run
+# inventory sync only. With it, the connector refuses to start unless every
+# account, item and master below exists in ERPNext, the connector's custom
+# fields are readable there, and Shopify grants customer data.
+[orders]
+company = "Example Company"
+cost_center = "Main - EX"
+# The group of the Customers the connector creates.
+customer_group = "Shopify Customers"
+# The Customer of orders placed without a Shopify customer.
+default_customer = "Shopify Guest"
+# Non-stock service items for shipping and for refunds without item lines.
+shipping_item = "SHIPPING"
+adjustment_item = "ADJUSTMENT"
+# Optional tunables; the defaults are shown. Without poll_interval_seconds,
+# orders are polled on every pass.
+# erpnext_first_tag_prefix = "erpnext:"
+# poll_interval_seconds = 5
+# settle_seconds = 120
+# shortfall_email_delay_hours = 24
+
+[orders.naming_series]
+sales_order = "SAL-ORD-.YYYY.-"
+sales_invoice = "ACC-SINV-.YYYY.-"
+delivery_note = "MAT-DN-.YYYY.-"
+payment_entry = "ACC-PAY-.YYYY.-"
+
+[orders.accounts]
+debtors = "Debtors - EX"
+income = "Sales - EX"
+shipping_income = "Shipping Income - EX"
+
+# The VAT account of sales to each EU member state, by ISO 3166 alpha-2 code
+# (Greece is GR). All 27 are required.
+[orders.vat_accounts]
+AT = "VAT AT - EX"
+BE = "VAT BE - EX"
+BG = "VAT BG - EX"
+CY = "VAT CY - EX"
+CZ = "VAT CZ - EX"
+DE = "VAT DE - EX"
+DK = "VAT DK - EX"
+EE = "VAT EE - EX"
+ES = "VAT ES - EX"
+FI = "VAT FI - EX"
+FR = "VAT FR - EX"
+GR = "VAT GR - EX"
+HR = "VAT HR - EX"
+HU = "VAT HU - EX"
+IE = "VAT IE - EX"
+IT = "VAT IT - EX"
+LT = "VAT LT - EX"
+LU = "VAT LU - EX"
+LV = "VAT LV - EX"
+MT = "VAT MT - EX"
+NL = "VAT NL - EX"
+PL = "VAT PL - EX"
+PT = "VAT PT - EX"
+RO = "VAT RO - EX"
+SE = "VAT SE - EX"
+SI = "VAT SI - EX"
+SK = "VAT SK - EX"
+
+# The account each Shopify payment gateway's payments go to, by the gateway
+# name Shopify reports. A payment through a gateway not listed is flagged.
+[orders.payment_accounts]
+shopify_payments = "Shopify Payments - EX"
+paypal = "PayPal - EX"
+manual = "Bank - EX"

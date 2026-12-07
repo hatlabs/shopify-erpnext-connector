@@ -60,6 +60,7 @@ def make_config(
             metrics_token=Secret("test-metrics-token"),
             operator_tokens={},
         ),
+        orders=None,
     )
 
 

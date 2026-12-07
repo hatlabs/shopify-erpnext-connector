@@ -10,6 +10,8 @@ from shopify_erpnext_connector.config import (
     ConfigError,
     EmailConfig,
     Environment,
+    NamingSeries,
+    OrdersConfig,
     Secret,
     ShopifyClientCredentials,
     WorkerConfig,
@@ -578,6 +580,8 @@ def test_example_config_loads(tmp_path: Path) -> None:
     config = load_config(example, secrets)
     assert config.shop_domain == "example.myshopify.com"
     assert config.api.port == DEFAULT_API_PORT
+    assert config.orders is not None
+    assert config.orders.vat_accounts["GR"] == "VAT GR - EX"
 
 
 def test_worker_settings_and_store_path_have_defaults(
@@ -680,4 +684,275 @@ def test_unknown_api_field_is_rejected(config_path: Path, secrets_dir: Path) -> 
     config_path.write_text(CONFIG_TOML + '\n[api]\nhost = "0.0.0.0"\n')
 
     with pytest.raises(ConfigError, match="api.host"):
+        load_config(config_path, secrets_dir)
+
+
+EU_MEMBER_STATES = (
+    "AT BE BG CY CZ DE DK EE ES FI FR GR HR HU IE IT LT LU LV MT NL PL PT RO SE SI SK"
+).split()
+VAT_ACCOUNTS_TOML = "".join(f'{c} = "VAT {c} - EX"\n' for c in EU_MEMBER_STATES)
+
+ORDERS_TOML = f"""
+[orders]
+company = "Example Company"
+cost_center = "Main - EX"
+customer_group = "Shopify Customers"
+default_customer = "Shopify Guest"
+shipping_item = "SHIPPING"
+adjustment_item = "ADJUSTMENT"
+
+[orders.naming_series]
+sales_order = "SO-SHOP-.YYYY.-"
+sales_invoice = "SI-SHOP-.YYYY.-"
+delivery_note = "DN-SHOP-.YYYY.-"
+payment_entry = "PE-SHOP-.YYYY.-"
+
+[orders.accounts]
+debtors = "Debtors - EX"
+income = "Sales - EX"
+shipping_income = "Shipping Income - EX"
+
+[orders.vat_accounts]
+{VAT_ACCOUNTS_TOML}
+[orders.payment_accounts]
+shopify_payments = "Shopify Payments - EX"
+paypal = "PayPal - EX"
+"Bank Deposit" = "Bank - EX"
+"""
+
+
+def with_orders(old: str = "", new: str = "") -> str:
+    return CONFIG_TOML + ORDERS_TOML.replace(old, new)
+
+
+def test_config_without_orders_section_has_no_orders(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    assert load_config(config_path, secrets_dir).orders is None
+
+
+def test_full_orders_section_parses_with_defaults(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    config_path.write_text(with_orders())
+
+    orders = load_config(config_path, secrets_dir).orders
+
+    assert orders == OrdersConfig(
+        company="Example Company",
+        cost_center="Main - EX",
+        customer_group="Shopify Customers",
+        default_customer="Shopify Guest",
+        naming_series=NamingSeries(
+            sales_order="SO-SHOP-.YYYY.-",
+            sales_invoice="SI-SHOP-.YYYY.-",
+            delivery_note="DN-SHOP-.YYYY.-",
+            payment_entry="PE-SHOP-.YYYY.-",
+        ),
+        debtors_account="Debtors - EX",
+        income_account="Sales - EX",
+        shipping_income_account="Shipping Income - EX",
+        vat_accounts={c: f"VAT {c} - EX" for c in EU_MEMBER_STATES},
+        payment_accounts={
+            "shopify_payments": "Shopify Payments - EX",
+            "paypal": "PayPal - EX",
+            "Bank Deposit": "Bank - EX",
+        },
+        shipping_item="SHIPPING",
+        adjustment_item="ADJUSTMENT",
+        erpnext_first_tag_prefix="erpnext:",
+        poll_interval=None,
+        settle_time=timedelta(seconds=120),
+        shortfall_email_delay=timedelta(hours=24),
+    )
+
+
+def test_every_configured_account_is_listed_once(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    config_path.write_text(
+        with_orders('paypal = "PayPal - EX"', 'paypal = "Bank - EX"')
+    )
+
+    orders = load_config(config_path, secrets_dir).orders
+
+    assert orders is not None
+    assert sorted(orders.accounts) == sorted(
+        {
+            "Debtors - EX",
+            "Sales - EX",
+            "Shipping Income - EX",
+            "Shopify Payments - EX",
+            "Bank - EX",
+            *(f"VAT {c} - EX" for c in EU_MEMBER_STATES),
+        }
+    )
+
+
+def test_order_tunables_can_be_set(config_path: Path, secrets_dir: Path) -> None:
+    config_path.write_text(
+        with_orders(
+            "[orders]\n",
+            "[orders]\n"
+            'erpnext_first_tag_prefix = "erp-"\n'
+            "poll_interval_seconds = 30\n"
+            "settle_seconds = 60.5\n"
+            "shortfall_email_delay_hours = 2\n",
+        )
+    )
+
+    orders = load_config(config_path, secrets_dir).orders
+
+    assert orders is not None
+    assert orders.erpnext_first_tag_prefix == "erp-"
+    assert orders.poll_interval == timedelta(seconds=30)
+    assert orders.settle_time == timedelta(seconds=60.5)
+    assert orders.shortfall_email_delay == timedelta(hours=2)
+
+
+@pytest.mark.parametrize(
+    "field", ["poll_interval_seconds", "settle_seconds", "shortfall_email_delay_hours"]
+)
+@pytest.mark.parametrize("value", ["0", "-1", '"5"', "true"])
+def test_order_durations_must_be_positive_numbers(
+    config_path: Path, secrets_dir: Path, field: str, value: str
+) -> None:
+    config_path.write_text(with_orders("[orders]\n", f"[orders]\n{field} = {value}\n"))
+
+    with pytest.raises(
+        ConfigError, match=f"'orders.{field}' must be a positive number"
+    ):
+        load_config(config_path, secrets_dir)
+
+
+def test_tag_prefix_must_be_a_non_empty_string(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    config_path.write_text(
+        with_orders("[orders]\n", '[orders]\nerpnext_first_tag_prefix = ""\n')
+    )
+
+    with pytest.raises(
+        ConfigError, match="'orders.erpnext_first_tag_prefix' must be a non-empty"
+    ):
+        load_config(config_path, secrets_dir)
+
+
+@pytest.mark.parametrize(
+    ("removed_line", "field"),
+    [
+        ('company = "Example Company"\n', "orders.company"),
+        ('cost_center = "Main - EX"\n', "orders.cost_center"),
+        ('customer_group = "Shopify Customers"\n', "orders.customer_group"),
+        ('default_customer = "Shopify Guest"\n', "orders.default_customer"),
+        ('shipping_item = "SHIPPING"\n', "orders.shipping_item"),
+        ('adjustment_item = "ADJUSTMENT"\n', "orders.adjustment_item"),
+        ('sales_order = "SO-SHOP-.YYYY.-"\n', "orders.naming_series.sales_order"),
+        ('sales_invoice = "SI-SHOP-.YYYY.-"\n', "orders.naming_series.sales_invoice"),
+        ('delivery_note = "DN-SHOP-.YYYY.-"\n', "orders.naming_series.delivery_note"),
+        ('payment_entry = "PE-SHOP-.YYYY.-"\n', "orders.naming_series.payment_entry"),
+        ('debtors = "Debtors - EX"\n', "orders.accounts.debtors"),
+        ('income = "Sales - EX"\n', "orders.accounts.income"),
+        (
+            'shipping_income = "Shipping Income - EX"\n',
+            "orders.accounts.shipping_income",
+        ),
+    ],
+)
+def test_missing_orders_field_fails_naming_it(
+    config_path: Path, secrets_dir: Path, removed_line: str, field: str
+) -> None:
+    config_path.write_text(with_orders(removed_line, ""))
+
+    with pytest.raises(ConfigError, match=f"'{field}'"):
+        load_config(config_path, secrets_dir)
+
+
+def test_missing_payment_account_map_fails_naming_it(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    config_path.write_text(
+        CONFIG_TOML + ORDERS_TOML.split("[orders.payment_accounts]")[0]
+    )
+
+    with pytest.raises(ConfigError, match="'orders.payment_accounts'"):
+        load_config(config_path, secrets_dir)
+
+
+def test_vat_map_missing_member_states_fails_naming_each(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    config_path.write_text(
+        with_orders('GR = "VAT GR - EX"\n').replace('FI = "VAT FI - EX"\n', "")
+    )
+
+    with pytest.raises(ConfigError, match="'orders.vat_accounts'.* FI, GR$"):
+        load_config(config_path, secrets_dir)
+
+
+@pytest.mark.parametrize("country", ["NO", "EL", "fi", "XI"])
+def test_vat_map_key_that_is_not_a_member_state_fails_naming_it(
+    config_path: Path, secrets_dir: Path, country: str
+) -> None:
+    config_path.write_text(
+        with_orders(
+            "[orders.vat_accounts]\n",
+            f'[orders.vat_accounts]\n{country} = "VAT {country} - EX"\n',
+        )
+    )
+
+    with pytest.raises(ConfigError, match=f"'orders.vat_accounts.{country}'"):
+        load_config(config_path, secrets_dir)
+
+
+@pytest.mark.parametrize("value", ["5", '""', "true", '{ account = "Bank - EX" }'])
+def test_gateway_entry_of_the_wrong_type_fails_naming_it(
+    config_path: Path, secrets_dir: Path, value: str
+) -> None:
+    config_path.write_text(with_orders('paypal = "PayPal - EX"', f"paypal = {value}"))
+
+    with pytest.raises(
+        ConfigError, match="'orders.payment_accounts.paypal' must be a non-empty string"
+    ):
+        load_config(config_path, secrets_dir)
+
+
+def test_vat_account_of_the_wrong_type_fails_naming_it(
+    config_path: Path, secrets_dir: Path
+) -> None:
+    config_path.write_text(with_orders('DE = "VAT DE - EX"', "DE = 19"))
+
+    with pytest.raises(
+        ConfigError, match="'orders.vat_accounts.DE' must be a non-empty string"
+    ):
+        load_config(config_path, secrets_dir)
+
+
+@pytest.mark.parametrize(
+    ("table", "typo"),
+    [
+        ("[orders]\n", "orders.compnay"),
+        ("[orders.accounts]\n", "orders.accounts.vat"),
+        ("[orders.naming_series]\n", "orders.naming_series.journal_entry"),
+    ],
+)
+def test_unknown_orders_field_is_rejected(
+    config_path: Path, secrets_dir: Path, table: str, typo: str
+) -> None:
+    key = typo.rsplit(".", 1)[1]
+    config_path.write_text(with_orders(table, f'{table}{key} = "x"\n'))
+
+    with pytest.raises(ConfigError, match=f"unknown field '{typo}'"):
+        load_config(config_path, secrets_dir)
+
+
+def test_account_map_must_be_a_table(config_path: Path, secrets_dir: Path) -> None:
+    config_path.write_text(
+        CONFIG_TOML
+        + ORDERS_TOML.split("[orders.vat_accounts]")[0].replace(
+            "[orders]\n", '[orders]\nvat_accounts = "VAT - EX"\n'
+        )
+    )
+
+    with pytest.raises(ConfigError, match="'orders.vat_accounts' must be a table"):
         load_config(config_path, secrets_dir)
