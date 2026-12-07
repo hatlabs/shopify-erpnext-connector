@@ -16,11 +16,12 @@ order, against what each has left to deliver. A Delivery Note already
 submitted by hand for the fulfillment stands in for the connector's. A
 Delivery Note refused for too little stock keeps its draft and is retried
 with the order's backoff, as a stock shortfall whose email waits; it holds
-back the order's later fulfillments, never its payments. A fulfillment
-cancelled after its Delivery Note is flagged; cancelled while its Delivery
-Note waits for stock, the draft is deleted. A fulfillment beyond what is left
-to deliver names the submitted Delivery Notes of the order's cancelled
-fulfillments, which a replacement fulfillment needs cancelled.
+back the order's later fulfillments, never its payments, and never a
+cancellation, which makes no Delivery Note. A fulfillment cancelled after its
+Delivery Note is flagged; cancelled while its Delivery Note waits for stock,
+the draft is deleted. A fulfillment beyond what is left to deliver names the
+submitted Delivery Notes of the order's cancelled fulfillments, which a
+replacement fulfillment needs cancelled.
 
 Building the documents from Shopify's data is kept apart from the I/O
 that looks up and writes them. Every write is keyed (`insert_once`), so a
@@ -1152,7 +1153,9 @@ class _Booking:
         self, order: StoredOrder, events: Sequence[StoredEvent], placement: StoredEvent
     ) -> _Outcome:
         """A successful fulfillment cancelled since is withdrawn instead of
-        delivered: its cancellation is the one event let past its failure."""
+        delivered. A failed event holds back the later ones, except those
+        of cancelled fulfillments: a withdrawal or a flag makes no new
+        Delivery Note, so it does not depend on the stream's order."""
         if self._dry and any(e.status is EventStatus.FAILED for e in events):
             return _Outcome.WAITING
         cancelled = {e.source_id for e in events if e.state == CANCELLED_STATE}
@@ -1163,8 +1166,9 @@ class _Booking:
         def withdraw(order: StoredOrder, event: StoredEvent) -> _Done:
             return self._withdraw(order, event, placement)
 
+        held = False
         for event in events:
-            if event.status not in _OPEN:
+            if event.status not in _OPEN or (held and event.source_id not in cancelled):
                 continue
             if event.state == _SUCCESS:
                 action = withdraw if event.source_id in cancelled else deliver
@@ -1173,9 +1177,13 @@ class _Booking:
             else:
                 action = _not_shipped
             outcome = self._apply(order, event, action)
-            if outcome is not _Outcome.APPLIED:
+            if outcome is _Outcome.FAILED and self._halted(order):
                 return outcome
-        return _Outcome.APPLIED
+            if outcome is _Outcome.FAILED:
+                held = True
+            elif outcome is not _Outcome.APPLIED:
+                return outcome
+        return _Outcome.FAILED if held else _Outcome.APPLIED
 
     def _deliver(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent

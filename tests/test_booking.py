@@ -1459,6 +1459,27 @@ def test_a_payment_halt_stops_the_fulfillments_of_the_same_pass(
     assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
 
 
+def test_a_delivery_halt_stops_the_cancellations_of_the_same_pass(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2)
+    world.place(
+        1001,
+        TWO_LINES,
+        fulfillments=[
+            shipped(1, [(1, 1)]),
+            shipped(2, [(2, 1)], "CANCELLED", at=FULFILLED + MINUTE),
+        ],
+    )
+    world.erpnext.drops_key.add("Delivery Note")
+
+    world.run()
+
+    assert len(world.open_of(ProblemKind.ORDER_EVENT_HALTED)) == 1
+    assert world.statuses()[fulfillment_key(2, "CANCELLED")] is EventStatus.PENDING
+
+
 def test_a_shortfall_holds_back_later_fulfillments_but_not_payments(
     world: World,
 ) -> None:
@@ -1672,6 +1693,56 @@ def test_a_fulfillment_cancelled_while_short_withdraws_its_draft(
     withdrawn = order_record(world.store, ORDER_ID)[-2]
     assert withdrawn.action == "skipped"
     assert withdrawn.detail["deleted draft"] == "DN-0001"
+
+
+def test_a_cancellation_behind_a_shortfall_is_flagged_at_once(world: World) -> None:
+    world.bind(1)
+    world.bind(2)
+    delivered = shipped(1, [(1, 1)])
+    short = shipped(2, [(2, 1)], at=FULFILLED + MINUTE)
+    world.place(1001, TWO_LINES, fulfillments=[delivered, short])
+    world.erpnext.shortages.add(item(2))
+    world.run()
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[shipped(1, [(1, 1)], "CANCELLED", updated=AFTER), short],
+    )
+
+    result = world.run(AFTER + MINUTE)
+
+    assert result.failed == (ORDER_ID,)
+    statuses = world.statuses()
+    assert statuses[fulfillment_key(2)] is EventStatus.FAILED
+    assert statuses[fulfillment_key(1, "CANCELLED")] is EventStatus.APPLIED
+    (notice,) = world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED)
+    assert notice.subject == fulfillment_key(1, "CANCELLED")
+    assert len(world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL)) == 1
+
+
+def test_a_fulfillment_held_back_then_cancelled_is_withdrawn(world: World) -> None:
+    world.bind(1)
+    world.bind(2)
+    short = shipped(1, [(1, 1)])
+    held = shipped(2, [(2, 1)], at=FULFILLED + MINUTE)
+    world.place(1001, TWO_LINES, fulfillments=[short, held])
+    world.erpnext.shortages.add(item(1))
+    world.run()
+    assert world.statuses()[fulfillment_key(2)] is EventStatus.PENDING
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[short, shipped(2, [(2, 1)], "CANCELLED", updated=AFTER)],
+    )
+
+    world.run(AFTER + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[fulfillment_key(1)] is EventStatus.FAILED
+    assert statuses[fulfillment_key(2)] is EventStatus.SKIPPED
+    assert statuses[fulfillment_key(2, "CANCELLED")] is EventStatus.SKIPPED
+    (draft,) = world.erpnext.of("Delivery Note")
+    assert draft["shopify_fulfillment_id"] == "1"
 
 
 def test_a_short_fulfillment_settled_by_hand_then_cancelled_is_delivered(
