@@ -8,6 +8,18 @@ destination country's VAT account, shipping as an Actual row on the shipping
 income account. A draft whose ERPNext-computed totals differ from Shopify's
 by a cent is not submitted.
 
+Each successful Shopify fulfillment becomes a submitted Delivery Note
+against the Sales Order, with the fulfilled quantities: a fulfilled line item
+is traced through the placement's sales to its item code, and its quantity is
+spread over the Sales Order's rows of that item, in row order, against what
+each has left to deliver. A Delivery Note already submitted by hand for the
+fulfillment stands in for the connector's. A Delivery Note refused for too
+little stock keeps its draft and is retried with the order's backoff, as a
+stock shortfall whose email waits; it holds back the order's later
+fulfillments, never its payments. A fulfillment cancelled after its Delivery
+Note is flagged; cancelled while its Delivery Note waits for stock, the
+draft is deleted.
+
 Building the documents from Shopify's data is kept apart from the I/O
 that looks up and writes them. Every write is keyed (`insert_once`), so a
 placement that fails halfway resumes where it stopped. Problems and the
@@ -40,11 +52,13 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextKeyNotStoredError,
     ErpNextOutcomeUnknownError,
     ErpNextTransportError,
+    ErpNextValidationError,
     FrappeErrorDetail,
     HeldDraft,
     TotalsCheck,
 )
 from shopify_erpnext_connector.intake import (
+    CANCELLED_STATE,
     ORDER_REASON,
     Classification,
     EventStatus,
@@ -527,6 +541,153 @@ def payment_entry_body(
     return body
 
 
+@dataclass(frozen=True)
+class OrderRow:
+    """A Sales Order row and the quantity it has left to deliver."""
+
+    name: str
+    item_code: str
+    rate: float
+    undelivered: Decimal
+
+
+@dataclass(frozen=True)
+class SalesOrder:
+    """What a Delivery Note copies from its Sales Order."""
+
+    name: str
+    customer: str
+    currency: str
+    billing_address: str | None
+    shipping_address: str | None
+    rows: tuple[OrderRow, ...]
+
+
+def fulfilled_lines(
+    sales: Sequence[object],
+    fulfilled: Mapping[str, object],
+    bound: Mapping[str, str],
+) -> list[tuple[str, int]]:
+    """The item codes a fulfillment ships with their quantities, each once.
+
+    `sales` are the placement's, which name each line item's variant;
+    `fulfilled` is the fulfillment as order intake stored it. Raises
+    `BookingBlocked` for a line item outside the placement or not bound.
+    """
+    variants: dict[str, str | None] = {}
+    for sale in sales:
+        if isinstance(sale, dict) and sale.get("lineType") == _PRODUCT:
+            line = sale.get("lineItem")
+            line_id = line.get("id") if isinstance(line, dict) else None
+            if isinstance(line_id, str):
+                variants[line_id] = _variant_id(sale)
+    items = fulfilled.get("fulfillmentLineItems")
+    nodes = items.get("nodes") if isinstance(items, dict) else None
+    if not isinstance(nodes, list) or not nodes:
+        raise BookingBlocked(["Shopify's fulfillment has an unexpected shape"])
+    reasons: list[str] = []
+    quantities: dict[str, int] = {}
+    for node in nodes:
+        line = node.get("lineItem") if isinstance(node, dict) else None
+        line_id = line.get("id") if isinstance(line, dict) else None
+        qty = node.get("quantity") if isinstance(node, dict) else None
+        if (
+            not isinstance(line_id, str)
+            or not isinstance(qty, int)
+            or isinstance(qty, bool)
+            or qty <= 0
+        ):
+            raise BookingBlocked(["Shopify's fulfillment has an unexpected shape"])
+        shown = line_id.rpartition("/")[2]
+        if line_id not in variants:
+            reasons.append(
+                f"Shopify line item {shown} is not in the order's placement,"
+                " so not on its Sales Order"
+            )
+            continue
+        code = bound.get(variants[line_id] or "")
+        if code is None:
+            reasons.append(f"Shopify line item {shown} is not bound to an ERPNext Item")
+            continue
+        quantities[code] = quantities.get(code, 0) + qty
+    if reasons:
+        raise BookingBlocked(reasons)
+    return list(quantities.items())
+
+
+def allocate_delivery(
+    lines: Sequence[tuple[str, int]], sales_order: SalesOrder
+) -> list[tuple[OrderRow, Decimal]]:
+    """Each item's fulfilled quantity spread over the Sales Order's rows of
+    that item, in row order, against what each has left to deliver.
+
+    Raises `BookingBlocked` for an item fulfilled beyond what is left.
+    """
+    allocated: list[tuple[OrderRow, Decimal]] = []
+    reasons: list[str] = []
+    for code, qty in lines:
+        left = Decimal(qty)
+        rows = [row for row in sales_order.rows if row.item_code == code]
+        for row in rows:
+            taken = min(left, row.undelivered)
+            if taken > 0:
+                allocated.append((row, taken))
+                left -= taken
+        if left > 0:
+            undelivered = sum((row.undelivered for row in rows), Decimal(0))
+            reasons.append(
+                f"Item {code}: {qty} fulfilled, {_quantity(undelivered)} left to"
+                f" deliver on Sales Order {sales_order.name}"
+            )
+    if reasons:
+        raise BookingBlocked(reasons)
+    return allocated
+
+
+def delivery_note_body(
+    *,
+    order_id: str,
+    order_name: str,
+    fulfillment_id: str,
+    sales_order: SalesOrder,
+    allocated: Sequence[tuple[OrderRow, Decimal]],
+    orders: OrdersConfig,
+    warehouse: str,
+) -> Document:
+    """A Delivery Note without a posting date: ERPNext dates it when it is
+    submitted, so one that waited for stock is not dated before the stock.
+    Without tax rows, which post nothing on a Delivery Note; the rates are
+    the Sales Order's, which ERPNext can be set to require."""
+    body: Document = {
+        "naming_series": orders.naming_series.delivery_note,
+        "company": orders.company,
+        "customer": sales_order.customer,
+        "currency": sales_order.currency,
+        "ignore_pricing_rule": 1,
+        "disable_rounded_total": 1,
+        "shopify_order_id": order_id,
+        "shopify_order_number": order_name,
+        "shopify_fulfillment_id": fulfillment_id,
+        "set_warehouse": warehouse,
+        "items": [
+            {
+                "item_code": row.item_code,
+                "qty": float(qty),
+                "rate": row.rate,
+                "warehouse": warehouse,
+                "against_sales_order": sales_order.name,
+                "so_detail": row.name,
+            }
+            for row, qty in allocated
+        ],
+    }
+    if sales_order.billing_address is not None:
+        body["customer_address"] = sales_order.billing_address
+    if sales_order.shipping_address is not None:
+        body["shipping_address_name"] = sales_order.shipping_address
+    return body
+
+
 def totals_match(expected: Totals) -> TotalsCheck:
     """Whether a draft's computed totals equal Shopify's to the cent."""
     return _fields_match(expected.fields())
@@ -609,6 +770,11 @@ def _money(sale: Mapping[str, object], key: str) -> tuple[Decimal, str]:
     if not isinstance(currency, str):
         raise BookingBlocked(["Shopify's sale has an unexpected shape"])
     return parse_amount(shop.get("amount")), currency
+
+
+def _quantity(value: Decimal) -> str:
+    """A quantity without trailing zeros: ERPNext's 2.0 as 2."""
+    return f"{value.normalize():f}"
 
 
 def _variant_id(sale: Mapping[str, object]) -> str | None:
@@ -746,18 +912,52 @@ class _Outcome(Enum):
     ENDED = "ended"
 
 
+# Of an order's two streams, the outcome reported is the earlier one here.
+_OUTCOME_RANK = (
+    _Outcome.ENDED,
+    _Outcome.UNSETTLED,
+    _Outcome.FAILED,
+    _Outcome.APPLIED,
+    _Outcome.WAITING,
+)
+
+
 @dataclass(frozen=True)
 class _Done:
-    """An applied event: its record entry and what it found or wrote."""
+    """A settled event: its record entry and what it found or wrote.
+    `status` is APPLIED, or SKIPPED for an event that needs no document."""
 
     action: str
     detail: Mapping[str, object]
     sales_order: str | None = None
     sales_invoice: str | None = None
     notices: tuple[Problem, ...] = ()
+    status: EventStatus = EventStatus.APPLIED
+
+
+class _Shortfall(BookingBlocked):
+    """ERPNext refused to submit a Delivery Note for too little stock."""
+
+    def __init__(self, reasons: Sequence[str], detail: FrappeErrorDetail) -> None:
+        super().__init__(reasons)
+        self.detail = detail
 
 
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
+# The problems a failed event of each stream opens, the first unless it is a
+# stock shortfall; once none of the stream's events has failed, all resolve.
+_STREAM_FAILURES = {
+    Stream.ACCOUNTING: (ProblemKind.ORDER_EVENT_FAILED,),
+    Stream.FULFILLMENT: (
+        ProblemKind.ORDER_DELIVERY_FAILED,
+        ProblemKind.ORDER_STOCK_SHORTFALL,
+    ),
+}
+# How Frappe names the exception for a stock ledger that would go negative
+# (`NegativeStockError` in erpnext/stock/stock_ledger.py, a ValidationError).
+_NEGATIVE_STOCK = "NegativeStockError"
+_DELIVERY_NOTE = "Delivery Note"
+_SUBMITTED = 1
 _SALE_KINDS = ("SALE", "CAPTURE")
 _PAYMENT_KINDS = ("SALE", "CAPTURE", "AUTHORIZATION")
 _VOID = "VOID"
@@ -790,7 +990,8 @@ def book_orders(
     due: Callable[[str], bool],
     unanswered: Callable[[str], int],
 ) -> BookingPass:
-    """Apply the pending accounting events of connector-owned orders.
+    """Apply the pending events of connector-owned orders: accounting
+    events first, then fulfillments once the placement is booked.
 
     `due` says whether an order may be tried now; the caller backs off the
     orders that failed or got no answer. `unanswered` says for how many
@@ -864,23 +1065,28 @@ class _Booking:
         self._documents: list[str] = []
 
     def open_orders(self) -> list[StoredOrder]:
-        """Connector-owned orders with accounting events to apply.
+        """Connector-owned orders with events to apply.
 
         An order with a halted event waits for the operator; in dry-run so
-        does one with a failed event.
+        does a stream with a failed event.
         """
-        stuck = "halted = 1 OR status = 'failed'" if self._dry else "halted = 1"
+        stuck_stream = (
+            " AND NOT EXISTS (SELECT 1 FROM order_events f"
+            "  WHERE f.order_id = e.order_id AND f.stream = e.stream"
+            "  AND f.status = 'failed')"
+            if self._dry
+            else ""
+        )
         rows = self._connection.execute(
             "SELECT order_id FROM orders o WHERE classification = ?"
             " AND dry_run = ? AND EXISTS (SELECT 1 FROM order_events e"
-            "  WHERE e.order_id = o.order_id AND stream = ? AND status IN (?, ?))"
+            f"  WHERE e.order_id = o.order_id AND status IN (?, ?){stuck_stream})"
             " AND NOT EXISTS (SELECT 1 FROM order_events e"
-            f"  WHERE e.order_id = o.order_id AND ({stuck}))"
+            "  WHERE e.order_id = o.order_id AND halted = 1)"
             " ORDER BY created_at, order_id",
             (
                 Classification.CONNECTOR_OWNED.value,
                 int(self._dry),
-                Stream.ACCOUNTING.value,
                 *(status.value for status in _OPEN),
             ),
         ).fetchall()
@@ -888,22 +1094,33 @@ class _Booking:
         return [order for order in found if order is not None]
 
     def book(self, order: StoredOrder) -> _Outcome:
-        """Apply the order's open accounting events: its placement first, since
-        a payment can be timed before the order it pays."""
-        events = [
-            e
-            for e in order_events(self._connection, order.order_id)
-            if e.stream is Stream.ACCOUNTING
-        ]
+        """Apply the order's open accounting events, then its fulfillments
+        once its placement is applied. A failure in one stream holds back
+        only that stream's later events."""
+        events = order_events(self._connection, order.order_id)
+        accounting = [e for e in events if e.stream is Stream.ACCOUNTING]
         placement = next(
             (
                 e
-                for e in events
+                for e in accounting
                 if e.source is Source.AGREEMENT and e.kind == ORDER_REASON
             ),
             None,
         )
         if placement is None:
+            return _Outcome.WAITING
+        outcome = self._book_accounting(order, accounting, placement)
+        if outcome is _Outcome.ENDED or not self._applied(placement):
+            return outcome
+        fulfillments = [e for e in events if e.stream is Stream.FULFILLMENT]
+        return _worse(outcome, self._book_fulfillments(order, fulfillments, placement))
+
+    def _book_accounting(
+        self, order: StoredOrder, events: Sequence[StoredEvent], placement: StoredEvent
+    ) -> _Outcome:
+        """The placement first, since a payment can be timed before the order
+        it pays."""
+        if self._dry and any(e.status is EventStatus.FAILED for e in events):
             return _Outcome.WAITING
         if placement.status in _OPEN:
             if self._now < order.created_at + self._orders.settle_time:
@@ -918,6 +1135,195 @@ class _Booking:
                     return outcome
         return _Outcome.APPLIED
 
+    def _book_fulfillments(
+        self, order: StoredOrder, events: Sequence[StoredEvent], placement: StoredEvent
+    ) -> _Outcome:
+        """A successful fulfillment cancelled since is withdrawn instead of
+        delivered: its cancellation is the one event let past its failure."""
+        if self._dry and any(e.status is EventStatus.FAILED for e in events):
+            return _Outcome.WAITING
+        cancelled = {e.source_id for e in events if e.state == CANCELLED_STATE}
+
+        def deliver(order: StoredOrder, event: StoredEvent) -> _Done:
+            return self._deliver(order, event, placement)
+
+        def withdraw(order: StoredOrder, event: StoredEvent) -> _Done:
+            return self._withdraw(order, event, placement)
+
+        for event in events:
+            if event.status not in _OPEN:
+                continue
+            if event.state == _SUCCESS:
+                action = withdraw if event.source_id in cancelled else deliver
+            elif event.state == CANCELLED_STATE:
+                action = self._flag_cancelled
+            else:
+                action = _not_shipped
+            outcome = self._apply(order, event, action)
+            if outcome is not _Outcome.APPLIED:
+                return outcome
+        return _Outcome.APPLIED
+
+    def _deliver(
+        self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
+    ) -> _Done:
+        """A Delivery Note made by hand settles the fulfillment before its
+        lines are checked: it is how the operator settles one that cannot be
+        delivered against the Sales Order."""
+        detail: dict[str, object] = {"event": event.key}
+        if self._dry:
+            lines = self._fulfilled_lines(event, placement)
+            detail["lines"] = [[code, qty] for code, qty in lines]
+            return _Done("would deliver", detail)
+        key = _delivery_key(event)
+        notes = self._delivery_notes(event)
+        ours = [note for note in notes if note.get(CONNECTOR_KEY_FIELD) == key]
+        others = [note for note in notes if note.get(CONNECTOR_KEY_FIELD) != key]
+        if others:
+            shipped_by_hand = len(others) == 1 and _submitted(others[0])
+            if not shipped_by_hand or any(_submitted(note) for note in ours):
+                names = ", ".join(_text(n.get("name"), _DELIVERY_NOTE) for n in notes)
+                plural = len(notes) > 1
+                raise BookingBlocked(
+                    [
+                        f"Delivery Note{'s' if plural else ''} {names} already"
+                        f" carr{'y' if plural else 'ies'} this fulfillment"
+                    ]
+                )
+            detail |= {
+                "delivery note": _text(others[0].get("name"), _DELIVERY_NOTE),
+                "made by hand": True,
+            }
+            return _Done("delivered", detail | self._delete_drafts(ours))
+        # Submitted by an earlier pass whose answer was lost: what it
+        # delivered is no longer left on the Sales Order.
+        for note in ours:
+            if _submitted(note):
+                name = _text(note.get("name"), _DELIVERY_NOTE)
+                return _Done("delivered", detail | {"delivery note": name})
+        lines = self._fulfilled_lines(event, placement)
+        detail["lines"] = [[code, qty] for code, qty in lines]
+        # Read afresh: the placement may have been booked earlier in this pass.
+        booked = stored_order(self._connection, order.order_id)
+        if booked is None or booked.sales_order is None:
+            raise BookingBlocked(["The order has no Sales Order to deliver against"])
+        self._doing = "Sales Order"
+        sales_order = _read_sales_order(
+            self._erpnext.get_doc("Sales Order", booked.sales_order)
+        )
+        body = delivery_note_body(
+            order_id=order.order_id,
+            order_name=order.name,
+            fulfillment_id=_fulfillment_id(event),
+            sales_order=sales_order,
+            allocated=allocate_delivery(lines, sales_order),
+            orders=self._orders,
+            warehouse=self._warehouse,
+        )
+        self._doing = _DELIVERY_NOTE
+        draft = self._erpnext.insert_once(_DELIVERY_NOTE, key, body)
+        name = _text(draft.get("name"), _DELIVERY_NOTE)
+        try:
+            self._submit(_DELIVERY_NOTE, key, body, {})
+        except ErpNextValidationError as error:
+            if error.detail is None or error.detail.exc_type != _NEGATIVE_STOCK:
+                raise
+            reason = (
+                f"ERPNext has too little stock to submit the Delivery Note {name}"
+                f" ({_NEGATIVE_STOCK})"
+            )
+            raise _Shortfall([reason], error.detail) from None
+        return _Done("delivered", detail | {"delivery note": name})
+
+    def _withdraw(
+        self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
+    ) -> _Done:
+        """A cancelled fulfillment's success: delivered if a Delivery Note was
+        submitted for it, else skipped with the connector's draft deleted."""
+        detail: dict[str, object] = {
+            "event": event.key,
+            "outcome": "cancelled in Shopify before its Delivery Note was submitted",
+        }
+        if self._dry:
+            return _Done("skipped", detail, status=EventStatus.SKIPPED)
+        notes = self._delivery_notes(event)
+        if any(_submitted(note) for note in notes):
+            return self._deliver(order, event, placement)
+        key = _delivery_key(event)
+        ours = [note for note in notes if note.get(CONNECTOR_KEY_FIELD) == key]
+        return _Done(
+            "skipped", detail | self._delete_drafts(ours), status=EventStatus.SKIPPED
+        )
+
+    def _flag_cancelled(self, order: StoredOrder, event: StoredEvent) -> _Done:
+        """A fulfillment cancelled after its Delivery Note is flagged; the
+        Delivery Note is left for the operator."""
+        detail: dict[str, object] = {"event": event.key}
+        if self._dry:
+            if self._status(event.source_id, _SUCCESS) is EventStatus.APPLIED:
+                return _Done("would flag", detail)
+            return _Done("skipped", detail, status=EventStatus.SKIPPED)
+        names = [
+            _text(note.get("name"), _DELIVERY_NOTE)
+            for note in self._delivery_notes(event)
+            if _submitted(note)
+        ]
+        if not names:
+            detail["outcome"] = "no Delivery Note was submitted for it"
+            return _Done("skipped", detail, status=EventStatus.SKIPPED)
+        notice = Problem(
+            ProblemKind.ORDER_FULFILLMENT_CANCELLED,
+            event.key,
+            {
+                "Order": order.name,
+                "Order ID": order.order_id,
+                "Fulfillment": event.describe(),
+                "Delivery Note": ", ".join(names),
+            },
+        )
+        return _Done("flagged", detail | {"delivery notes": names}, notices=(notice,))
+
+    def _fulfilled_lines(
+        self, event: StoredEvent, placement: StoredEvent
+    ) -> list[tuple[str, int]]:
+        sales = placement.data.get("sales")
+        if not isinstance(sales, list):
+            raise BookingBlocked(["Shopify's agreement has an unexpected shape"])
+        return fulfilled_lines(sales, event.data, self._bound)
+
+    def _delivery_notes(self, event: StoredEvent) -> list[Document]:
+        """The live Delivery Notes carrying the event's fulfillment."""
+        self._doing = _DELIVERY_NOTE
+        return self._erpnext.get_list(
+            _DELIVERY_NOTE,
+            fields=["name", "docstatus", CONNECTOR_KEY_FIELD],
+            filters=[
+                ("shopify_fulfillment_id", "=", _fulfillment_id(event)),
+                ("docstatus", "!=", _CANCELLED),
+            ],
+        )
+
+    def _delete_drafts(self, notes: Sequence[Document]) -> dict[str, object]:
+        """Delete the connector's drafts among `notes`; the record's entry."""
+        deleted: list[str] = []
+        for note in notes:
+            if not _submitted(note):
+                name = _text(note.get("name"), _DELIVERY_NOTE)
+                self._doing = _DELIVERY_NOTE
+                self._erpnext.delete(_DELIVERY_NOTE, name)
+                deleted.append(name)
+        return {"deleted draft": ", ".join(deleted)} if deleted else {}
+
+    def _applied(self, event: StoredEvent) -> bool:
+        return self._status(event.source_id, event.state) is EventStatus.APPLIED
+
+    def _status(self, source_id: str, state: str) -> EventStatus | None:
+        row = self._connection.execute(
+            "SELECT status FROM order_events WHERE source_id = ? AND state = ?",
+            (source_id, state),
+        ).fetchone()
+        return None if row is None else EventStatus(row[0])
+
     def _apply(
         self,
         order: StoredOrder,
@@ -928,6 +1334,9 @@ class _Booking:
         self._documents = []
         try:
             done = action(order, event)
+        except _Shortfall as short:
+            self._fail(order, event, short.reasons, detail=short.detail, short=True)
+            return _Outcome.FAILED
         except BookingBlocked as blocked:
             self._fail(order, event, blocked.reasons)
             return _Outcome.FAILED
@@ -1337,8 +1746,12 @@ class _Booking:
         reasons: Sequence[str],
         *,
         halt: bool = False,
+        short: bool = False,
         detail: FrappeErrorDetail | None = None,
     ) -> None:
+        """Fail the event. A halt replaces every failure the order had, which
+        said the connector would retry; another failure replaces its stream's
+        failure of the other kind."""
         action = "would block" if self._dry else "failed"
         entry: dict[str, object] = {
             "event": event.key,
@@ -1366,19 +1779,22 @@ class _Booking:
                         message,
                     ),
                 )
-            if not self._dry:
-                problem = _problem(order, event, reasons, self._documents, halt=halt)
-                record_found(self._connection, [problem], self._now)
-        if halt and not self._dry:
-            # The halt replaces an earlier failure of the order, which said the
-            # connector would retry.
-            record_check(
-                self._connection,
-                ProblemKind.ORDER_EVENT_FAILED,
-                [],
-                self._now,
-                checked={order.order_id},
+            problem = _problem(
+                order, event, reasons, self._documents, halt=halt, short=short
             )
+            if not self._dry:
+                record_found(self._connection, [problem], self._now)
+        if not self._dry:
+            replaced = (
+                [kind for kinds in _STREAM_FAILURES.values() for kind in kinds]
+                if halt
+                else _STREAM_FAILURES[event.stream]
+            )
+            for kind in replaced:
+                if kind is not problem.kind:
+                    record_check(
+                        self._connection, kind, [], self._now, checked={order.order_id}
+                    )
         _log.warning("order %s: %s %s", order.order_id, event.key, "; ".join(reasons))
 
     def _recorded(
@@ -1403,7 +1819,7 @@ class _Booking:
 
     def _done(self, order: StoredOrder, event: StoredEvent, done: _Done) -> None:
         with transaction(self._connection):
-            _set_status(self._connection, event, EventStatus.APPLIED, halted=False)
+            _set_status(self._connection, event, done.status, halted=False)
             append_record(
                 self._connection, order.order_id, self._now, done.action, done.detail
             )
@@ -1416,17 +1832,15 @@ class _Booking:
             if not self._dry:
                 record_found(self._connection, done.notices, self._now)
         failed = self._connection.execute(
-            "SELECT 1 FROM order_events WHERE order_id = ? AND status = ?",
-            (order.order_id, EventStatus.FAILED.value),
+            "SELECT 1 FROM order_events WHERE order_id = ? AND stream = ?"
+            " AND status = ?",
+            (order.order_id, event.stream.value, EventStatus.FAILED.value),
         ).fetchone()
         if failed is None:
-            record_check(
-                self._connection,
-                ProblemKind.ORDER_EVENT_FAILED,
-                [],
-                self._now,
-                checked={order.order_id},
-            )
+            for kind in _STREAM_FAILURES[event.stream]:
+                record_check(
+                    self._connection, kind, [], self._now, checked={order.order_id}
+                )
 
 
 def _problem(
@@ -1436,6 +1850,7 @@ def _problem(
     documents: Sequence[str] = (),
     *,
     halt: bool = False,
+    short: bool = False,
 ) -> Problem:
     details = {
         "Order": order.name,
@@ -1444,8 +1859,79 @@ def _problem(
     }
     if documents:
         details["In ERPNext so far"] = ", ".join(documents)
-    kind = ProblemKind.ORDER_EVENT_HALTED if halt else ProblemKind.ORDER_EVENT_FAILED
+    if halt:
+        kind = ProblemKind.ORDER_EVENT_HALTED
+    elif short:
+        kind = ProblemKind.ORDER_STOCK_SHORTFALL
+    else:
+        kind = _STREAM_FAILURES[event.stream][0]
     return Problem(kind, order.order_id, details)
+
+
+def _worse(first: _Outcome, second: _Outcome) -> _Outcome:
+    """The outcome that says more about the order: an unknown write over a
+    failure, a failure over progress, progress over waiting."""
+    return min(first, second, key=_OUTCOME_RANK.index)
+
+
+def _not_shipped(_order: StoredOrder, event: StoredEvent) -> _Done:
+    detail = {
+        "event": event.key,
+        "outcome": f"no Delivery Note for a fulfillment in status {event.state}",
+    }
+    return _Done("skipped", detail, status=EventStatus.SKIPPED)
+
+
+def _delivery_key(event: StoredEvent) -> str:
+    return f"{event.key}:delivery-note"
+
+
+def _fulfillment_id(event: StoredEvent) -> str:
+    """The numeric Shopify fulfillment ID, as `shopify_fulfillment_id` holds."""
+    return event.source_id.rpartition("/")[2]
+
+
+def _submitted(doc: Document) -> bool:
+    return doc.get("docstatus") == _SUBMITTED
+
+
+def _read_sales_order(doc: Document) -> SalesOrder:
+    rows = doc.get("items")
+    if not isinstance(rows, list):
+        raise ErpNextError("Sales Order without items")
+    ordered = sorted(
+        (row for row in rows if isinstance(row, dict)),
+        key=lambda row: row.get("idx") if isinstance(row.get("idx"), int) else 0,
+    )
+
+    def number(row: Mapping[str, object], field: str) -> Decimal:
+        value = row.get(field) or 0
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ErpNextError(f"Sales Order Item without a numeric {field}")
+        return Decimal(str(value))
+
+    def optional(field: str) -> str | None:
+        value = doc.get(field)
+        return value if isinstance(value, str) and value else None
+
+    return SalesOrder(
+        name=_text(doc.get("name"), "Sales Order"),
+        customer=_text(doc.get("customer"), "Customer"),
+        currency=_text(doc.get("currency"), "Currency"),
+        billing_address=optional("customer_address"),
+        shipping_address=optional("shipping_address_name"),
+        rows=tuple(
+            OrderRow(
+                name=_text(row.get("name"), "Sales Order Item"),
+                item_code=_text(row.get("item_code"), "Item"),
+                rate=float(number(row, "rate")),
+                undelivered=max(
+                    Decimal(0), number(row, "qty") - number(row, "delivered_qty")
+                ),
+            )
+            for row in ordered
+        ),
+    )
 
 
 def _set_status(

@@ -135,8 +135,15 @@ def transaction(
 
 
 def fulfillment(
-    n: int, status: str, created_at: datetime, updated_at: datetime | None = None
+    n: int,
+    status: str,
+    created_at: datetime,
+    updated_at: datetime | None = None,
+    lines: list[tuple[int, int]] | None = None,
 ) -> Node:
+    """Fulfillment `n` of (line item, quantity) `lines`; without them, one
+    unit of line item `n`."""
+    shipped = [(n, 1)] if lines is None else lines
     return {
         "id": f"gid://shopify/Fulfillment/{n}",
         "name": f"#{n}-F1",
@@ -145,7 +152,8 @@ def fulfillment(
         "updatedAt": shopify_time(updated_at or created_at),
         "fulfillmentLineItems": {
             "nodes": [
-                {"lineItem": {"id": f"gid://shopify/LineItem/{n}"}, "quantity": 1}
+                {"lineItem": {"id": f"gid://shopify/LineItem/{line}"}, "quantity": qty}
+                for line, qty in shipped
             ],
             "pageInfo": {"hasNextPage": False},
         },
