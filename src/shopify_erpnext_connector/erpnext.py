@@ -125,6 +125,18 @@ class ErpNextDuplicateKeyError(ErpNextError):
         self.names = tuple(names)
 
 
+class ErpNextKeyCancelledError(ErpNextError):
+    """Only cancelled documents carry the connector key, so none is inserted.
+
+    Whether to re-create the document under a new key is the caller's call.
+    The names stay out of the text: Customer and Address names are personal.
+    """
+
+    def __init__(self, doctype: str, names: Sequence[str]) -> None:
+        super().__init__(f"{len(names)} cancelled {doctype} documents hold a key")
+        self.names = tuple(names)
+
+
 @dataclass(frozen=True)
 class Submitted:
     """The keyed document is submitted: just now or by an earlier attempt."""
@@ -208,18 +220,17 @@ class ErpNextClient:
     def find_by_key(self, doctype: str, key: str) -> Document | None:
         """The live (draft or submitted) document carrying `key`, if any.
 
-        Returns its parent fields only, without child tables. Looked up by
-        filter so that no document name, which can be personal, is in a URL.
+        Cancelled documents are skipped, so None can mean the key is held
+        only by cancelled ones; `insert_once` refuses such a key. Returns
+        parent fields only, without child tables. Looked up by filter so that
+        no document name, which can be personal, is in a URL.
         """
-        rows = self.get_list(
+        return _live(self._keyed(doctype, key), doctype)
+
+    def _keyed(self, doctype: str, key: str) -> list[Document]:
+        return self.get_list(
             doctype, fields=["*"], filters=[(CONNECTOR_KEY_FIELD, "=", key)]
         )
-        live = [row for row in rows if _docstatus(row, doctype) != _CANCELLED]
-        if len(live) > 1:
-            raise ErpNextDuplicateKeyError(
-                doctype, [_name(row, doctype) for row in live]
-            )
-        return live[0] if live else None
 
     def insert_once(self, doctype: str, key: str, body: Document) -> Document:
         """The live document carrying `key`, inserted as a draft if none exists.
@@ -230,12 +241,19 @@ class ErpNextClient:
         is unknown and that a lookup does not find raises
         `ErpNextOutcomeUnknownError` without being sent again.
 
-        Raises `ErpNextKeyNotStoredError` if the document ERPNext returns
-        does not carry the key.
+        Raises `ErpNextKeyCancelledError`, inserting nothing, if only
+        cancelled documents carry the key: the unique index would refuse the
+        insert. Raises `ErpNextKeyNotStoredError` if the document ERPNext
+        returns does not carry the key.
         """
-        found = self.find_by_key(doctype, key)
+        rows = self._keyed(doctype, key)
+        found = _live(rows, doctype)
         if found is not None:
             return found
+        if rows:
+            raise ErpNextKeyCancelledError(
+                doctype, [_name(row, doctype) for row in rows]
+            )
         draft = {**body, CONNECTOR_KEY_FIELD: key, "docstatus": _DRAFT}
         request = self._build("POST", f"/api/resource/{_segment(doctype)}", json=draft)
         doc = self._write_once(request, doctype, key, "insert", _is_any)
@@ -382,6 +400,13 @@ def _segment(value: str) -> str:
 
 def _is_any(_doc: Document) -> bool:
     return True
+
+
+def _live(rows: Sequence[Document], doctype: str) -> Document | None:
+    live = [row for row in rows if _docstatus(row, doctype) != _CANCELLED]
+    if len(live) > 1:
+        raise ErpNextDuplicateKeyError(doctype, [_name(row, doctype) for row in live])
+    return live[0] if live else None
 
 
 def _ambiguous(error: ErpNextError) -> bool:

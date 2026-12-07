@@ -14,6 +14,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextDuplicateKeyError,
     ErpNextError,
     ErpNextHTTPError,
+    ErpNextKeyCancelledError,
     ErpNextKeyNotStoredError,
     ErpNextNotFoundError,
     ErpNextOutcomeUnknownError,
@@ -771,13 +772,31 @@ def test_insert_validation_error_is_raised_without_retry() -> None:
     assert erpnext.lookups == 1
 
 
-def test_insert_ignores_a_cancelled_document_with_the_key() -> None:
+def test_insert_of_a_key_held_only_by_cancelled_documents_writes_nothing() -> None:
+    cancelled_customer: Document = {**CANCELLED, "name": "Jane Example"}
+    erpnext = FakeErpNext(CANCELLED, cancelled_customer)
+
+    with pytest.raises(ErpNextKeyCancelledError) as excinfo:
+        make_client(erpnext).insert_once("Customer", KEY, ORDER_BODY)
+
+    assert excinfo.value.names == ("SO-0000", "Jane Example")
+    assert "Jane Example" not in str(excinfo.value)
+    assert erpnext.inserts == 0
+
+
+def test_insert_and_submit_of_a_cancelled_key_writes_nothing() -> None:
     erpnext = FakeErpNext(CANCELLED)
 
-    doc = make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY)
+    with pytest.raises(ErpNextKeyCancelledError):
+        submit(erpnext, TotalsCheck())
+    assert (erpnext.inserts, erpnext.submits) == (0, 0)
 
-    assert doc["name"] != CANCELLED["name"]
-    assert erpnext.inserts == 1
+
+def test_insert_once_finds_a_live_document_beside_a_cancelled_one() -> None:
+    erpnext = FakeErpNext(CANCELLED, DRAFT)
+
+    assert make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY) == DRAFT
+    assert erpnext.inserts == 0
 
 
 def test_insert_with_two_live_matches_writes_nothing() -> None:
