@@ -204,13 +204,29 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_is_wrong=(
             "The connector stopped booking the listed event of this order in "
             "ERPNext and will not retry it, since a retry could write a second "
-            "document. The order's later payments wait."
+            "document. None of the order's later events is booked."
         ),
         what_to_do=(
             "Compare the order's documents in ERPNext with the connector's "
             "record of the order, which shows what it wrote so far, and "
             "finish booking the order there by hand. The connector does not "
             "book this order again."
+        ),
+    ),
+    ProblemKind.ORDER_DELIVERY_FAILED: KindText(
+        title="Shopify fulfillment without a Delivery Note",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "The connector could not make the Delivery Note for the listed "
+            "fulfillment of this order, so the order's later fulfillments "
+            "wait; its payments do not. It tries again at growing intervals "
+            "and closes this problem once the Delivery Note is submitted."
+        ),
+        what_to_do=(
+            "Fix what the reason names, or submit the Delivery Note by hand "
+            "with the fulfillment's ID in its Shopify fulfillment ID field: "
+            "the connector then makes none. Never leave two live Delivery "
+            "Notes for one fulfillment."
         ),
     ),
     ProblemKind.ORDER_STOCK_SHORTFALL: KindText(
@@ -255,6 +271,20 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_to_do=(
             "Check the order's payment in Shopify and follow up with the "
             "buyer. This notice closes once it has been emailed."
+        ),
+    ),
+    ProblemKind.ORDER_FULFILLMENT_CANCELLED: KindText(
+        title="Shopify fulfillment cancelled after its Delivery Note",
+        subject_label="Shopify event",
+        what_is_wrong=(
+            "A fulfillment of this order was cancelled in Shopify after its "
+            "Delivery Note was submitted in ERPNext. The connector does not "
+            "cancel Delivery Notes."
+        ),
+        what_to_do=(
+            "Check whether the goods left the warehouse. If they did not, "
+            "cancel the listed Delivery Note in ERPNext by hand. This notice "
+            "closes once it has been emailed."
         ),
     ),
     ProblemKind.PRE_CUTOVER_ORDER_EVENT: KindText(

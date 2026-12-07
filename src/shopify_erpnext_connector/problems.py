@@ -41,6 +41,9 @@ class ProblemKind(StrEnum):
     # An order event the connector will not retry, since a retry could write a
     # second document; the operator finishes the order by hand.
     ORDER_EVENT_HALTED = "order_event_halted"
+    # A fulfillment whose Delivery Note could not be made; the order's later
+    # fulfillments wait, its payments do not.
+    ORDER_DELIVERY_FAILED = "order_delivery_failed"
     # A Delivery Note ERPNext refused for too little stock; emailed only once
     # it has been open for the configured delay.
     ORDER_STOCK_SHORTFALL = "order_stock_shortfall"
@@ -49,6 +52,7 @@ class ProblemKind(StrEnum):
     MANUAL_ORDER_EVENT = "manual_order_event"
     ORDER_VAT_ID = "order_vat_id"
     ORDER_PAYMENT_FAILED = "order_payment_failed"
+    ORDER_FULFILLMENT_CANCELLED = "order_fulfillment_cancelled"
 
 
 NOTICE_KINDS = (
@@ -56,6 +60,7 @@ NOTICE_KINDS = (
     ProblemKind.MANUAL_ORDER_EVENT,
     ProblemKind.ORDER_VAT_ID,
     ProblemKind.ORDER_PAYMENT_FAILED,
+    ProblemKind.ORDER_FULFILLMENT_CANCELLED,
 )
 
 
