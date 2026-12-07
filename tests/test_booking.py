@@ -56,6 +56,7 @@ from shopify_erpnext_connector.intake import (
 from shopify_erpnext_connector.problems import (
     ProblemKind,
     StoredProblem,
+    count_unsent_emails,
     open_problems,
 )
 from shopify_erpnext_connector.shopify import ShopifyClient
@@ -1617,6 +1618,52 @@ def test_a_refused_delivery_note_fails_only_the_fulfillment(world: World) -> Non
 
     assert len(world.erpnext.submitted("Delivery Note")) == 1
     assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+
+
+def test_a_delivery_note_submit_refused_for_another_reason_is_emailed_at_once(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.submit_refusals["Delivery Note"] = 1
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    (draft,) = world.erpnext.of("Delivery Note")
+    assert draft["docstatus"] == 0
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        "ERPNext refused the Delivery Note (417 ValidationError)"
+    )
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    assert count_unsent_emails(world.store, ORDERS, SETTLED) == 1
+
+
+def test_a_delivery_note_submit_committed_unanswered_is_delivered_next_pass(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.lost_submits["Delivery Note"] = 1
+
+    first = world.run()
+
+    assert first == BookingPass(unsettled=(ORDER_ID,))
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+
+    world.erpnext.commit_late()
+    result = world.run(AFTER)
+
+    assert result.progressed == (ORDER_ID,)
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert world.erpnext.of("Delivery Note") == [note]
+    assert world.erpnext.writes.count(("submit", "Delivery Note")) == 1
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.APPLIED
+    assert open_problems(world.store) == []
+    last = order_record(world.store, ORDER_ID)[-1]
+    assert last.action == "delivered"
+    assert last.detail["delivery note"] == note["name"]
 
 
 def test_a_lost_delivery_note_insert_is_left_to_the_next_pass(world: World) -> None:

@@ -41,7 +41,10 @@ class FakeDocuments:
     the stored document's name, and `drops_key` stores them without the key.
     `drift` is added to computed grand totals; `shift` moves an amount from
     computed taxes to the net total. A Delivery Note holding an item in
-    `shortages` is refused on submit for too little stock."""
+    `shortages` is refused on submit for too little stock.
+    `submit_refusals` answers the next submits of a doctype with a plain 417
+    ValidationError; `lost_submits` answers them 500 and holds them until
+    `commit_late`, as a submit ERPNext commits after the client gave up."""
 
     docs: dict[str, list[Document]] = field(default_factory=dict)
     items: dict[str, Document] = field(default_factory=dict)
@@ -60,6 +63,9 @@ class FakeDocuments:
     drift: Decimal = Decimal(0)
     shift: Decimal = Decimal(0)
     shortages: set[str] = field(default_factory=set)
+    submit_refusals: dict[str, int] = field(default_factory=dict)
+    lost_submits: dict[str, int] = field(default_factory=dict)
+    held_submits: list[tuple[str, Document]] = field(default_factory=list)
     set_values: list[Document] = field(default_factory=list)
     writes: list[tuple[str, str]] = field(default_factory=list)
 
@@ -181,20 +187,38 @@ class FakeDocuments:
             and any(row["item_code"] in self.shortages for row in _rows(doc))
         ):
             return httpx.Response(417, json=_SHORTFALL_BODY)
+        if update.get("docstatus") == _SUBMITTED:
+            if self.submit_refusals.get(doctype):
+                self.submit_refusals[doctype] -= 1
+                return httpx.Response(417, json=_VALIDATION_BODY)
+            if self.lost_submits.get(doctype):
+                self.lost_submits[doctype] -= 1
+                self.held_submits.append((doctype, doc))
+                return httpx.Response(500, json={})
         doc.update(update)
         if update.get("docstatus") == _SUBMITTED:
-            if doctype == "Sales Order":
-                for row in _rows(doc):
-                    row["delivered_qty"] = 0
-                doc["status"] = "To Deliver and Bill"
-            if doctype == "Delivery Note":
-                self._deliver(doc)
-            if doctype == "Sales Invoice":
-                doc["outstanding_amount"] = doc["grand_total"]
-                doc["status"] = "Unpaid"
-            if doctype == "Payment Entry":
-                self._settle(doc)
+            self._submit(doctype, doc)
         return _ok("data", doc)
+
+    def commit_late(self) -> None:
+        """Commit the submits `lost_submits` answered 500."""
+        for doctype, doc in self.held_submits:
+            doc["docstatus"] = _SUBMITTED
+            self._submit(doctype, doc)
+        self.held_submits.clear()
+
+    def _submit(self, doctype: str, doc: Document) -> None:
+        if doctype == "Sales Order":
+            for row in _rows(doc):
+                row["delivered_qty"] = 0
+            doc["status"] = "To Deliver and Bill"
+        if doctype == "Delivery Note":
+            self._deliver(doc)
+        if doctype == "Sales Invoice":
+            doc["outstanding_amount"] = doc["grand_total"]
+            doc["status"] = "Unpaid"
+        if doctype == "Payment Entry":
+            self._settle(doc)
 
     def _deliver(self, note: Document) -> None:
         for row in _rows(note):
