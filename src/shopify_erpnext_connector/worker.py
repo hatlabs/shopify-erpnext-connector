@@ -68,7 +68,11 @@ from shopify_erpnext_connector.bindings import (
     refresh_bindings,
 )
 from shopify_erpnext_connector.config import Config
-from shopify_erpnext_connector.decisions import Decision, save_decisions
+from shopify_erpnext_connector.decisions import (
+    PUSHED_ACTION,
+    Decision,
+    save_decisions,
+)
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.notify import send_pending
 from shopify_erpnext_connector.orders import (
@@ -122,7 +126,7 @@ DRY_RUN_ACTION = "dry run"
 MISSING_ACTION = "inventory item not found"
 HELD_ACTION = "held: possible unindexed sale"
 _ACTIONS = {
-    PushOutcome.PUSHED: "pushed",
+    PushOutcome.PUSHED: PUSHED_ACTION,
     PushOutcome.UNCHANGED: "unchanged",
     PushOutcome.STALE: "stale",
     PushOutcome.FAILED: "failed",

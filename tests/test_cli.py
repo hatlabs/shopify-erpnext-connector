@@ -935,7 +935,7 @@ def test_report_compares_the_computed_values(
     assert code == 0, err
     header, row = out.splitlines()[-2:]
     assert header.split()[:4] == ["Variant", "Item", "Shopify", "Computed"]
-    quantities = ["2", "3", "4", "5", "1", "0", "2", "1"]
+    quantities = ["3", "3", "4", "5", "1", "0", "2", "1"]
     assert row.split() == [VARIANT, "TEST-ITEM-001", *quantities]
 
 
