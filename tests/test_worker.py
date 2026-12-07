@@ -35,7 +35,7 @@ from shopify_erpnext_connector.decisions import (
     load_decision,
 )
 from shopify_erpnext_connector.erpnext import ErpNextClient
-from shopify_erpnext_connector.intake import order_events, stored_order
+from shopify_erpnext_connector.intake import EventStatus, order_events, stored_order
 from shopify_erpnext_connector.notify import MAKE_METHOD
 from shopify_erpnext_connector.orders import UNMIRRORED_GRACE
 from shopify_erpnext_connector.poller import dirty_items
@@ -273,8 +273,8 @@ class FakeShopify:
 class FakeErpNext:
     """Items, Bins of one warehouse, Sales Orders and problem emails.
 
-    `failing` names the reads that answer 500: "Bin poll", "Bin", "Item" or
-    "Sales Order".
+    `failing` names the reads that answer 500: "Bin poll", "Bin", "Item",
+    "Sales Order", or "Booking" for order booking's document reads.
     """
 
     def __init__(self) -> None:
@@ -349,6 +349,12 @@ class FakeErpNext:
         if path.endswith("get_time_zone"):
             self.time_zone_reads += 1
         if self._booking(request):
+            if (
+                "Booking" in self.failing
+                and request.method == "GET"
+                and path.startswith("/api/resource/")
+            ):
+                return httpx.Response(500, json={})
             return self.documents(request)
         if path.startswith("/api/resource/Communication/"):
             name = path.rsplit("/", 1)[1]
@@ -2344,6 +2350,30 @@ def test_a_failed_order_is_retried_after_its_backoff(tmp_path: Path) -> None:
     world.worker.run_pass(NOW + SETTLE + POLL)
     assert len(world.erpnext.documents.submitted("Sales Order")) == 1
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    world.store.close()
+
+
+def test_a_server_error_on_a_booking_read_leaves_the_order_and_the_push(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.erpnext.failing.add("Booking")
+    world.erpnext.set_bin(item_code(1), actual=5)
+
+    ticket = world.worker.request_pass()
+    world.worker.run_pass(NOW + SETTLE)
+
+    assert world.worker.wait_for_pass(ticket, 0) is PassResult.COMPLETED
+    assert world.erpnext.time_zone_reads == 1
+    assert world.erpnext.documents.writes == []
+    assert {e.status for e in order_events(world.store, order_id(1))} == {
+        EventStatus.PENDING
+    }
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert world.shopify.available(1) == 5
     world.store.close()
 
 
