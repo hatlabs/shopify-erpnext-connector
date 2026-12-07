@@ -1,10 +1,12 @@
 """ERPNext REST client: resource lists, single documents, whitelisted methods
 and documents written at most once by connector key.
 
-Reads are retried on network errors and 5xx up to a bound. Method calls write,
-and ERPNext can commit a write before answering 500, so they are retried only
-when the connection was never made. Keyed inserts and submits are retried
-after an unknown outcome only once a lookup by key shows nothing was written.
+Reads are retried on network errors and 5xx up to a bound. Writes are retried
+only when the connection was never made: ERPNext can commit a write before
+answering 500, or still be processing it when the client gives up. After such
+an unknown outcome a keyed insert or submit is looked up once by key; if the
+lookup does not show it done, it raises `ErpNextOutcomeUnknownError` and the
+write is left to a later call, which looks the key up before writing.
 Logs and errors carry method, host, path and status only: no headers, query
 strings or bodies; Frappe's error texts travel in `ErpNextHTTPError.detail`.
 Redirects are never followed, whatever the injected client's policy: a 3xx
@@ -91,6 +93,14 @@ class ErpNextNotFoundError(ErpNextHTTPError):
 
 class ErpNextValidationError(ErpNextHTTPError):
     """417: Frappe refused the request's data."""
+
+
+class ErpNextOutcomeUnknownError(ErpNextError):
+    """A keyed write's outcome is unknown and a lookup did not show it done.
+
+    ERPNext may still commit it, so it is not sent again in the same call: a
+    later call looks the key up first. The failure is the exception's cause.
+    """
 
 
 class ErpNextDuplicateKeyError(ErpNextError):
@@ -191,28 +201,15 @@ class ErpNextClient:
         A found document comes back as `find_by_key` gives it, parent fields
         only; a new one as ERPNext answered the insert. The key and draft
         status are set here, over anything in `body`. An insert whose outcome
-        is unknown is looked up again before it is retried, so at most one
-        document is created for a key.
+        is unknown and that a lookup does not find raises
+        `ErpNextOutcomeUnknownError` without being sent again.
         """
         found = self.find_by_key(doctype, key)
         if found is not None:
             return found
         draft = {**body, CONNECTOR_KEY_FIELD: key, "docstatus": _DRAFT}
         request = self._build("POST", f"/api/resource/{_segment(doctype)}", json=draft)
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            try:
-                return self._document(request, doctype)
-            except ErpNextError as error:
-                if not _ambiguous(error):
-                    raise
-                found = self.find_by_key(doctype, key)
-                if found is not None:
-                    return found
-                if attempt == MAX_ATTEMPTS:
-                    raise
-            _log.warning("%s insert not committed, retrying", doctype)
-            self._sleep(backoff_seconds(attempt))
-        raise AssertionError("unreachable: the last attempt returns or raises")
+        return self._write_once(request, doctype, key, "insert", _is_any)
 
     def insert_and_submit(
         self, doctype: str, key: str, body: Document, totals_match: TotalsCheck
@@ -221,7 +218,9 @@ class ErpNextClient:
 
         A submitted document found by its key is returned as it is. A draft,
         found or just inserted, is submitted only if `totals_match` accepts it;
-        otherwise it stays a draft and a later call checks it again.
+        otherwise it stays a draft and a later call checks it again. A write
+        whose outcome is unknown raises `ErpNextOutcomeUnknownError` unless a
+        lookup shows it done.
         """
         doc = self.insert_once(doctype, key, body)
         if _docstatus(doc, doctype) == _SUBMITTED:
@@ -238,22 +237,37 @@ class ErpNextClient:
             f"/api/resource/{_segment(doctype)}/{_segment(name)}",
             json={"docstatus": _SUBMITTED},
         )
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            try:
-                return self._document(request, doctype)
-            except ErpNextError as error:
-                if not _ambiguous(error):
-                    raise
-                found = self.find_by_key(doctype, key)
-                if found is None or _name(found, doctype) != name:
-                    raise
-                if _docstatus(found, doctype) == _SUBMITTED:
-                    return found
-                if attempt == MAX_ATTEMPTS:
-                    raise
-            _log.warning("%s submit not committed, retrying", doctype)
-            self._sleep(backoff_seconds(attempt))
-        raise AssertionError("unreachable: the last attempt returns or raises")
+
+        def submitted(found: Document) -> bool:
+            return (
+                _name(found, doctype) == name
+                and _docstatus(found, doctype) == _SUBMITTED
+            )
+
+        return self._write_once(request, doctype, key, "submit", submitted)
+
+    def _write_once(
+        self,
+        request: httpx.Request,
+        doctype: str,
+        key: str,
+        action: str,
+        done: Callable[[Document], bool],
+    ) -> Document:
+        """Send a keyed write once; after an unknown outcome, the document a
+        lookup by key finds if `done` accepts it."""
+        try:
+            return self._document(request, doctype)
+        except ErpNextError as error:
+            if not _ambiguous(error):
+                raise
+            found = self.find_by_key(doctype, key)
+            if found is not None and done(found):
+                return found
+            _log.warning("%s %s outcome unknown, left to a later call", doctype, action)
+            raise ErpNextOutcomeUnknownError(
+                f"{doctype} {action} outcome unknown"
+            ) from error
 
     def close_sales_order(self, name: str) -> None:
         """Close the Sales Order, releasing its undelivered reservations.
@@ -330,6 +344,10 @@ class ErpNextClient:
 
 def _segment(value: str) -> str:
     return quote(value, safe="")
+
+
+def _is_any(_doc: Document) -> bool:
+    return True
 
 
 def _ambiguous(error: ErpNextError) -> bool:

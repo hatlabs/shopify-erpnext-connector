@@ -15,6 +15,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextError,
     ErpNextHTTPError,
     ErpNextNotFoundError,
+    ErpNextOutcomeUnknownError,
     ErpNextPermissionError,
     ErpNextTransportError,
     ErpNextValidationError,
@@ -472,6 +473,9 @@ class Fault(Enum):
     COMMIT_THEN_TIMEOUT = "commit-then-timeout"
     FAIL_500 = "fail-500"
     TIMEOUT = "timeout"
+    # ERPNext is still processing the write when the client gives up, and
+    # commits it only after answering the client's next request.
+    TIMEOUT_THEN_LATE_COMMIT = "timeout-then-late-commit"
     VALIDATION = "validation"
 
 
@@ -489,11 +493,20 @@ class FakeErpNext:
         self.inserts = 0
         self.submits = 0
         self.lookups = 0
+        self._late_commit: Callable[[], Document] | None = None
 
     def keyed(self, key: str = KEY) -> list[Document]:
         return [d for d in self.docs if d.get(CONNECTOR_KEY_FIELD) == key]
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        late_commit, self._late_commit = self._late_commit, None
+        try:
+            return self._answer(request)
+        finally:
+            if late_commit is not None:
+                late_commit()
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             self.lookups += 1
             ((field, op, value),) = json.loads(request.url.params["filters"])
@@ -532,6 +545,9 @@ class FakeErpNext:
         if fault is Fault.FAIL_500:
             return httpx.Response(500, json=SERVER_ERROR_BODY)
         if fault is Fault.TIMEOUT:
+            raise httpx.ReadTimeout("timed out", request=request)
+        if fault is Fault.TIMEOUT_THEN_LATE_COMMIT:
+            self._late_commit = commit
             raise httpx.ReadTimeout("timed out", request=request)
         doc = commit()
         if fault is Fault.COMMIT_THEN_500:
@@ -594,33 +610,38 @@ def test_insert_committed_but_failed_is_found_not_repeated(fault: Fault) -> None
 
 
 @pytest.mark.parametrize("fault", [Fault.FAIL_500, Fault.TIMEOUT])
-def test_insert_failed_without_commit_is_retried_once_after_lookup(
+def test_insert_with_unknown_outcome_not_found_is_left_to_a_later_call(
     fault: Fault,
 ) -> None:
     erpnext = FakeErpNext()
     erpnext.insert_faults = [fault]
     sleeps = Sleeps()
+    client = make_client(erpnext, sleep=sleeps)
 
-    make_client(erpnext, sleep=sleeps).insert_once("Sales Order", KEY, ORDER_BODY)
-
-    assert erpnext.inserts == 2
+    with pytest.raises(ErpNextOutcomeUnknownError) as excinfo:
+        client.insert_once("Sales Order", KEY, ORDER_BODY)
+    assert isinstance(excinfo.value.__cause__, ErpNextHTTPError | ErpNextTransportError)
+    assert erpnext.inserts == 1
     assert erpnext.lookups == 2
-    assert len(sleeps.calls) == 1
+    assert sleeps.calls == []
+
+    client.insert_once("Sales Order", KEY, ORDER_BODY)
+    assert erpnext.inserts == 2
     assert len(erpnext.keyed()) == 1
 
 
-def test_insert_failing_every_time_gives_up_after_the_bound() -> None:
+def test_insert_committed_after_its_lookup_is_not_sent_again() -> None:
     erpnext = FakeErpNext()
-    erpnext.insert_faults = [Fault.FAIL_500] * MAX_ATTEMPTS
+    erpnext.insert_faults = [Fault.TIMEOUT_THEN_LATE_COMMIT]
+    client = make_client(erpnext)
 
-    with pytest.raises(ErpNextHTTPError) as excinfo:
-        make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY)
+    with pytest.raises(ErpNextOutcomeUnknownError):
+        client.insert_once("Sales Order", KEY, ORDER_BODY)
+    found = client.insert_once("Sales Order", KEY, ORDER_BODY)
 
-    assert excinfo.value.status == 500
-    assert erpnext.inserts == MAX_ATTEMPTS
-    # The last failure is followed by a lookup too, before giving up.
-    assert erpnext.lookups == MAX_ATTEMPTS + 1
-    assert erpnext.keyed() == []
+    assert found["name"] == "SO-0001"
+    assert erpnext.inserts == 1
+    assert len(erpnext.keyed()) == 1
 
 
 def test_insert_validation_error_is_raised_without_retry() -> None:
@@ -752,28 +773,38 @@ def test_submit_committed_but_failed_is_success_without_resubmit(
 
 
 @pytest.mark.parametrize("fault", [Fault.FAIL_500, Fault.TIMEOUT])
-def test_submit_failed_without_commit_is_retried_after_rereading(
+def test_submit_with_unknown_outcome_still_a_draft_is_left_to_a_later_call(
     fault: Fault,
 ) -> None:
     erpnext = FakeErpNext()
     erpnext.submit_faults = [fault]
+    sleeps = Sleeps()
+    client = make_client(erpnext, sleep=sleeps)
 
-    result = submit(erpnext, TotalsCheck())
+    with pytest.raises(ErpNextOutcomeUnknownError):
+        client.insert_and_submit("Sales Order", KEY, ORDER_BODY, TotalsCheck())
+    assert erpnext.submits == 1
+    assert sleeps.calls == []
+    assert [d["docstatus"] for d in erpnext.keyed()] == [0]
 
+    result = client.insert_and_submit("Sales Order", KEY, ORDER_BODY, TotalsCheck())
     assert isinstance(result, Submitted)
     assert erpnext.submits == 2
     assert [d["docstatus"] for d in erpnext.keyed()] == [1]
 
 
-def test_submit_failing_every_time_leaves_one_draft() -> None:
+def test_submit_committed_after_its_lookup_is_not_sent_again() -> None:
     erpnext = FakeErpNext()
-    erpnext.submit_faults = [Fault.FAIL_500] * MAX_ATTEMPTS
+    erpnext.submit_faults = [Fault.TIMEOUT_THEN_LATE_COMMIT]
+    client = make_client(erpnext)
 
-    with pytest.raises(ErpNextHTTPError):
-        submit(erpnext, TotalsCheck())
+    with pytest.raises(ErpNextOutcomeUnknownError):
+        client.insert_and_submit("Sales Order", KEY, ORDER_BODY, TotalsCheck())
+    result = client.insert_and_submit("Sales Order", KEY, ORDER_BODY, TotalsCheck())
 
-    assert erpnext.submits == MAX_ATTEMPTS
-    assert [d["docstatus"] for d in erpnext.keyed()] == [0]
+    assert isinstance(result, Submitted)
+    assert erpnext.submits == 1
+    assert [d["docstatus"] for d in erpnext.keyed()] == [1]
 
 
 def test_submit_validation_error_is_raised_without_retry() -> None:
@@ -798,11 +829,30 @@ def test_submit_raises_when_the_draft_was_cancelled_meanwhile() -> None:
             return httpx.Response(502, json=SERVER_ERROR_BODY)
         return erpnext(request)
 
-    with pytest.raises(ErpNextHTTPError):
+    with pytest.raises(ErpNextOutcomeUnknownError):
         make_client(cancel).insert_and_submit(
             "Sales Order", KEY, ORDER_BODY, TotalsCheck()
         )
     assert erpnext.submits == 0
+
+
+def test_submit_finding_another_live_document_for_the_key_raises() -> None:
+    erpnext = FakeErpNext()
+    puts: list[httpx.Request] = []
+
+    def replace(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            puts.append(request)
+            erpnext.docs[0]["docstatus"] = 2
+            erpnext.docs.append({**SUBMITTED, "name": "SO-0002"})
+            return httpx.Response(502, json=SERVER_ERROR_BODY)
+        return erpnext(request)
+
+    with pytest.raises(ErpNextOutcomeUnknownError):
+        make_client(replace).insert_and_submit(
+            "Sales Order", KEY, ORDER_BODY, TotalsCheck()
+        )
+    assert len(puts) == 1
 
 
 INSERT_FAULTS = [None, *Fault]
@@ -820,12 +870,12 @@ def test_no_fault_sequence_creates_two_documents_for_one_key(
     client = make_client(erpnext)
 
     # A later pass repeats the write after any error, as the worker will: one
-    # pass per injected validation error, plus the one that succeeds.
+    # pass per injected fault, plus the one that succeeds.
     passes = 3
     for _pass in range(passes):
         try:
             client.insert_and_submit("Sales Order", KEY, ORDER_BODY, TotalsCheck())
-        except ErpNextValidationError:
+        except (ErpNextValidationError, ErpNextOutcomeUnknownError):
             continue
         break
 
