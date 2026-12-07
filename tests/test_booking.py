@@ -44,7 +44,7 @@ from shopify_erpnext_connector.booking import (
     totals_match,
 )
 from shopify_erpnext_connector.config import Config
-from shopify_erpnext_connector.erpnext import Document, ErpNextClient, ErpNextHTTPError
+from shopify_erpnext_connector.erpnext import Document, ErpNextClient
 from shopify_erpnext_connector.intake import (
     EventStatus,
     order_events,
@@ -969,9 +969,28 @@ def test_an_unknown_outcome_is_left_to_the_next_pass(world: World) -> None:
     assert len(world.erpnext.submitted("Sales Invoice")) == 1
 
 
-def test_a_server_error_on_a_read_ends_the_booking_pass(world: World) -> None:
+def test_an_unexpected_answer_fails_only_its_order(world: World) -> None:
     world.bind(1)
     world.place(1001, DOMESTIC)
+    world.place(1002, DOMESTIC)
+    world.erpnext.nameless["Customer"] = 1
+
+    result = world.run()
+
+    assert result == BookingPass(failed=(ORDER_ID,), progressed=("1002",))
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Reason"] == (
+        "ERPNext answered the Customer unexpectedly (Customer document without a name)"
+    )
+
+
+def test_a_server_error_ends_the_booking_pass_and_keeps_its_result(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, [product_sale(2, 1, "10.00")])
+    world.place(1002, DOMESTIC)
+    world.place(1003, DOMESTIC)
     world.run(SETTLED - SECOND)
 
     def down(_request: httpx.Request) -> httpx.Response:
@@ -983,11 +1002,17 @@ def test_a_server_error_on_a_read_ends_the_booking_pass(world: World) -> None:
         sleep=lambda _: None,
     )
     settings = order_settings(world.store)
-    with pytest.raises(ErpNextHTTPError):
-        book_orders(
-            world.store, erpnext, world.config, settings, SETTLED, HELSINKI, bool
-        )
-    assert set(world.statuses().values()) == {EventStatus.PENDING}
+    result = book_orders(
+        world.store, erpnext, world.config, settings, SETTLED, HELSINKI, bool
+    )
+
+    assert result == BookingPass(
+        failed=(ORDER_ID,), progressed=(), unsettled=("1002",), ended=True
+    )
+    assert set(world.statuses("1002").values()) == {EventStatus.PENDING}
+    assert set(world.statuses("1003").values()) == {EventStatus.PENDING}
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.subject == ORDER_ID
 
 
 def test_dry_run_books_nothing_and_records_what_it_would(tmp_path: Path) -> None:

@@ -33,9 +33,10 @@ _VALIDATION_BODY = {"exc_type": "ValidationError", "_server_messages": "[]"}
 @dataclass
 class FakeDocuments:
     """`refusals` answers the next inserts of a doctype with 417, `lost`
-    answers them 500 without committing, and `drops_key` stores them
-    without the key. `drift` is added to computed grand totals; `shift`
-    moves an amount from computed taxes to the net total."""
+    answers them 500 without committing, `nameless` answers them without
+    the stored document's name, and `drops_key` stores them without the key.
+    `drift` is added to computed grand totals; `shift` moves an amount from
+    computed taxes to the net total."""
 
     docs: dict[str, list[Document]] = field(default_factory=dict)
     items: dict[str, Document] = field(default_factory=dict)
@@ -49,6 +50,7 @@ class FakeDocuments:
     )
     refusals: dict[str, int] = field(default_factory=dict)
     lost: dict[str, int] = field(default_factory=dict)
+    nameless: dict[str, int] = field(default_factory=dict)
     drops_key: set[str] = field(default_factory=set)
     drift: Decimal = Decimal(0)
     shift: Decimal = Decimal(0)
@@ -132,6 +134,9 @@ class FakeDocuments:
         if doctype in _SELLING:
             self._compute(doc)
         docs.append(doc)
+        if self.nameless.get(doctype):
+            self.nameless[doctype] -= 1
+            return _ok("data", {k: v for k, v in doc.items() if k != "name"})
         return _ok("data", doc)
 
     def _compute(self, doc: Document) -> None:

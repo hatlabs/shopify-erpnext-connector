@@ -39,6 +39,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextKeyCancelledError,
     ErpNextKeyNotStoredError,
     ErpNextOutcomeUnknownError,
+    ErpNextTransportError,
     FrappeErrorDetail,
     HeldDraft,
     TotalsCheck,
@@ -712,11 +713,14 @@ def _vat_id(value: object) -> str | None:
 
 @dataclass(frozen=True)
 class BookingPass:
-    """The orders whose event failed in this pass, and those that moved on
-    without a failure."""
+    """The orders whose event failed in this pass, those that moved on
+    without a failure, and those ERPNext gave no answer for. `ended` is set
+    when a server or transport error stopped the pass before later orders."""
 
     failed: tuple[str, ...] = ()
     progressed: tuple[str, ...] = ()
+    unsettled: tuple[str, ...] = ()
+    ended: bool = False
 
 
 class _Outcome(Enum):
@@ -724,6 +728,8 @@ class _Outcome(Enum):
     FAILED = "failed"
     # Nothing to do yet: before the settle time, or an unknown write outcome.
     WAITING = "waiting"
+    # A server or transport error, which later orders would hit too.
+    ENDED = "ended"
 
 
 @dataclass(frozen=True)
@@ -773,8 +779,9 @@ def book_orders(
     `due` says whether an order may be tried now; the caller backs off the
     orders that failed. In dry-run nothing is written to ERPNext: what would
     be booked is recorded, and a blocked event is recorded once and not
-    retried. ERPNext transport errors and server errors on reads raise,
-    ending the pass; a refused write fails only its event.
+    retried. A refused write or an unexpected answer fails only its event;
+    an ERPNext transport or server error ends the pass, leaving its event
+    pending.
     """
     orders = config.orders
     if orders is None or settings.mode is OrderMode.OFF:
@@ -790,6 +797,7 @@ def book_orders(
     )
     failed: list[str] = []
     progressed: list[str] = []
+    unsettled: list[str] = []
     for order in booking.open_orders():
         if not due(order.order_id):
             continue
@@ -798,7 +806,10 @@ def book_orders(
             failed.append(order.order_id)
         elif outcome is _Outcome.APPLIED:
             progressed.append(order.order_id)
-    return BookingPass(tuple(failed), tuple(progressed))
+        elif outcome is _Outcome.ENDED:
+            unsettled.append(order.order_id)
+            return BookingPass(tuple(failed), tuple(progressed), tuple(unsettled), True)
+    return BookingPass(tuple(failed), tuple(progressed), tuple(unsettled))
 
 
 class _Booking:
@@ -905,14 +916,29 @@ class _Booking:
             return _Outcome.WAITING
         except ErpNextHTTPError as error:
             if error.status >= HTTPStatus.INTERNAL_SERVER_ERROR:
-                raise
+                return self._ended(order, error)
             refused = error.detail.exc_type if error.detail is not None else None
             what = " ".join(str(part) for part in (error.status, refused) if part)
             reason = f"ERPNext refused the {self._doing or 'request'} ({what})"
             self._fail(order, event, [reason], detail=error.detail)
             return _Outcome.FAILED
+        except ErpNextTransportError as error:
+            return self._ended(order, error)
+        except ErpNextError as error:
+            reason = f"ERPNext answered the {self._doing or 'request'} unexpectedly"
+            self._fail(order, event, [f"{reason} ({error})"])
+            return _Outcome.FAILED
         self._done(order, event, done)
         return _Outcome.APPLIED
+
+    def _ended(self, order: StoredOrder, error: ErpNextError) -> _Outcome:
+        _log.warning(
+            "order %s: ERPNext failed on the %s, booking ends for this pass: %s",
+            order.order_id,
+            self._doing or "request",
+            error,
+        )
+        return _Outcome.ENDED
 
     def _place(self, order: StoredOrder, event: StoredEvent) -> _Done:
         payload = self._payload(order.order_id)

@@ -2377,6 +2377,25 @@ def test_a_server_error_on_a_booking_read_leaves_the_order_and_the_push(
     world.store.close()
 
 
+def test_an_order_that_hit_a_server_error_waits_out_its_backoff(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.erpnext.failing.add("Booking")
+    world.worker.run_pass(NOW + SETTLE)
+    world.erpnext.failing.discard("Booking")
+
+    world.worker.run_pass(NOW + SETTLE + POLL - SECOND)
+    assert world.erpnext.documents.of("Sales Order") == []
+
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    world.store.close()
+
+
 def test_orders_are_booked_on_passes_that_read_no_orders(tmp_path: Path) -> None:
     world = orders_world(tmp_path, poll_interval=10 * SETTLE)
     world.bind(1, actual=3)

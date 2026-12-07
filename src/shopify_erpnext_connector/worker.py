@@ -40,9 +40,10 @@ Shopify's changed orders into the event ledger, at most once per the order
 poll interval, and then books the connector-owned orders' pending events in
 ERPNext, so that the inventory part of the pass sees their Sales Orders. A
 failed order read or booking is logged and retried at the next pass; it
-does not end the inventory part of the pass. An order whose event failed
-waits before it is tried again, as a failed item does. Like pushes, booking
-waits for a full pass to have refreshed the bindings in this process.
+does not end the inventory part of the pass. An order whose event failed,
+or that ERPNext gave no answer for, waits before it is tried again, as a
+failed item does. Like pushes, booking waits for a full pass to have
+refreshed the bindings in this process.
 ERPNext's time zone, in which documents are dated, is read before the first
 booking. A full pass also purges raw order payloads past their retention.
 
@@ -552,25 +553,25 @@ class Worker:
             self._book_orders(settings, now)
 
     def _book_orders(self, settings: OrderSettings, now: datetime) -> None:
-        try:
-            if self._time_zone is None:
+        if self._time_zone is None:
+            try:
                 self._time_zone = ZoneInfo(self._erpnext.system_time_zone())
-            result = book_orders(
-                self._connection,
-                self._erpnext,
-                self._config,
-                settings,
-                now,
-                self._time_zone,
-                lambda order_id: self._order_due(order_id, now),
-            )
-        except ErpNextError as error:
-            _log.warning("order booking ended early: %s", error)
-            return
-        except ZoneInfoNotFoundError as error:
-            _log.warning("order booking waits: unknown ERPNext time zone %s", error)
-            return
-        for order_id in result.failed:
+            except ErpNextError as error:
+                _log.warning("order booking waits: %s", error)
+                return
+            except ZoneInfoNotFoundError as error:
+                _log.warning("order booking waits: unknown ERPNext time zone %s", error)
+                return
+        result = book_orders(
+            self._connection,
+            self._erpnext,
+            self._config,
+            settings,
+            now,
+            self._time_zone,
+            lambda order_id: self._order_due(order_id, now),
+        )
+        for order_id in (*result.failed, *result.unsettled):
             self._order_backoff[order_id] = self._next_backoff(
                 self._order_backoff.get(order_id), now
             )
