@@ -5,6 +5,7 @@ only when the connector itself can see the field or document. Only reads.
 """
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from http import HTTPStatus
 
 from shopify_erpnext_connector.config import OrdersConfig
@@ -41,6 +42,13 @@ CUSTOM_FIELDS: Mapping[str, tuple[str, ...]] = {
 
 # How Frappe refuses a list naming a field that is missing or unreadable.
 _REFUSED_FIELD_STATUSES = (HTTPStatus.FORBIDDEN, HTTPStatus.EXPECTATION_FAILED)
+
+
+# The Account fields that say what an account may book, and their labels.
+_ACCOUNT_TYPE_FIELDS: Mapping[str, str] = {
+    "account_type": "account type",
+    "root_type": "root type",
+}
 
 
 class OrderSetupError(Exception):
@@ -105,7 +113,10 @@ def _master_problems(erpnext: ErpNextClient, orders: OrdersConfig) -> list[str]:
     company = orders.company
     problems: list[str] = []
 
-    def check(doctype: str, names: Sequence[str], fields: Sequence[str]) -> None:
+    def check(
+        doctype: str, names: Sequence[str], fields: Sequence[str]
+    ) -> dict[str, Document]:
+        """The rows found by name, after recording why any is missing or unusable."""
         try:
             rows = erpnext.get_list(
                 doctype,
@@ -114,7 +125,7 @@ def _master_problems(erpnext: ErpNextClient, orders: OrdersConfig) -> list[str]:
             )
         except ErpNextPermissionError:
             problems.append(f"the connector's ERPNext user cannot read {doctype}")
-            return
+            return {}
         found = {str(row.get("name")): row for row in rows}
         for name in dict.fromkeys(names):
             row = found.get(name)
@@ -125,18 +136,77 @@ def _master_problems(erpnext: ErpNextClient, orders: OrdersConfig) -> list[str]:
                 problems.extend(
                     f"{what} {reason}" for reason in _unusable(row, company)
                 )
+        return found
 
     check("Company", [company], [])
     check("Cost Center", [orders.cost_center], ["company", "is_group", "disabled"])
     check("Customer Group", [orders.customer_group], ["is_group"])
     check("Customer", [orders.default_customer], ["disabled"])
-    check("Account", orders.accounts, ["company", "is_group", "disabled"])
+    accounts = check(
+        "Account",
+        orders.accounts,
+        ["company", "is_group", "disabled", *_ACCOUNT_TYPE_FIELDS],
+    )
+    for role in _account_roles(orders):
+        row = accounts.get(role.account)
+        value = None if row is None else row.get(role.field)
+        if row is None or value in role.expected:
+            continue
+        label = _ACCOUNT_TYPE_FIELDS[role.field]
+        actual = f"{label} '{value}'" if value else f"no {label}"
+        wanted = " or ".join(f"'{e}'" for e in role.expected)
+        problems.append(
+            f"Account '{role.account}', the {role.role}, has {actual}, "
+            f"expected {wanted}"
+        )
     check(
         "Item",
         [orders.shipping_item, orders.adjustment_item],
         ["disabled", "is_stock_item"],
     )
     return problems
+
+
+@dataclass(frozen=True)
+class _AccountRole:
+    account: str
+    role: str
+    field: str
+    expected: tuple[str, ...]
+
+
+def _account_roles(orders: OrdersConfig) -> list[_AccountRole]:
+    """Each configured account with its role and the type that role needs.
+
+    An account configured in two roles is listed twice and must fit both.
+    """
+    return [
+        _AccountRole(
+            orders.debtors_account, "debtors account", "account_type", ("Receivable",)
+        ),
+        _AccountRole(orders.income_account, "income account", "root_type", ("Income",)),
+        _AccountRole(
+            orders.shipping_income_account,
+            "shipping income account",
+            "root_type",
+            ("Income",),
+        ),
+        *(
+            _AccountRole(
+                account, f"VAT account for {country}", "account_type", ("Tax",)
+            )
+            for country, account in orders.vat_accounts.items()
+        ),
+        *(
+            _AccountRole(
+                account,
+                f"payment account for {gateway}",
+                "account_type",
+                ("Bank", "Cash"),
+            )
+            for gateway, account in orders.payment_accounts.items()
+        ),
+    ]
 
 
 def _unusable(row: Document, company: str) -> list[str]:

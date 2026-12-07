@@ -162,8 +162,24 @@ class FakeErpNext:
             "Customer Group": {orders.customer_group: {"is_group": 0}},
             "Customer": {orders.default_customer: {"disabled": 0}},
             "Account": {
-                account: {"company": company, "is_group": 0, "disabled": 0}
-                for account in orders.accounts
+                account: {
+                    "company": company,
+                    "is_group": 0,
+                    "disabled": 0,
+                    "account_type": account_type,
+                    "root_type": root_type,
+                }
+                for accounts, account_type, root_type in [
+                    (orders.vat_accounts.values(), "Tax", "Liability"),
+                    ([orders.debtors_account], "Receivable", "Asset"),
+                    (
+                        [orders.income_account, orders.shipping_income_account],
+                        "Income Account",
+                        "Income",
+                    ),
+                    (orders.payment_accounts.values(), "Bank", "Asset"),
+                ]
+                for account in accounts
             },
             "Item": {
                 item: {"disabled": 0, "is_stock_item": 0}

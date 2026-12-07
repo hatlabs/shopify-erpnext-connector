@@ -1,7 +1,10 @@
+from dataclasses import replace
+
 import httpx
 import pytest
 from helpers import ERPNEXT_URL, FakeErpNext, make_config, make_orders_config
 
+from shopify_erpnext_connector.config import OrdersConfig
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextHTTPError
 from shopify_erpnext_connector.order_checks import (
     CONNECTOR_KEY_FIELD,
@@ -15,15 +18,15 @@ ORDERS = make_orders_config()
 MASTER_DOCTYPES = 6
 
 
-def check(erpnext: FakeErpNext) -> None:
+def check(erpnext: FakeErpNext, orders: OrdersConfig = ORDERS) -> None:
     http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(erpnext))
     client = ErpNextClient(make_config(), http, sleep=lambda _seconds: None)
-    check_order_setup(client, ORDERS)
+    check_order_setup(client, orders)
 
 
-def refusal(erpnext: FakeErpNext) -> str:
+def refusal(erpnext: FakeErpNext, orders: OrdersConfig = ORDERS) -> str:
     with pytest.raises(OrderSetupError) as raised:
-        check(erpnext)
+        check(erpnext, orders)
     return str(raised.value)
 
 
@@ -188,6 +191,78 @@ def test_unusable_master_or_account_is_named_with_the_reason(
     message = refusal(erpnext)
 
     assert f"{doctype} '{name}' {expected}" in message
+
+
+@pytest.mark.parametrize(
+    ("account", "change", "expected"),
+    [
+        (
+            "VAT DE - EX",
+            {"account_type": "Income Account"},
+            "the VAT account for DE, has account type 'Income Account', expected 'Tax'",
+        ),
+        (
+            "Debtors - EX",
+            {"account_type": "Payable"},
+            "the debtors account, has account type 'Payable', expected 'Receivable'",
+        ),
+        (
+            "Sales - EX",
+            {"root_type": "Asset"},
+            "the income account, has root type 'Asset', expected 'Income'",
+        ),
+        (
+            "Shipping Income - EX",
+            {"root_type": "Liability"},
+            "the shipping income account, has root type 'Liability', expected 'Income'",
+        ),
+        (
+            "PayPal - EX",
+            {"account_type": "Receivable"},
+            "the payment account for paypal, has account type 'Receivable', "
+            "expected 'Bank' or 'Cash'",
+        ),
+        (
+            "PayPal - EX",
+            {"account_type": ""},
+            "the payment account for paypal, has no account type, "
+            "expected 'Bank' or 'Cash'",
+        ),
+    ],
+)
+def test_account_of_the_wrong_type_is_named_with_its_role(
+    account: str, change: dict[str, object], expected: str
+) -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.records["Account"][account].update(change)
+
+    message = refusal(erpnext)
+
+    assert f"Account '{account}', {expected}" in message
+    assert message.count("Account '") == 1
+
+
+def test_cash_account_takes_payments() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.records["Account"]["PayPal - EX"]["account_type"] = "Cash"
+
+    check(erpnext)
+
+
+def test_account_in_two_roles_must_fit_both() -> None:
+    orders = replace(ORDERS, shipping_income_account="VAT DE - EX")
+    erpnext = FakeErpNext(orders)
+    erpnext.records["Account"]["VAT DE - EX"].update(
+        {"account_type": "Tax", "root_type": "Liability"}
+    )
+
+    message = refusal(erpnext, orders)
+
+    assert (
+        "Account 'VAT DE - EX', the shipping income account, has root type "
+        "'Liability', expected 'Income'"
+    ) in message
+    assert "the VAT account for DE" not in message
 
 
 def test_unreadable_master_doctype_is_named() -> None:
