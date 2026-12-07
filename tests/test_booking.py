@@ -785,6 +785,52 @@ def test_a_returning_customer_gets_a_new_address_only_if_it_differs(
     assert moved["address_type"] == "Shipping"
 
 
+def _in_states(n: int, billing: str, shipping: str) -> Node:
+    """A domestic order whose billing and shipping addresses carry these
+    province codes and are otherwise the same."""
+    node = order_node(
+        n, created_at=CREATED, agreements=[agreement(n, "ORDER", CREATED, DOMESTIC)]
+    )
+    for key, state in (("billingAddress", billing), ("shippingAddress", shipping)):
+        place = node[key]
+        assert isinstance(place, dict)
+        place["provinceCode"] = state
+    return node
+
+
+def test_a_shipping_address_in_another_state_gets_its_own_address(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.shop.add(_in_states(1001, "18", "19"))
+
+    world.run()
+
+    billing, shipping = world.erpnext.of("Address")
+    assert (billing["state"], shipping["state"]) == ("18", "19")
+    (order,) = world.erpnext.submitted("Sales Order")
+    assert order["customer_address"] == billing["name"]
+    assert order["shipping_address_name"] == shipping["name"]
+
+
+@pytest.mark.parametrize(("state", "states"), [("18", ["18"]), ("19", ["18", "19"])])
+def test_a_returning_customers_address_is_reused_only_in_the_same_state(
+    world: World, state: str, states: list[str]
+) -> None:
+    world.bind(1)
+    world.shop.add(_in_states(1001, "18", "18"))
+    world.run()
+    world.shop.add(_in_states(1002, state, state))
+
+    world.run(SETTLED + MINUTE)
+
+    assert [a["state"] for a in world.erpnext.of("Address")] == states
+    (second,) = [
+        o for o in world.erpnext.of("Sales Order") if o["shopify_order_id"] == "1002"
+    ]
+    assert second["customer_address"] == world.erpnext.of("Address")[-1]["name"]
+
+
 def test_a_returning_customers_vat_id_is_set_only_when_empty(world: World) -> None:
     world.bind(1)
     world.place(1001, [product_sale(1, 1, "10.00")], country="DE")

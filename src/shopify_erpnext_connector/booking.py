@@ -133,7 +133,14 @@ class Address:
         return self._place() == other._place()
 
     def _place(self) -> tuple[str, ...]:
-        return (self.line1, self.line2, self.city, self.pincode, self.country_code)
+        return (
+            self.line1,
+            self.line2,
+            self.city,
+            self.pincode,
+            self.state,
+            self.country_code,
+        )
 
 
 @dataclass(frozen=True)
@@ -765,6 +772,7 @@ _ADDRESS_FIELDS = (
     "address_line2",
     "city",
     "pincode",
+    "state",
     "country",
 )
 # Frappe's docstatus of a cancelled document.
@@ -1241,6 +1249,7 @@ class _Booking:
                 address.line2,
                 address.city,
                 address.pincode,
+                address.state,
                 country,
             )
             if place == wanted:
