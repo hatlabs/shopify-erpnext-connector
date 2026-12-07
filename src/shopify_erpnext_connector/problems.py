@@ -220,15 +220,24 @@ def unsent_emails(connection: sqlite3.Connection) -> list[StoredProblem]:
     return [problem for problem in open_problems(connection) if problem.email_pending]
 
 
+def email_due_at(
+    problem: StoredProblem, orders: OrdersConfig | None
+) -> datetime | None:
+    """When the problem's email becomes due, or None if it is due at once: a
+    stock shortfall is emailed only once it has been open for
+    `shortfall_email_delay`, counted from when it opened, so a change in it
+    does not restart the wait."""
+    if problem.kind is not ProblemKind.ORDER_STOCK_SHORTFALL or orders is None:
+        return None
+    return parse_utc_timestamp(problem.opened_at) + orders.shortfall_email_delay
+
+
 def email_waits(
     problem: StoredProblem, orders: OrdersConfig | None, now: datetime
 ) -> bool:
-    """Whether the problem's email is not due yet: a stock shortfall is
-    emailed only once it has been open for `shortfall_email_delay`, counted
-    from when it opened, so a change in it does not restart the wait."""
-    if problem.kind is not ProblemKind.ORDER_STOCK_SHORTFALL or orders is None:
-        return False
-    return now < parse_utc_timestamp(problem.opened_at) + orders.shortfall_email_delay
+    """Whether the problem's email is not due yet (`email_due_at`)."""
+    due_at = email_due_at(problem, orders)
+    return due_at is not None and now < due_at
 
 
 def count_unsent_emails(

@@ -526,6 +526,36 @@ def test_a_shortfall_within_its_email_delay_is_not_an_unsent_email(
     assert client.get("/status", headers=operator()).json()["unsent_emails"] == 1
 
 
+def test_a_shortfall_within_its_email_delay_says_until_when_its_email_waits(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    shortfall = Problem(ProblemKind.ORDER_STOCK_SHORTFALL, "1001", {"Order": "#1001"})
+    record_check(store, ProblemKind.ORDER_STOCK_SHORTFALL, [shortfall], NOW)
+    due = utc_timestamp(NOW + make_orders_config().shortfall_email_delay)
+
+    listed = client.get("/problems", headers=operator()).json()["problems"][0]
+    shown = client.get(
+        "/problem", params={"key": "order_stock_shortfall:1001"}, headers=operator()
+    ).json()["problem"]
+
+    assert listed["email"]["pending"] is True
+    assert listed["email"]["waiting_until"] == due
+    assert shown["email"]["waiting_until"] == due
+
+
+def test_a_shortfall_past_its_email_delay_no_longer_waits(
+    client: httpx.Client, store: sqlite3.Connection, clock: Clock
+) -> None:
+    shortfall = Problem(ProblemKind.ORDER_STOCK_SHORTFALL, "1001", {"Order": "#1001"})
+    record_check(store, ProblemKind.ORDER_STOCK_SHORTFALL, [shortfall], NOW)
+    clock.now = NOW + make_orders_config().shortfall_email_delay
+
+    listed = client.get("/problems", headers=operator()).json()["problems"][0]
+
+    assert listed["email"]["pending"] is True
+    assert listed["email"]["waiting_until"] is None
+
+
 def test_metrics_report_problems_by_kind_emails_and_dry_run(
     client: httpx.Client, store: sqlite3.Connection
 ) -> None:
@@ -605,6 +635,7 @@ def test_problems_lists_open_problems_with_their_email_state(
             "resolved_at": None,
             "email": {
                 "pending": True,
+                "waiting_until": None,
                 "attempts": 0,
                 "last_attempt_at": None,
                 "communication": None,
