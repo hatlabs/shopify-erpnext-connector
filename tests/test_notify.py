@@ -524,6 +524,19 @@ def test_order_failed_email_warns_that_booking_by_hand_books_twice() -> None:
     assert "twice" in text.what_to_do
 
 
+@pytest.mark.parametrize(
+    "kind", [ProblemKind.ORDER_DELIVERY_FAILED, ProblemKind.ORDER_STOCK_SHORTFALL]
+)
+def test_delivery_emails_say_payments_may_wait_for_the_next_retry(
+    kind: ProblemKind,
+) -> None:
+    text = KIND_TEXTS[kind]
+
+    assert "payments do not" not in text.what_is_wrong
+    assert "payments are still booked" in text.what_is_wrong
+    assert "next retry" in text.what_is_wrong
+
+
 def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
     text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
 

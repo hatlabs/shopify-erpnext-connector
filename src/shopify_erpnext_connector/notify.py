@@ -219,8 +219,9 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_is_wrong=(
             "The connector could not make the Delivery Note for the listed "
             "fulfillment of this order, so the order's later fulfillments "
-            "wait; its payments do not. It tries again at growing intervals "
-            "and closes this problem once the Delivery Note is submitted."
+            "wait. Its payments are still booked, possibly only at the "
+            "order's next retry. It tries again at growing intervals and "
+            "closes this problem once the Delivery Note is submitted."
         ),
         what_to_do=(
             "Fix what the reason names, or submit the Delivery Note by hand "
@@ -237,7 +238,8 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "this order: the warehouse has too little stock booked for it. "
             "The connector keeps its draft, tries again at growing intervals "
             "and closes this problem once the Delivery Note is submitted. The "
-            "order's later fulfillments wait; its payments do not."
+            "order's later fulfillments wait. Its payments are still booked, "
+            "possibly only at the order's next retry."
         ),
         what_to_do=(
             "Book the missing stock in ERPNext, such as a finished build. If "

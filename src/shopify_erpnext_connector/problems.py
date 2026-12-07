@@ -46,7 +46,7 @@ class ProblemKind(StrEnum):
     # second document; the operator finishes the order by hand.
     ORDER_EVENT_HALTED = "order_event_halted"
     # A fulfillment whose Delivery Note could not be made; the order's later
-    # fulfillments wait, its payments do not.
+    # fulfillments wait, its payments are still booked.
     ORDER_DELIVERY_FAILED = "order_delivery_failed"
     # A Delivery Note ERPNext refused for too little stock; emailed only once
     # it has been open for the configured delay.
