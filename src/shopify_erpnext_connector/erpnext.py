@@ -25,7 +25,10 @@ UNLIMITED = 0  # Frappe's limit_page_length for "every row"; its default is 20
 
 # The custom field that marks a document as the connector's, and which one.
 CONNECTOR_KEY_FIELD = "connector_key"
-_CANCELLED = 2  # Frappe docstatus: 0 draft, 1 submitted, 2 cancelled
+# Frappe's docstatus values.
+_DRAFT = 0
+_SUBMITTED = 1
+_CANCELLED = 2
 
 _log = logging.getLogger(__name__)
 
@@ -156,11 +159,47 @@ class ErpNextClient:
             )
         return live[0] if live else None
 
+    def insert_once(self, doctype: str, key: str, body: Document) -> Document:
+        """The live document carrying `key`, inserted as a draft if none exists.
+
+        A found document comes back as `find_by_key` gives it, parent fields
+        only; a new one as ERPNext answered the insert. The key and draft
+        status are set here, over anything in `body`. An insert whose outcome
+        is unknown is looked up again before it is retried, so at most one
+        document is created for a key.
+        """
+        found = self.find_by_key(doctype, key)
+        if found is not None:
+            return found
+        draft = {**body, CONNECTOR_KEY_FIELD: key, "docstatus": _DRAFT}
+        request = self._build("POST", f"/api/resource/{_segment(doctype)}", json=draft)
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                return self._document(request, doctype)
+            except ErpNextError as error:
+                if not _ambiguous(error):
+                    raise
+                found = self.find_by_key(doctype, key)
+                if found is not None:
+                    return found
+                if attempt == MAX_ATTEMPTS:
+                    raise
+            _log.warning("%s insert not committed, retrying", doctype)
+            self._sleep(backoff_seconds(attempt))
+        raise AssertionError("unreachable: the last attempt returns or raises")
+
     def call_method(self, method: str, data: Mapping[str, object]) -> object:
         request = self._build(
             "POST", f"/api/method/{_segment(method)}", json=dict(data)
         )
         return self._send(request, idempotent=False).get("message")
+
+    def _document(self, request: httpx.Request, doctype: str) -> Document:
+        data = self._send(request, idempotent=False).get("data")
+        if not isinstance(data, dict):
+            raise _unexpected(request)
+        _name(data, doctype)
+        return data
 
     def _build(
         self,
@@ -216,6 +255,17 @@ class ErpNextClient:
 
 def _segment(value: str) -> str:
     return quote(value, safe="")
+
+
+def _ambiguous(error: ErpNextError) -> bool:
+    """Whether a failed write may have committed: ERPNext can commit and then
+    answer 5xx, and a lost or timed-out answer says nothing either way."""
+    if isinstance(error, ErpNextTransportError):
+        return True
+    return (
+        isinstance(error, ErpNextHTTPError)
+        and error.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+    )
 
 
 def _name(doc: Document, doctype: str) -> str:

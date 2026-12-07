@@ -1,6 +1,7 @@
 import json
 import logging
 from collections.abc import Callable
+from enum import Enum
 
 import httpx
 import pytest
@@ -462,3 +463,184 @@ def test_find_by_key_rejects_a_row_without_name_or_docstatus() -> None:
 
     with pytest.raises(ErpNextError):
         make_client(recorder).find_by_key("Sales Order", KEY)
+
+
+class Fault(Enum):
+    COMMIT_THEN_500 = "commit-then-500"
+    COMMIT_THEN_TIMEOUT = "commit-then-timeout"
+    FAIL_500 = "fail-500"
+    TIMEOUT = "timeout"
+    VALIDATION = "validation"
+
+
+COMPUTED_TOTAL = 124.0  # what the fake ERPNext computes as a draft's grand total
+ORDER_BODY: Document = {"customer": "CUST-0001", "items": [{"item_code": "TEST-1"}]}
+
+
+class FakeErpNext:
+    """One doctype in memory; each write can commit and still fail to answer."""
+
+    def __init__(self, *docs: Document) -> None:
+        self.docs: list[Document] = [dict(d) for d in docs]
+        self.insert_faults: list[Fault] = []
+        self.submit_faults: list[Fault] = []
+        self.inserts = 0
+        self.submits = 0
+        self.lookups = 0
+
+    def keyed(self, key: str = KEY) -> list[Document]:
+        return [d for d in self.docs if d.get(CONNECTOR_KEY_FIELD) == key]
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            self.lookups += 1
+            ((field, op, value),) = json.loads(request.url.params["filters"])
+            assert (field, op) == (CONNECTOR_KEY_FIELD, "=")
+            return listed(*self.keyed(value))
+        if request.method == "POST":
+            self.inserts += 1
+            body = json.loads(request.content)
+            fault = self.insert_faults.pop(0) if self.insert_faults else None
+            return self._write(request, fault, lambda: self._insert(body))
+        self.submits += 1
+        name = request.url.path.rsplit("/", 1)[1]
+        update = json.loads(request.content)
+        fault = self.submit_faults.pop(0) if self.submit_faults else None
+        return self._write(request, fault, lambda: self._update(name, update))
+
+    def _insert(self, body: Document) -> Document:
+        doc = {**body, "name": f"SO-{len(self.docs) + 1:04d}"}
+        doc["grand_total"] = COMPUTED_TOTAL
+        self.docs.append(doc)
+        return doc
+
+    def _update(self, name: str, update: Document) -> Document:
+        (doc,) = [d for d in self.docs if d["name"] == name]
+        doc.update(update)
+        return doc
+
+    def _write(
+        self,
+        request: httpx.Request,
+        fault: Fault | None,
+        commit: Callable[[], Document],
+    ) -> httpx.Response:
+        if fault is Fault.VALIDATION:
+            return httpx.Response(417, json=VALIDATION_BODY)
+        if fault is Fault.FAIL_500:
+            return httpx.Response(500, json=SERVER_ERROR_BODY)
+        if fault is Fault.TIMEOUT:
+            raise httpx.ReadTimeout("timed out", request=request)
+        doc = commit()
+        if fault is Fault.COMMIT_THEN_500:
+            return httpx.Response(500, json=SERVER_ERROR_BODY)
+        if fault is Fault.COMMIT_THEN_TIMEOUT:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(200, json={"data": doc})
+
+
+def test_insert_once_posts_the_body_with_the_key_as_a_draft() -> None:
+    erpnext = FakeErpNext()
+    body: Document = {**ORDER_BODY, CONNECTOR_KEY_FIELD: "wrong", "docstatus": 1}
+
+    doc = make_client(erpnext).insert_once("Sales Order", KEY, body)
+
+    assert doc["name"] == "SO-0001"
+    assert doc[CONNECTOR_KEY_FIELD] == KEY
+    assert doc["docstatus"] == 0
+    assert doc["customer"] == "CUST-0001"
+    assert erpnext.inserts == 1
+    assert len(erpnext.keyed()) == 1
+
+
+def test_insert_once_posts_to_the_doctype_resource() -> None:
+    recorder = Recorder(listed(), httpx.Response(200, json={"data": DRAFT}))
+
+    make_client(recorder).insert_once("Sales Order", KEY, ORDER_BODY)
+
+    post = recorder.requests[1]
+    assert post.method == "POST"
+    assert post.url.raw_path == b"/api/resource/Sales%20Order"
+
+
+def test_insert_once_returns_a_found_document_without_inserting() -> None:
+    erpnext = FakeErpNext(SUBMITTED)
+
+    assert make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY) == (
+        SUBMITTED
+    )
+    assert erpnext.inserts == 0
+
+
+@pytest.mark.parametrize("fault", [Fault.COMMIT_THEN_500, Fault.COMMIT_THEN_TIMEOUT])
+def test_insert_committed_but_failed_is_found_not_repeated(fault: Fault) -> None:
+    erpnext = FakeErpNext()
+    erpnext.insert_faults = [fault]
+
+    doc = make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY)
+
+    assert doc["name"] == "SO-0001"
+    assert erpnext.inserts == 1
+    assert len(erpnext.keyed()) == 1
+
+
+@pytest.mark.parametrize("fault", [Fault.FAIL_500, Fault.TIMEOUT])
+def test_insert_failed_without_commit_is_retried_once_after_lookup(
+    fault: Fault,
+) -> None:
+    erpnext = FakeErpNext()
+    erpnext.insert_faults = [fault]
+    sleeps = Sleeps()
+
+    make_client(erpnext, sleep=sleeps).insert_once("Sales Order", KEY, ORDER_BODY)
+
+    assert erpnext.inserts == 2
+    assert erpnext.lookups == 2
+    assert len(sleeps.calls) == 1
+    assert len(erpnext.keyed()) == 1
+
+
+def test_insert_failing_every_time_gives_up_after_the_bound() -> None:
+    erpnext = FakeErpNext()
+    erpnext.insert_faults = [Fault.FAIL_500] * MAX_ATTEMPTS
+
+    with pytest.raises(ErpNextHTTPError) as excinfo:
+        make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY)
+
+    assert excinfo.value.status == 500
+    assert erpnext.inserts == MAX_ATTEMPTS
+    # The last failure is followed by a lookup too, before giving up.
+    assert erpnext.lookups == MAX_ATTEMPTS + 1
+    assert erpnext.keyed() == []
+
+
+def test_insert_validation_error_is_raised_without_retry() -> None:
+    erpnext = FakeErpNext()
+    erpnext.insert_faults = [Fault.VALIDATION]
+
+    with pytest.raises(ErpNextValidationError) as excinfo:
+        make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY)
+
+    assert excinfo.value.detail is not None
+    assert excinfo.value.detail.exc_type == "ValidationError"
+    assert "Jane Example" not in str(excinfo.value)
+    assert erpnext.inserts == 1
+    assert erpnext.lookups == 1
+
+
+def test_insert_ignores_a_cancelled_document_with_the_key() -> None:
+    erpnext = FakeErpNext(CANCELLED)
+
+    doc = make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY)
+
+    assert doc["name"] != CANCELLED["name"]
+    assert erpnext.inserts == 1
+
+
+def test_insert_with_two_live_matches_writes_nothing() -> None:
+    erpnext = FakeErpNext(DRAFT, {**SUBMITTED, "name": "SO-0002"})
+
+    with pytest.raises(ErpNextDuplicateKeyError):
+        make_client(erpnext).insert_once("Sales Order", KEY, ORDER_BODY)
+    assert erpnext.inserts == 0
+    assert erpnext.submits == 0
