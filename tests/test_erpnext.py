@@ -14,6 +14,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextDuplicateKeyError,
     ErpNextError,
     ErpNextHTTPError,
+    ErpNextKeyNotStoredError,
     ErpNextNotFoundError,
     ErpNextOutcomeUnknownError,
     ErpNextPermissionError,
@@ -547,6 +548,8 @@ class FakeErpNext:
         self.inserts = 0
         self.submits = 0
         self.lookups = 0
+        # As ERPNext does for a field above the levels the role may write.
+        self.drops_key = False
         self._late_commit: Callable[[], Document] | None = None
 
     def keyed(self, key: str = KEY) -> list[Document]:
@@ -580,6 +583,8 @@ class FakeErpNext:
     def _insert(self, body: Document) -> Document:
         doc = {**body, "name": f"SO-{len(self.docs) + 1:04d}"}
         doc["grand_total"] = COMPUTED_TOTAL
+        if self.drops_key:
+            del doc[CONNECTOR_KEY_FIELD]
         self.docs.append(doc)
         return doc
 
@@ -649,13 +654,34 @@ def test_insert_that_did_not_store_the_key_raises_without_submitting(
     answered: Document = {"name": "SO-0001", "docstatus": 0, **stored}
     recorder = Recorder(listed(), httpx.Response(200, json={"data": answered}))
 
-    with pytest.raises(ErpNextError) as excinfo:
+    with pytest.raises(ErpNextKeyNotStoredError) as excinfo:
         make_client(recorder).insert_and_submit(
             "Sales Order", KEY, ORDER_BODY, lambda _draft: True
         )
 
     assert "connector_key" in str(excinfo.value)
     assert [r.method for r in recorder.requests] == ["GET", "POST"]
+
+
+# What a caller sends again on a later pass, as the worker will.
+RETRIED = (ErpNextValidationError, ErpNextOutcomeUnknownError)
+
+
+def test_dropped_key_stops_a_retrying_caller_at_the_first_insert() -> None:
+    erpnext = FakeErpNext()
+    erpnext.drops_key = True
+    client = make_client(erpnext)
+    passes = 3
+
+    with pytest.raises(ErpNextKeyNotStoredError):
+        for _pass in range(passes):
+            try:
+                client.insert_once("Sales Order", KEY, ORDER_BODY)
+            except RETRIED:
+                continue
+
+    assert not issubclass(ErpNextKeyNotStoredError, RETRIED)
+    assert erpnext.inserts == 1
 
 
 @pytest.mark.parametrize(

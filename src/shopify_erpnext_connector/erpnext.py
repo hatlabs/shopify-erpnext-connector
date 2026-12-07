@@ -105,6 +105,15 @@ class ErpNextOutcomeUnknownError(ErpNextError):
     """
 
 
+class ErpNextKeyNotStoredError(ErpNextError):
+    """ERPNext accepted a keyed insert but stored it without the key.
+
+    Stop and alert; never retry: no lookup finds the document, so each
+    retry inserts another. ERPNext drops a field the API user's role may not
+    write, as when the key field is above permission level 0.
+    """
+
+
 class ErpNextDuplicateKeyError(ErpNextError):
     """More than one live document carries the same connector key.
 
@@ -221,9 +230,8 @@ class ErpNextClient:
         is unknown and that a lookup does not find raises
         `ErpNextOutcomeUnknownError` without being sent again.
 
-        Raises `ErpNextError` if the document ERPNext returns does not carry
-        the key, as when the API user may not write the key field: no lookup
-        would find it, so every call would insert another.
+        Raises `ErpNextKeyNotStoredError` if the document ERPNext returns
+        does not carry the key.
         """
         found = self.find_by_key(doctype, key)
         if found is not None:
@@ -232,7 +240,9 @@ class ErpNextClient:
         request = self._build("POST", f"/api/resource/{_segment(doctype)}", json=draft)
         doc = self._write_once(request, doctype, key, "insert", _is_any)
         if doc.get(CONNECTOR_KEY_FIELD) != key:
-            raise ErpNextError(f"{doctype} insert did not store {CONNECTOR_KEY_FIELD}")
+            raise ErpNextKeyNotStoredError(
+                f"{doctype} insert did not store {CONNECTOR_KEY_FIELD}"
+            )
         return doc
 
     def insert_and_submit(
