@@ -8,19 +8,19 @@ destination country's VAT account, shipping as an Actual row on the shipping
 income account. A draft whose ERPNext-computed totals differ from Shopify's
 by a cent is not submitted.
 
-Each successful Shopify fulfillment becomes a submitted Delivery Note
-against the Sales Order, with the fulfilled quantities: a fulfilled line item
-is traced through the placement's sales to its item code, and its quantity is
-spread over the Sales Order's rows of that item, in row order, against what
-each has left to deliver. A Delivery Note already submitted by hand for the
-fulfillment stands in for the connector's. A Delivery Note refused for too
-little stock keeps its draft and is retried with the order's backoff, as a
-stock shortfall whose email waits; it holds back the order's later
-fulfillments, never its payments. A fulfillment cancelled after its Delivery
-Note is flagged; cancelled while its Delivery Note waits for stock, the
-draft is deleted. A fulfillment beyond what is left to deliver names the
-submitted Delivery Notes of the order's cancelled fulfillments, which a
-replacement fulfillment needs cancelled.
+Each successful Shopify fulfillment becomes a submitted Delivery Note against
+the Sales Order, with the fulfilled quantities: a fulfilled line item has the
+item code the placement was booked with, as the order's record keeps it, and
+its quantity is spread over the Sales Order's rows of that item, in row
+order, against what each has left to deliver. A Delivery Note already
+submitted by hand for the fulfillment stands in for the connector's. A
+Delivery Note refused for too little stock keeps its draft and is retried
+with the order's backoff, as a stock shortfall whose email waits; it holds
+back the order's later fulfillments, never its payments. A fulfillment
+cancelled after its Delivery Note is flagged; cancelled while its Delivery
+Note waits for stock, the draft is deleted. A fulfillment beyond what is left
+to deliver names the submitted Delivery Notes of the order's cancelled
+fulfillments, which a replacement fulfillment needs cancelled.
 
 Building the documents from Shopify's data is kept apart from the I/O
 that looks up and writes them. Every write is keyed (`insert_once`), so a
@@ -565,24 +565,31 @@ class SalesOrder:
     rows: tuple[OrderRow, ...]
 
 
-def fulfilled_lines(
-    sales: Sequence[object],
-    fulfilled: Mapping[str, object],
-    bound: Mapping[str, str],
-) -> list[tuple[str, int]]:
-    """The item codes a fulfillment ships with their quantities, each once.
-
-    `sales` are the placement's, which name each line item's variant;
-    `fulfilled` is the fulfillment as order intake stored it. Raises
-    `BookingBlocked` for a line item outside the placement or not bound.
-    """
-    variants: dict[str, str | None] = {}
+def placed_line_items(
+    sales: Sequence[object], bound: Mapping[str, str]
+) -> dict[str, str]:
+    """The item code each of the placement's product line items is bound to,
+    by Shopify line item ID."""
+    placed: dict[str, str] = {}
     for sale in sales:
         if isinstance(sale, dict) and sale.get("lineType") == _PRODUCT:
             line = sale.get("lineItem")
             line_id = line.get("id") if isinstance(line, dict) else None
-            if isinstance(line_id, str):
-                variants[line_id] = _variant_id(sale)
+            code = bound.get(_variant_id(sale) or "")
+            if isinstance(line_id, str) and code is not None:
+                placed[line_id] = code
+    return placed
+
+
+def fulfilled_lines(
+    placed: Mapping[str, str], fulfilled: Mapping[str, object]
+) -> list[tuple[str, int]]:
+    """The item codes a fulfillment ships with their quantities, each once.
+
+    `placed` maps the placement's line item IDs to the item codes they were
+    booked as; `fulfilled` is the fulfillment as order intake stored it.
+    Raises `BookingBlocked` for a line item outside the placement.
+    """
     items = fulfilled.get("fulfillmentLineItems")
     nodes = items.get("nodes") if isinstance(items, dict) else None
     if not isinstance(nodes, list) or not nodes:
@@ -600,16 +607,12 @@ def fulfilled_lines(
             or qty <= 0
         ):
             raise BookingBlocked(["Shopify's fulfillment has an unexpected shape"])
-        shown = line_id.rpartition("/")[2]
-        if line_id not in variants:
-            reasons.append(
-                f"Shopify line item {shown} is not in the order's placement,"
-                " so not on its Sales Order"
-            )
-            continue
-        code = bound.get(variants[line_id] or "")
+        code = placed.get(line_id)
         if code is None:
-            reasons.append(f"Shopify line item {shown} is not bound to an ERPNext Item")
+            reasons.append(
+                f"Shopify line item {line_id.rpartition('/')[2]} is not in the"
+                " order's placement, so not on its Sales Order"
+            )
             continue
         quantities[code] = quantities.get(code, 0) + qty
     if reasons:
@@ -980,6 +983,10 @@ _ADDRESS_FIELDS = (
 # Frappe's docstatus of a cancelled document.
 _CANCELLED = 2
 _SET_VALUE = "frappe.client.set_value"
+# The record entries of a placement's booking, and the key of their map of
+# line item ID to the item code booked.
+_PLACED = ("booked", "would book")
+_LINE_ITEMS = "line items"
 
 
 def book_orders(
@@ -1174,7 +1181,7 @@ class _Booking:
         delivered against the Sales Order."""
         detail: dict[str, object] = {"event": event.key}
         if self._dry:
-            lines = self._fulfilled_lines(event, placement)
+            lines = self._fulfilled_lines(order, event, placement)
             detail["lines"] = [[code, qty] for code, qty in lines]
             return _Done("would deliver", detail)
         key = _delivery_key(event)
@@ -1203,7 +1210,7 @@ class _Booking:
             if _submitted(note):
                 name = _text(note.get("name"), _DELIVERY_NOTE)
                 return _Done("delivered", detail | {"delivery note": name})
-        lines = self._fulfilled_lines(event, placement)
+        lines = self._fulfilled_lines(order, event, placement)
         detail["lines"] = [[code, qty] for code, qty in lines]
         # Read afresh: the placement may have been booked earlier in this pass.
         booked = stored_order(self._connection, order.order_id)
@@ -1292,12 +1299,27 @@ class _Booking:
         return _Done("flagged", detail | {"delivery notes": names}, notices=(notice,))
 
     def _fulfilled_lines(
-        self, event: StoredEvent, placement: StoredEvent
+        self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
     ) -> list[tuple[str, int]]:
-        sales = placement.data.get("sales")
-        if not isinstance(sales, list):
-            raise BookingBlocked(["Shopify's agreement has an unexpected shape"])
-        return fulfilled_lines(sales, event.data, self._bound)
+        placed = self._placed(order, placement).get(_LINE_ITEMS)
+        if not isinstance(placed, dict):
+            raise BookingBlocked(["The order's record names no placed line items"])
+        return fulfilled_lines(placed, event.data)
+
+    def _placed(
+        self, order: StoredOrder, placement: StoredEvent
+    ) -> Mapping[str, object]:
+        """The record entry of the placement's booking, live or dry-run."""
+        record = order_record(self._connection, order.order_id)
+        return next(
+            (
+                entry.detail
+                for entry in reversed(record)
+                if entry.action in _PLACED
+                and entry.detail.get("event") == placement.key
+            ),
+            {},
+        )
 
     def _delivery_notes(self, event: StoredEvent) -> list[Document]:
         """The live Delivery Notes carrying the event's fulfillment."""
@@ -1467,6 +1489,8 @@ class _Booking:
             "lines": [
                 [line.item_code, line.qty, str(line.rate)] for line in placement.lines
             ],
+            # What fulfillments deliver, whatever the bindings become.
+            _LINE_ITEMS: placed_line_items(sales, self._bound),
         }
         if buyer.truncated:
             detail["truncated"] = list(buyer.truncated)

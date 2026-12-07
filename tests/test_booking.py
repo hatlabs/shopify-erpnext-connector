@@ -1357,6 +1357,27 @@ def test_fulfillments_of_one_line_deliver_its_rows_in_turn(world: World) -> None
     assert rows_of(second) == [(item(1), 1, "SO-0001", "SO-0001-I2")]
 
 
+def test_a_fulfillment_delivers_the_item_bound_when_the_order_was_placed(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2)
+    world.place(1001, TWO_LINES)
+    world.run()
+    # An accepted SKU change binds variant 1 to item 2 after the placement.
+    world.store.execute("DELETE FROM bindings WHERE variant_id = ?", (variant(2),))
+    world.store.execute(
+        "UPDATE bindings SET item_code = ? WHERE variant_id = ?",
+        (item(2), variant(1)),
+    )
+    world.shop.update(1001, AFTER, fulfillments=[shipped(1, [(1, 1)], at=AFTER)])
+
+    world.run(AFTER + MINUTE)
+
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert rows_of(note) == [(item(1), 1, "SO-0001", "SO-0001-I1")]
+
+
 def test_a_fulfillment_waits_for_its_orders_placement(world: World) -> None:
     world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
 
