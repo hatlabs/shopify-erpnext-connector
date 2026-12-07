@@ -1940,6 +1940,52 @@ def test_dry_run_records_what_it_would_deliver(tmp_path: Path) -> None:
     world.store.close()
 
 
+def test_dry_run_blocks_a_fulfillment_beyond_the_placed_quantity(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 3)])])
+
+    world.run()
+
+    assert world.actions() == ["classified", "would book", "would block"]
+    assert order_record(world.store, ORDER_ID)[-1].detail["reasons"] == [
+        f"Item {item(1)}: 3 fulfilled, 2 left to deliver on the order's Sales Order"
+    ]
+    world.store.close()
+
+
+def test_dry_run_counts_what_earlier_fulfillments_would_deliver(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(
+        1001,
+        DOMESTIC,
+        fulfillments=[
+            shipped(1, [(1, 1)]),
+            shipped(2, [(1, 1)], at=FULFILLED + MINUTE),
+            shipped(3, [(1, 1)], at=FULFILLED + 2 * MINUTE),
+        ],
+    )
+
+    world.run()
+
+    assert world.actions() == [
+        "classified",
+        "would book",
+        "would deliver",
+        "would deliver",
+        "would block",
+    ]
+    assert order_record(world.store, ORDER_ID)[-1].detail["reasons"] == [
+        f"Item {item(1)}: 1 fulfilled, 0 left to deliver on the order's Sales Order"
+    ]
+    world.store.close()
+
+
 def test_dry_run_records_a_blocked_fulfillment_once(tmp_path: Path) -> None:
     world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
     world.bind(1)

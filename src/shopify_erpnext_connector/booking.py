@@ -642,12 +642,18 @@ def allocate_delivery(
         if left > 0:
             undelivered = sum((row.undelivered for row in rows), Decimal(0))
             reasons.append(
-                f"Item {code}: {qty} fulfilled, {_quantity(undelivered)} left to"
-                f" deliver on Sales Order {sales_order.name}"
+                _beyond(code, qty, undelivered, f"Sales Order {sales_order.name}")
             )
     if reasons:
         raise BookingBlocked(reasons)
     return allocated
+
+
+def _beyond(code: str, qty: int, left: Decimal, sales_order: str) -> str:
+    return (
+        f"Item {code}: {qty} fulfilled, {_quantity(left)} left to deliver"
+        f" on {sales_order}"
+    )
 
 
 def delivery_note_body(
@@ -988,6 +994,8 @@ _SET_VALUE = "frappe.client.set_value"
 # line item ID to the item code booked.
 _PLACED = ("booked", "would book")
 _LINE_ITEMS = "line items"
+# What dry-run names the Sales Order it has not made.
+_DRY_RUN_SALES_ORDER = "the order's Sales Order"
 
 
 def book_orders(
@@ -1194,6 +1202,14 @@ class _Booking:
         detail: dict[str, object] = {"event": event.key}
         if self._dry:
             lines = self._fulfilled_lines(order, event, placement)
+            left = self._dry_run_left(order, placement)
+            beyond = [
+                _beyond(code, qty, left.get(code, Decimal(0)), _DRY_RUN_SALES_ORDER)
+                for code, qty in lines
+                if qty > left.get(code, Decimal(0))
+            ]
+            if beyond:
+                raise BookingBlocked(beyond)
             detail["lines"] = [[code, qty] for code, qty in lines]
             return _Done("would deliver", detail)
         key = _delivery_key(event)
@@ -1317,6 +1333,24 @@ class _Booking:
         if not isinstance(placed, dict):
             raise BookingBlocked(["The order's record names no placed line items"])
         return fulfilled_lines(placed, event.data)
+
+    def _dry_run_left(
+        self, order: StoredOrder, placement: StoredEvent
+    ) -> dict[str, Decimal]:
+        """What dry-run would leave to deliver of each item: the placed
+        quantities less those its earlier fulfillments would deliver."""
+        left: dict[str, Decimal] = {}
+
+        def count(lines: object, sign: int) -> None:
+            for line in lines if isinstance(lines, list) else []:
+                code, qty = line[0], line[1]
+                left[code] = left.get(code, Decimal(0)) + sign * Decimal(qty)
+
+        count(self._placed(order, placement).get("lines"), 1)
+        for entry in order_record(self._connection, order.order_id):
+            if entry.action == "would deliver":
+                count(entry.detail.get("lines"), -1)
+        return left
 
     def _placed(
         self, order: StoredOrder, placement: StoredEvent
