@@ -7,6 +7,8 @@ answering 500, or still be processing it when the client gives up. After such
 an unknown outcome a keyed insert or submit is looked up once by key; if the
 lookup does not show it done, it raises `ErpNextOutcomeUnknownError` and the
 write is left to a later call, which looks the key up before writing.
+A keyed write refused with 417 gets the same lookup: the unique index on the
+key refuses a write that lost the race to such a late commit.
 Logs and errors carry method, host, path and status only: no headers, query
 strings or bodies; Frappe's error texts travel in `ErpNextHTTPError.detail`.
 Redirects are never followed, whatever the injected client's policy: a 3xx
@@ -306,34 +308,51 @@ class ErpNextClient:
         action: str,
         done: Callable[[Document], bool],
     ) -> Document:
-        """Send a keyed write once; after an unknown outcome, the document a
-        lookup by key finds if `done` accepts it.
+        """Send a keyed write once; after an unknown outcome or a 417, the
+        document a lookup by key finds if `done` accepts it.
 
-        A failed lookup leaves the outcome unknown. Two live documents found
-        for the key raise `ErpNextDuplicateKeyError`, the stronger finding.
+        A 417 can be the unique index refusing a write that lost the race to
+        an earlier write of the same key, committed after its caller gave up;
+        a lookup that does not show the write done raises the 417. After an
+        unknown outcome it raises `ErpNextOutcomeUnknownError`, also when the
+        lookup fails. Two live documents found for the key raise
+        `ErpNextDuplicateKeyError`, the stronger finding.
         """
         try:
             return self._document(request, doctype)
+        except ErpNextValidationError:
+            found = self._lookup_after_failure(doctype, key, action)
+            if found is not None and done(found):
+                return found
+            raise
         except ErpNextError as error:
             if not _ambiguous(error):
                 raise
-            unknown = ErpNextOutcomeUnknownError(f"{doctype} {action} outcome unknown")
-            try:
-                found = self.find_by_key(doctype, key)
-            except ErpNextDuplicateKeyError:
-                raise
-            except ErpNextError as lookup_error:
-                _log.warning(
-                    "%s %s outcome unknown, lookup failed: %s; left to a later call",
-                    doctype,
-                    action,
-                    type(lookup_error).__name__,
-                )
-                raise unknown from error
+            found = self._lookup_after_failure(doctype, key, action)
             if found is not None and done(found):
                 return found
             _log.warning("%s %s outcome unknown, left to a later call", doctype, action)
-            raise unknown from error
+            raise ErpNextOutcomeUnknownError(
+                f"{doctype} {action} outcome unknown"
+            ) from error
+
+    def _lookup_after_failure(
+        self, doctype: str, key: str, action: str
+    ) -> Document | None:
+        """`find_by_key`, or None if the lookup fails: the failed write's own
+        error says more."""
+        try:
+            return self.find_by_key(doctype, key)
+        except ErpNextDuplicateKeyError:
+            raise
+        except ErpNextError as lookup_error:
+            _log.warning(
+                "%s lookup after a failed %s failed: %s",
+                doctype,
+                action,
+                type(lookup_error).__name__,
+            )
+            return None
 
     def close_sales_order(self, name: str) -> None:
         """Close the Sales Order, releasing its undelivered reservations.

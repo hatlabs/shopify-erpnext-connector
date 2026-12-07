@@ -532,7 +532,18 @@ class Fault(Enum):
     # ERPNext is still processing the write when the client gives up, and
     # commits it only after answering the client's next request.
     TIMEOUT_THEN_LATE_COMMIT = "timeout-then-late-commit"
+    # Still processing it when the next call's lookup finds nothing, and
+    # committing it just before that call's own write.
+    TIMEOUT_THEN_COMMIT_BEFORE_NEXT_WRITE = "timeout-then-commit-before-next-write"
     VALIDATION = "validation"
+
+
+# Frappe's answer when a unique index refuses a write.
+UNIQUE_BODY = {"exc_type": "UniqueValidationError"}
+
+
+class UniqueViolation(Exception):
+    pass
 
 
 COMPUTED_TOTAL = 124.0  # what the fake ERPNext computes as a draft's grand total
@@ -540,7 +551,11 @@ ORDER_BODY: Document = {"customer": "CUST-0001", "items": [{"item_code": "TEST-1
 
 
 class FakeErpNext:
-    """One doctype in memory; each write can commit and still fail to answer."""
+    """One doctype in memory; each write can commit and still fail to answer.
+
+    The key is unique over live and cancelled documents, as ERPNext's index
+    makes it.
+    """
 
     def __init__(self, *docs: Document) -> None:
         self.docs: list[Document] = [dict(d) for d in docs]
@@ -552,8 +567,9 @@ class FakeErpNext:
         # As ERPNext does for a field above the levels the role may write.
         self.drops_key = False
         self._late_commit: Callable[[], Document] | None = None
+        self._commit_before_next_write: Callable[[], Document] | None = None
 
-    def keyed(self, key: str = KEY) -> list[Document]:
+    def keyed(self, key: object = KEY) -> list[Document]:
         return [d for d in self.docs if d.get(CONNECTOR_KEY_FIELD) == key]
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -562,7 +578,7 @@ class FakeErpNext:
             return self._answer(request)
         finally:
             if late_commit is not None:
-                late_commit()
+                _commit_unless_refused(late_commit)
 
     def _answer(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -570,6 +586,9 @@ class FakeErpNext:
             ((field, op, value),) = json.loads(request.url.params["filters"])
             assert (field, op) == (CONNECTOR_KEY_FIELD, "=")
             return listed(*map(_parent_fields, self.keyed(value)))
+        pending, self._commit_before_next_write = self._commit_before_next_write, None
+        if pending is not None:
+            _commit_unless_refused(pending)
         if request.method == "POST":
             self.inserts += 1
             body = json.loads(request.content)
@@ -584,6 +603,8 @@ class FakeErpNext:
     def _insert(self, body: Document) -> Document:
         doc = {**body, "name": f"SO-{len(self.docs) + 1:04d}"}
         doc["grand_total"] = COMPUTED_TOTAL
+        if self.keyed(body[CONNECTOR_KEY_FIELD]):
+            raise UniqueViolation
         if self.drops_key:
             del doc[CONNECTOR_KEY_FIELD]
         self.docs.append(doc)
@@ -609,12 +630,26 @@ class FakeErpNext:
         if fault is Fault.TIMEOUT_THEN_LATE_COMMIT:
             self._late_commit = commit
             raise httpx.ReadTimeout("timed out", request=request)
-        doc = commit()
+        if fault is Fault.TIMEOUT_THEN_COMMIT_BEFORE_NEXT_WRITE:
+            self._commit_before_next_write = commit
+            raise httpx.ReadTimeout("timed out", request=request)
+        try:
+            doc = commit()
+        except UniqueViolation:
+            return httpx.Response(417, json=UNIQUE_BODY)
         if fault is Fault.COMMIT_THEN_500:
             return httpx.Response(500, json=SERVER_ERROR_BODY)
         if fault is Fault.COMMIT_THEN_TIMEOUT:
             raise httpx.ReadTimeout("timed out", request=request)
         return httpx.Response(200, json={"data": doc})
+
+
+def _commit_unless_refused(commit: Callable[[], Document]) -> None:
+    """A commit nobody waits for any more: a refusal reaches no one."""
+    try:
+        commit()
+    except UniqueViolation:
+        pass
 
 
 def _parent_fields(doc: Document) -> Document:
@@ -805,7 +840,38 @@ def test_insert_validation_error_is_raised_without_retry() -> None:
     assert excinfo.value.detail.exc_type == "ValidationError"
     assert "Jane Example" not in str(excinfo.value)
     assert erpnext.inserts == 1
-    assert erpnext.lookups == 1
+    # One lookup before the insert, one after its refusal.
+    assert erpnext.lookups == 2
+
+
+def test_insert_losing_the_key_race_to_a_late_commit_returns_the_winner() -> None:
+    erpnext = FakeErpNext()
+    erpnext.insert_faults = [Fault.TIMEOUT_THEN_COMMIT_BEFORE_NEXT_WRITE]
+    client = make_client(erpnext)
+
+    with pytest.raises(ErpNextOutcomeUnknownError):
+        client.insert_once("Sales Order", KEY, ORDER_BODY)
+    doc = client.insert_once("Sales Order", KEY, ORDER_BODY)
+
+    assert doc["name"] == "SO-0001"
+    assert erpnext.inserts == 2
+    assert len(erpnext.keyed()) == 1
+
+
+def test_insert_refused_is_raised_when_its_lookup_fails() -> None:
+    erpnext = FakeErpNext()
+    erpnext.insert_faults = [Fault.VALIDATION]
+
+    def lookup_fails_after_the_insert(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and erpnext.inserts:
+            return httpx.Response(503, json=SERVER_ERROR_BODY)
+        return erpnext(request)
+
+    with pytest.raises(ErpNextValidationError):
+        make_client(lookup_fails_after_the_insert).insert_once(
+            "Sales Order", KEY, ORDER_BODY
+        )
+    assert erpnext.inserts == 1
 
 
 def test_insert_of_a_key_held_only_by_cancelled_documents_writes_nothing() -> None:
@@ -986,6 +1052,23 @@ def test_submit_validation_error_is_raised_without_retry() -> None:
     assert "Jane Example" not in str(excinfo.value)
     assert erpnext.submits == 1
     assert [d["docstatus"] for d in erpnext.keyed()] == [0]
+
+
+def test_submit_refused_after_another_write_submitted_it_returns_it() -> None:
+    erpnext = FakeErpNext()
+
+    def submitted_meanwhile(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            erpnext.docs[0]["docstatus"] = 1
+            return httpx.Response(417, json=VALIDATION_BODY)
+        return erpnext(request)
+
+    result = make_client(submitted_meanwhile).insert_and_submit(
+        "Sales Order", KEY, ORDER_BODY, TotalsCheck()
+    )
+
+    assert isinstance(result, Submitted)
+    assert result.document["name"] == "SO-0001"
 
 
 def test_submit_raises_when_the_draft_was_cancelled_meanwhile() -> None:
