@@ -10,13 +10,15 @@ import httpx
 
 from shopify_erpnext_connector.api import ApiServer
 from shopify_erpnext_connector.config import ConfigError, load_config
-from shopify_erpnext_connector.erpnext import ErpNextClient
+from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
+from shopify_erpnext_connector.order_checks import OrderSetupError, check_order_setup
 from shopify_erpnext_connector.retry import (
     CONNECT_TIMEOUT_SECONDS,
     READ_TIMEOUT_SECONDS,
 )
 from shopify_erpnext_connector.shopify import (
     LocationError,
+    OrderAccessError,
     ShopifyClient,
     ShopifyError,
 )
@@ -39,10 +41,12 @@ def serve(
     stop: threading.Event | None = None,
     *,
     shopify_transport: httpx.BaseTransport | None = None,
+    erpnext_transport: httpx.BaseTransport | None = None,
 ) -> int:
     """Run the worker and the API until SIGTERM or SIGINT, or until `stop` is set.
 
-    `shopify_transport` replaces the network transport to Shopify, for tests.
+    `shopify_transport` and `erpnext_transport` replace the network transports
+    to Shopify and ERPNext, for tests.
     """
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -77,7 +81,11 @@ def serve(
                 timeout=timeout,
                 transport=shopify_transport,
             ) as shopify_http,
-            httpx.Client(base_url=config.erpnext_url, timeout=timeout) as erpnext_http,
+            httpx.Client(
+                base_url=config.erpnext_url,
+                timeout=timeout,
+                transport=erpnext_transport,
+            ) as erpnext_http,
         ):
             shopify = ShopifyClient(config, shopify_http)
             try:
@@ -88,9 +96,18 @@ def serve(
             except ShopifyError as error:
                 print(f"cannot check the Shopify location: {error}", file=sys.stderr)
                 return os.EX_UNAVAILABLE
-            worker = Worker(
-                config, connection, shopify, ErpNextClient(config, erpnext_http)
-            )
+            erpnext = ErpNextClient(config, erpnext_http)
+            if config.orders is not None:
+                try:
+                    shopify.check_order_access()
+                    check_order_setup(erpnext, config.orders)
+                except (OrderAccessError, OrderSetupError) as error:
+                    print(f"configuration error: {error}", file=sys.stderr)
+                    return os.EX_CONFIG
+                except (ShopifyError, ErpNextError) as error:
+                    print(f"cannot check the order setup: {error}", file=sys.stderr)
+                    return os.EX_UNAVAILABLE
+            worker = Worker(config, connection, shopify, erpnext)
             try:
                 api = ApiServer(config, worker)
             except OSError as error:

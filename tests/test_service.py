@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import socket
@@ -6,11 +7,12 @@ from pathlib import Path
 
 import httpx
 import pytest
-from helpers import LOCATION_ID, SHOP_DOMAIN
+from helpers import LOCATION_ID, SHOP_DOMAIN, FakeErpNext, make_orders_config
 
 from shopify_erpnext_connector import service
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
-from shopify_erpnext_connector.config import DEFAULT_API_PORT, Config
+from shopify_erpnext_connector.config import DEFAULT_API_PORT, Config, load_config
+from shopify_erpnext_connector.order_checks import CONNECTOR_KEY_FIELD
 from shopify_erpnext_connector.service import install_stop_handlers, serve
 from shopify_erpnext_connector.store import dry_run, open_store
 from shopify_erpnext_connector.worker import Worker
@@ -61,7 +63,7 @@ def write_config(
     api_port: int,
     *,
     orders: bool = False,
-) -> None:
+) -> Path:
     for name in SECRET_NAMES:
         # Distinct values: the config refuses an operator token that is
         # also the metrics token.
@@ -79,6 +81,7 @@ def write_config(
     )
     monkeypatch.setenv("CONNECTOR_CONFIG", str(config))
     monkeypatch.setenv("CONNECTOR_SECRETS_DIR", str(tmp_path))
+    return config
 
 
 def test_missing_config_exits_with_config_error(
@@ -322,6 +325,180 @@ def test_refused_client_credentials_are_a_configuration_error(
 
     err = capsys.readouterr().err
     assert f"Shopify refused the client credentials for shop {SHOP_DOMAIN}" in err
+    assert "placeholder" not in err
+    assert runs == []
+
+
+class FakeShopify:
+    """The location, access scopes and newest order, answered by query."""
+
+    def __init__(self) -> None:
+        self.scopes = ["read_locations", "read_orders", "read_customers"]
+        self.order: dict[str, object] = {
+            "id": "gid://shopify/Order/1",
+            "email": None,
+            "customer": None,
+            "billingAddress": None,
+            "shippingAddress": None,
+        }
+        self.errors: list[dict[str, object]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        query = json.loads(request.content)["query"]
+        if "location(" in query:
+            location = {"id": LOCATION_ID, "isActive": True}
+            return httpx.Response(200, json={"data": {"location": location}})
+        if "currentAppInstallation" in query:
+            scopes = [{"handle": handle} for handle in self.scopes]
+            installation = {"accessScopes": scopes}
+            return httpx.Response(
+                200, json={"data": {"currentAppInstallation": installation}}
+            )
+        assert "orders(" in query
+        body: dict[str, object] = {"data": {"orders": {"nodes": [self.order]}}}
+        if self.errors:
+            body["errors"] = self.errors
+        return httpx.Response(200, json=body)
+
+
+@pytest.fixture
+def orders_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_port: int
+) -> tuple[FakeShopify, FakeErpNext, list[Worker]]:
+    """A config with orders, a Shopify and ERPNext that pass, and worker runs."""
+    config_path = write_config(
+        tmp_path, monkeypatch, tmp_path / "connector.sqlite3", api_port, orders=True
+    )
+    orders = load_config(config_path, tmp_path).orders
+    assert orders is not None
+    runs: list[Worker] = []
+    monkeypatch.setattr(Worker, "run", lambda self, stop: runs.append(self))
+    return FakeShopify(), FakeErpNext(orders), runs
+
+
+def serve_orders(shopify: FakeShopify, erpnext: FakeErpNext) -> int:
+    return serve(
+        threading.Event(),
+        shopify_transport=httpx.MockTransport(shopify),
+        erpnext_transport=httpx.MockTransport(erpnext),
+    )
+
+
+def test_order_setup_in_place_lets_the_worker_run(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+
+    assert serve_orders(shopify, erpnext) == os.EX_OK
+
+    assert len(runs) == 1
+    assert erpnext.requests
+
+
+def test_without_orders_section_erpnext_is_not_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_port: int
+) -> None:
+    write_config(tmp_path, monkeypatch, tmp_path / "connector.sqlite3", api_port)
+    monkeypatch.setattr(Worker, "run", lambda self, stop: None)
+    erpnext = FakeErpNext(make_orders_config())
+    shopify = FakeShopify()
+    shopify.scopes = []
+
+    assert serve_orders(shopify, erpnext) == os.EX_OK
+
+    assert erpnext.requests == []
+
+
+def test_missing_custom_field_refuses_naming_doctype_and_field(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    erpnext.fields["Payment Entry"].remove(CONNECTOR_KEY_FIELD)
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert f"field {CONNECTOR_KEY_FIELD} on Payment Entry" in err
+    assert runs == []
+
+
+@pytest.mark.parametrize("account", ["VAT DE - EX", "Shipping Income - EX"])
+def test_missing_account_refuses_naming_it(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+    account: str,
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    del erpnext.records["Account"][account]
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    assert f"Account '{account}' does not exist in ERPNext" in capsys.readouterr().err
+    assert runs == []
+
+
+def test_token_without_read_customers_refuses_naming_the_scope(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    shopify.scopes = ["read_locations", "read_orders"]
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert "read_customers" in err
+    assert "placeholder" not in err
+    assert runs == []
+
+
+def test_redacted_customer_fields_refuse_naming_protected_customer_data(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    shopify.errors = [
+        {
+            "message": "This app is not approved to access the Customer object.",
+            "extensions": {"code": "ACCESS_DENIED"},
+            "path": ["orders", "nodes", 0, "customer"],
+        }
+    ]
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    assert "protected customer data" in capsys.readouterr().err
+    assert runs == []
+
+
+def test_guest_order_is_not_a_redaction(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+
+    assert shopify.order["customer"] is None
+    assert serve_orders(shopify, erpnext) == os.EX_OK
+    assert len(runs) == 1
+
+
+def test_upstream_failure_at_the_order_setup_check_exits_unavailable(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, _erpnext, runs = orders_setup
+    # Not retried, so the test does not wait out the retry backoff.
+    missing = httpx.MockTransport(lambda request: httpx.Response(404))
+
+    result = serve(
+        threading.Event(),
+        shopify_transport=httpx.MockTransport(shopify),
+        erpnext_transport=missing,
+    )
+
+    assert result == os.EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "404" in err
     assert "placeholder" not in err
     assert runs == []
 
