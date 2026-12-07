@@ -13,7 +13,7 @@ Requirements for all phases are in `docs/requirements.md` (R1–R40). Each phase
 - `./run format` — auto-format with ruff
 - `./run typecheck` — ty
 - `./run test` — pytest (extra arguments go to pytest)
-- `./run check-fixtures` — reject real shop hosts, `Authorization` header values and deny-listed strings
+- `./run check-fixtures` — reject real shop hosts, `Authorization` header values, email addresses outside `example.com` and `example.org`, and deny-listed strings
 - `./run build-image` — build the container image locally
 - `./run ci-check` — everything CI runs
 
@@ -30,5 +30,5 @@ Requirements for all phases are in `docs/requirements.md` (R1–R40). Each phase
 
 - Python 3.11, `src/` layout, strict typing with ty.
 - This repo is public. Never write real hostnames, domains, IP addresses, internal URLs or account names into it, including tests and examples. Use placeholders such as `example.myshopify.com` and `erpnext.example.com`.
-- Test fixtures are synthetic or scrubbed: placeholder hosts, no auth headers, no customer or address fields, only item codes and quantities. `./run check-fixtures` enforces part of this in CI.
+- Test fixtures are synthetic or scrubbed: placeholder hosts, no auth headers, and customer and address fields only synthetic (invented names, `example.com` or `example.org` email addresses). `./run check-fixtures` enforces part of this in CI.
 - Tests of the API's authentication send `Authorization` headers carrying placeholder tokens (`test-...`). They name the header through an `AUTH_HEADER` constant, which `./run check-fixtures` does not match; never put a real token in one.

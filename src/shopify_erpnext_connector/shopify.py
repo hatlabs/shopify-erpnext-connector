@@ -69,6 +69,29 @@ query Location($id: ID!) {
   location(id: $id) { id isActive }
 }
 """
+_ACCESS_SCOPES = """\
+query AccessScopes {
+  currentAppInstallation { accessScopes { handle } }
+}
+"""
+# The customer fields order intake reads: name, email and addresses are
+# protected customer data, withheld unless the app is approved for them.
+_ORDER_CUSTOMER = """\
+query OrderCustomer {
+  orders(first: 1, reverse: true) {
+    nodes {
+      id
+      email
+      customer { id firstName lastName email }
+      billingAddress { name address1 }
+      shippingAddress { name address1 }
+    }
+  }
+}
+"""
+# Write access implies read access, so either scope of a pair lets the app read.
+_ORDER_SCOPES = frozenset({"read_orders", "write_orders"})
+_CUSTOMER_SCOPES = frozenset({"read_customers", "write_customers"})
 # The user error `field` path of an entry: ["input", "quantities", "<index>", ...].
 _QUANTITIES_FIELD = ("input", "quantities")
 
@@ -122,6 +145,26 @@ class UserError:
     message: str
 
 
+@dataclass(frozen=True)
+class FieldError:
+    """A top-level GraphQL error: its code and the path of the field it names."""
+
+    code: str
+    path: tuple[str | int, ...]
+
+
+@dataclass(frozen=True)
+class PartialResult:
+    """Query data with the fields Shopify withheld from the app.
+
+    A withheld field is null in `data` and named by an ACCESS_DENIED error,
+    which tells it apart from a field that is null because it is empty.
+    """
+
+    data: dict[str, object]
+    access_denied: tuple[FieldError, ...]
+
+
 class ShopifyError(Exception):
     """A Shopify request failed or returned something unexpected."""
 
@@ -150,6 +193,10 @@ class ShopifyCredentialsError(ShopifyError):
 
 class LocationError(ShopifyError):
     """The pinned location cannot be used: missing, inactive or not readable."""
+
+
+class OrderAccessError(ShopifyError):
+    """The app cannot read orders with their customer data."""
 
 
 class ShopifyUserError(ShopifyError):
@@ -215,14 +262,40 @@ class ShopifyClient:
         A 401 with a fetched token fetches a new one and sends the request
         once more: Shopify applies nothing it refuses as unauthorized.
         """
+        return self._execute_with_fresh_token(
+            query, variables, idempotent=idempotent, partial=False
+        ).data
+
+    def execute_partial(
+        self, query: str, variables: Mapping[str, object] | None = None
+    ) -> PartialResult:
+        """Run an idempotent query whose fields Shopify may withhold.
+
+        ACCESS_DENIED errors beside data are returned, not raised; any other
+        error raises as in `execute`.
+        """
+        return self._execute_with_fresh_token(
+            query, variables, idempotent=True, partial=True
+        )
+
+    def _execute_with_fresh_token(
+        self,
+        query: str,
+        variables: Mapping[str, object] | None,
+        *,
+        idempotent: bool,
+        partial: bool,
+    ) -> PartialResult:
         try:
-            return self._execute(query, variables, idempotent=idempotent)
+            return self._execute(
+                query, variables, idempotent=idempotent, partial=partial
+            )
         except ShopifyHTTPError as error:
             if error.status != HTTPStatus.UNAUTHORIZED or self._fetched_token is None:
                 raise
         _log.warning("Shopify rejected the fetched access token, fetching a new one")
         self._fetched_token = None
-        return self._execute(query, variables, idempotent=idempotent)
+        return self._execute(query, variables, idempotent=idempotent, partial=partial)
 
     def _execute(
         self,
@@ -230,7 +303,8 @@ class ShopifyClient:
         variables: Mapping[str, object] | None,
         *,
         idempotent: bool,
-    ) -> dict[str, object]:
+        partial: bool,
+    ) -> PartialResult:
         request = self._http.build_request(
             "POST",
             GRAPHQL_PATH,
@@ -244,12 +318,15 @@ class ShopifyClient:
             self._wait_for_budget()
             body = self._send(request, where, idempotent=idempotent)
             self._throttle = _throttle_status(body)
-            codes = _error_codes(body)
-            if codes is None:
-                data = body.get("data")
+            errors = _graphql_errors(body)
+            data = body.get("data")
+            if not errors:
                 if not isinstance(data, dict):
                     raise ShopifyError(f"{where}: unexpected response")
-                return data
+                return PartialResult(data, ())
+            codes = tuple(e.code for e in errors)
+            if partial and isinstance(data, dict) and set(codes) == {ACCESS_DENIED}:
+                return PartialResult(data, errors)
             if codes != (THROTTLED,) or attempt == MAX_THROTTLE_RETRIES:
                 raise ShopifyGraphQLError(f"{where}: {', '.join(codes)}", codes)
             delay = (
@@ -292,6 +369,57 @@ class ShopifyClient:
             raise ShopifyError(f"{where}: unexpected response")
         if not location["isActive"]:
             raise LocationError(f"{where} is not active")
+
+    def check_order_access(self) -> None:
+        """Raise `OrderAccessError` unless orders can be read with their customers.
+
+        Only the newest order is read: a shop without orders has nothing to
+        withhold yet, and passes.
+        """
+        shop = f"shop {self._shop_domain}"
+        try:
+            handles = _scope_handles(self.execute(_ACCESS_SCOPES, idempotent=True))
+            missing = [
+                scope
+                for scope, accepted in (
+                    ("read_orders", _ORDER_SCOPES),
+                    ("read_customers", _CUSTOMER_SCOPES),
+                )
+                if not accepted & handles
+            ]
+            if missing:
+                scopes = " and ".join(missing)
+                noun = "scope" if len(missing) == 1 else "scopes"
+                raise OrderAccessError(
+                    f"the Shopify access token for {shop} lacks the {scopes} {noun}"
+                )
+            result = self._read_newest_order(shop)
+        except ShopifyCredentialsError as error:
+            raise OrderAccessError(str(error)) from None
+        except ShopifyHTTPError as error:
+            if error.status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+                raise OrderAccessError(
+                    f"Shopify rejected the access token for {shop} ({error.status})"
+                ) from None
+            raise
+        if result.access_denied:
+            raise OrderAccessError(
+                f"Shopify withholds customer fields of orders in {shop}: the app "
+                "needs access to protected customer data (name, email, address)"
+            )
+
+    def _read_newest_order(self, shop: str) -> PartialResult:
+        try:
+            return self.execute_partial(_ORDER_CUSTOMER)
+        except ShopifyGraphQLError as error:
+            # Denying the non-null `orders` field nulls all of `data`, so no
+            # partial result is left to say which fields were withheld.
+            if ACCESS_DENIED in error.codes:
+                raise OrderAccessError(
+                    f"Shopify withholds order or customer data in {shop}: the app "
+                    "needs access to protected customer data (name, email, address)"
+                ) from None
+            raise
 
     def set_quantities(self, batch: InventoryBatch) -> None:
         if not 0 < len(batch.changes) <= BATCH_LIMIT:
@@ -413,18 +541,40 @@ def _json_object(response: httpx.Response, where: str) -> Mapping[str, object]:
     return body
 
 
-def _error_codes(body: Mapping[str, object]) -> tuple[str, ...] | None:
+def _graphql_errors(body: Mapping[str, object]) -> tuple[FieldError, ...]:
     errors = body.get("errors")
     if not errors:
-        return None
+        return ()
     if not isinstance(errors, list):
-        return ("",)
-    codes: list[str] = []
+        return (FieldError("", ()),)
+    result: list[FieldError] = []
     for error in errors:
         extensions = error.get("extensions") if isinstance(error, dict) else None
         code = extensions.get("code") if isinstance(extensions, dict) else None
-        codes.append(code if isinstance(code, str) else "")
-    return tuple(codes)
+        path = error.get("path") if isinstance(error, dict) else None
+        result.append(
+            FieldError(
+                code=code if isinstance(code, str) else "",
+                path=tuple(p for p in path if isinstance(p, str | int))
+                if isinstance(path, list)
+                else (),
+            )
+        )
+    return tuple(result)
+
+
+def _scope_handles(data: Mapping[str, object]) -> set[str]:
+    installation = data.get("currentAppInstallation")
+    scopes = (
+        installation.get("accessScopes") if isinstance(installation, dict) else None
+    )
+    if not isinstance(scopes, list):
+        raise ShopifyError("currentAppInstallation: unexpected response")
+    return {
+        handle
+        for scope in scopes
+        if isinstance(scope, dict) and isinstance(handle := scope.get("handle"), str)
+    }
 
 
 def _throttle_status(body: Mapping[str, object]) -> _Throttle | None:

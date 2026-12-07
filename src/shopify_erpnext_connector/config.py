@@ -21,7 +21,21 @@ DEFAULT_STORE_PATH = "/var/lib/shopify-erpnext-connector/connector.sqlite3"
 DEFAULT_POLL_INTERVAL_SECONDS = 5
 DEFAULT_PUSH_STALE_AFTER_MINUTES = 30
 DEFAULT_API_PORT = 8080
+DEFAULT_ERPNEXT_FIRST_TAG_PREFIX = "erpnext:"
+_SECOND = timedelta(seconds=1)
+_MINUTE = timedelta(minutes=1)
+_HOUR = timedelta(hours=1)
+DEFAULT_SETTLE_SECONDS = 120
+DEFAULT_SHORTFALL_EMAIL_DELAY_HOURS = 24
 _MAX_PORT = 65535
+
+# ISO 3166 alpha-2 codes; Greece is GR here, not the EL of EU VAT numbers.
+EU_MEMBER_STATES = frozenset(
+    (
+        "AT BE BG CY CZ DE DK EE ES FI FR GR HR HU IE "
+        "IT LT LU LV MT NL PL PT RO SE SI SK"
+    ).split()
+)
 
 _SHOP_DOMAIN = re.compile(r"(?:[a-z0-9-]+\.)+myshopify\.com")
 _LOCATION_ID = re.compile(r"gid://shopify/Location/[0-9]+")
@@ -29,9 +43,16 @@ _OPERATOR_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _EMAIL_ADDRESS = re.compile(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+")
 _ERPNEXT_SCHEMES = ("http", "https")
 
+
+class _AnyKeys:
+    """A table whose keys are data, checked by the getter that reads it."""
+
+
+_ANY_KEYS = _AnyKeys()
+
 # Allowed field names: None marks a leaf, a mapping a nested table. Values are
 # type-checked by the getters that read them.
-_Schema = Mapping[str, "_Schema | None"]
+_Schema = Mapping[str, "_Schema | _AnyKeys | None"]
 _SCHEMA: _Schema = {
     "environment": None,
     "operators": None,
@@ -41,6 +62,27 @@ _SCHEMA: _Schema = {
     "email": {"enabled": None, "recipient": None, "sender": None},
     "worker": {"poll_interval_seconds": None, "push_stale_after_minutes": None},
     "api": {"port": None},
+    "orders": {
+        "company": None,
+        "cost_center": None,
+        "customer_group": None,
+        "default_customer": None,
+        "shipping_item": None,
+        "adjustment_item": None,
+        "erpnext_first_tag_prefix": None,
+        "poll_interval_seconds": None,
+        "settle_seconds": None,
+        "shortfall_email_delay_hours": None,
+        "naming_series": {
+            "sales_order": None,
+            "sales_invoice": None,
+            "delivery_note": None,
+            "payment_entry": None,
+        },
+        "accounts": {"debtors": None, "income": None, "shipping_income": None},
+        "vat_accounts": _ANY_KEYS,
+        "payment_accounts": _ANY_KEYS,
+    },
 }
 
 
@@ -175,6 +217,58 @@ class ApiConfig:
 
 
 @dataclass(frozen=True)
+class NamingSeries:
+    """The naming series of each document the connector creates."""
+
+    sales_order: str
+    sales_invoice: str
+    delivery_note: str
+    payment_entry: str
+
+
+@dataclass(frozen=True)
+class OrdersConfig:
+    """Booking Shopify orders in ERPNext: masters, accounts and tunables.
+
+    `vat_accounts` maps every EU member state (ISO 3166 alpha-2) to the VAT
+    account of sales to it; `payment_accounts` maps a Shopify gateway name
+    to the account its payments go to. `poll_interval` None polls every pass.
+    """
+
+    company: str
+    cost_center: str
+    customer_group: str
+    default_customer: str
+    naming_series: NamingSeries
+    debtors_account: str
+    income_account: str
+    shipping_income_account: str
+    vat_accounts: Mapping[str, str]
+    payment_accounts: Mapping[str, str]
+    shipping_item: str
+    adjustment_item: str
+    erpnext_first_tag_prefix: str
+    poll_interval: timedelta | None
+    settle_time: timedelta
+    shortfall_email_delay: timedelta
+
+    @property
+    def accounts(self) -> tuple[str, ...]:
+        """Every configured account, each once."""
+        return tuple(
+            dict.fromkeys(
+                [
+                    self.debtors_account,
+                    self.income_account,
+                    self.shipping_income_account,
+                    *self.vat_accounts.values(),
+                    *self.payment_accounts.values(),
+                ]
+            )
+        )
+
+
+@dataclass(frozen=True)
 class Config:
     environment: Environment
     shop_domain: str
@@ -186,6 +280,8 @@ class Config:
     api: ApiConfig
     store_path: Path
     secrets: Secrets
+    # None runs inventory sync only, without any order checks.
+    orders: OrdersConfig | None
 
 
 def load_config(config_path: Path, secrets_dir: Path) -> Config:
@@ -247,15 +343,19 @@ def load_config(config_path: Path, secrets_dir: Path) -> Config:
             sender=document.email_address("email.sender"),
         ),
         worker=WorkerConfig(
-            poll_interval=timedelta(
-                seconds=document.positive_number(
+            poll_interval=document.duration(
+                "worker.poll_interval_seconds",
+                document.positive_number(
                     "worker.poll_interval_seconds", DEFAULT_POLL_INTERVAL_SECONDS
-                )
+                ),
+                _SECOND,
             ),
-            push_stale_after=timedelta(
-                minutes=document.positive_integer(
+            push_stale_after=document.duration(
+                "worker.push_stale_after_minutes",
+                document.positive_integer(
                     "worker.push_stale_after_minutes", DEFAULT_PUSH_STALE_AFTER_MINUTES
-                )
+                ),
+                _MINUTE,
             ),
         ),
         api=ApiConfig(port=document.port("api.port", DEFAULT_API_PORT)),
@@ -265,6 +365,69 @@ def load_config(config_path: Path, secrets_dir: Path) -> Config:
             else DEFAULT_STORE_PATH
         ),
         secrets=Secrets.read(secrets_dir, document.operators()),
+        orders=_orders(document) if document.has("orders") else None,
+    )
+
+
+def _orders(document: "_Document") -> OrdersConfig:
+    vat_accounts = document.string_map("orders.vat_accounts")
+    for country in vat_accounts:
+        if country not in EU_MEMBER_STATES:
+            raise document.error(
+                f"'orders.vat_accounts.{country}' is not an EU member state "
+                "(ISO 3166 alpha-2, Greece as GR)"
+            )
+    missing = sorted(EU_MEMBER_STATES - vat_accounts.keys())
+    if missing:
+        raise document.error(
+            "'orders.vat_accounts' has no account for EU member states "
+            + ", ".join(missing)
+        )
+    return OrdersConfig(
+        company=document.string("orders.company"),
+        cost_center=document.string("orders.cost_center"),
+        customer_group=document.string("orders.customer_group"),
+        default_customer=document.string("orders.default_customer"),
+        naming_series=NamingSeries(
+            sales_order=document.string("orders.naming_series.sales_order"),
+            sales_invoice=document.string("orders.naming_series.sales_invoice"),
+            delivery_note=document.string("orders.naming_series.delivery_note"),
+            payment_entry=document.string("orders.naming_series.payment_entry"),
+        ),
+        debtors_account=document.string("orders.accounts.debtors"),
+        income_account=document.string("orders.accounts.income"),
+        shipping_income_account=document.string("orders.accounts.shipping_income"),
+        vat_accounts=vat_accounts,
+        payment_accounts=document.string_map("orders.payment_accounts"),
+        shipping_item=document.string("orders.shipping_item"),
+        adjustment_item=document.string("orders.adjustment_item"),
+        erpnext_first_tag_prefix=(
+            document.string("orders.erpnext_first_tag_prefix")
+            if document.has("orders.erpnext_first_tag_prefix")
+            else DEFAULT_ERPNEXT_FIRST_TAG_PREFIX
+        ),
+        poll_interval=(
+            document.duration(
+                "orders.poll_interval_seconds",
+                document.positive_number("orders.poll_interval_seconds", 0),
+                _SECOND,
+            )
+            if document.has("orders.poll_interval_seconds")
+            else None
+        ),
+        settle_time=document.duration(
+            "orders.settle_seconds",
+            document.positive_number("orders.settle_seconds", DEFAULT_SETTLE_SECONDS),
+            _SECOND,
+        ),
+        shortfall_email_delay=document.duration(
+            "orders.shortfall_email_delay_hours",
+            document.positive_number(
+                "orders.shortfall_email_delay_hours",
+                DEFAULT_SHORTFALL_EMAIL_DELAY_HOURS,
+            ),
+            _HOUR,
+        ),
     )
 
 
@@ -284,9 +447,11 @@ class _Document:
             if key not in schema:
                 raise self.error(f"unknown field '{dotted}'")
             expected = schema[key]
-            if expected is not None:
-                if not isinstance(value, Mapping):
-                    raise self.error(f"'{dotted}' must be a table")
+            if expected is None:
+                continue
+            if not isinstance(value, Mapping):
+                raise self.error(f"'{dotted}' must be a table")
+            if not isinstance(expected, _AnyKeys):
                 self.reject_unknown_fields(value, expected, prefix=dotted + ".")
 
     def value(self, dotted: str) -> object:
@@ -317,6 +482,12 @@ class _Document:
             raise self.error(f"'{dotted}' must be a positive number")
         return value
 
+    def duration(self, dotted: str, amount: float, unit: timedelta) -> timedelta:
+        try:
+            return amount * unit
+        except OverflowError:
+            raise self.error(f"'{dotted}' is too large") from None
+
     def positive_integer(self, dotted: str, default: int) -> int:
         if not self.has(dotted):
             return default
@@ -338,6 +509,18 @@ class _Document:
         if not isinstance(value, str) or not value:
             raise self.error(f"'{dotted}' must be a non-empty string")
         return value
+
+    def string_map(self, dotted: str) -> dict[str, str]:
+        """A table of non-empty strings; its keys are data, not field names."""
+        table = self.value(dotted)
+        if not isinstance(table, Mapping):
+            raise self.error(f"'{dotted}' must be a table")
+        result: dict[str, str] = {}
+        for key, value in table.items():
+            if not isinstance(value, str) or not value:
+                raise self.error(f"'{dotted}.{key}' must be a non-empty string")
+            result[str(key)] = value
+        return result
 
     def boolean(self, dotted: str) -> bool:
         value = self.value(dotted)
