@@ -371,10 +371,15 @@ class FakeErpNext:
             if "modified" in fields:
                 return self._answer("Bin poll", self._bin_changes(filters))
             codes = _filter_values(filters, "item_code")
+            booked = self._booked_reservations()
             return self._answer(
                 "Bin",
                 [
-                    {"item_code": c, **{k: v for k, v in b.items() if k != "modified"}}
+                    {
+                        "item_code": c,
+                        **{k: v for k, v in b.items() if k != "modified"},
+                        "reserved_qty": float(b["reserved_qty"]) + booked.get(c, 0),
+                    }
                     for c, b in self.bins.items()
                     if c in codes
                 ],
@@ -401,6 +406,18 @@ class FakeErpNext:
             filters = json.loads(request.url.params["filters"])
             return not any(f[:2] == ["shopify_order_id", "in"] for f in filters)
         return True
+
+    def _booked_reservations(self) -> dict[str, float]:
+        """What the Sales Orders booked through `documents` reserve, as
+        ERPNext adds to a Bin's reserved quantity on submit. Lines added by
+        hand stand for older orders, already counted in `set_bin`."""
+        reserved: dict[str, float] = {}
+        for line in self.documents.sales_order_lines():
+            if line["warehouse"] == WAREHOUSE:
+                code = str(line["item_code"])
+                qty = float(str(line["stock_qty"])) - float(str(line["delivered_qty"]))
+                reserved[code] = reserved.get(code, 0) + qty
+        return reserved
 
     def _bin_changes(self, filters: list[list[object]]) -> list[dict[str, object]]:
         since = next((str(f[2]) for f in filters if f[0] == "modified"), "")
@@ -2303,6 +2320,7 @@ def test_a_booked_order_stops_its_unmirrored_subtraction(tmp_path: Path) -> None
 
     world.worker.run_pass(NOW)
     assert decision(world, 1).explanation["unmirrored"] == 1
+    assert world.shopify.available(1) == 4
     assert world.erpnext.documents.of("Sales Order") == []
 
     world.worker.request_pass(full=True)
@@ -2311,6 +2329,8 @@ def test_a_booked_order_stops_its_unmirrored_subtraction(tmp_path: Path) -> None
     (sales_order,) = world.erpnext.documents.submitted("Sales Order")
     assert sales_order["shopify_order_id"] == order_id(1)
     assert decision(world, 1).explanation["unmirrored"] == 0
+    # The Sales Order's reservation now holds the sold unit back.
+    assert world.shopify.available(1) == 4
     world.store.close()
 
 
