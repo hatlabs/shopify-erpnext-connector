@@ -33,6 +33,12 @@ class ProblemKind(StrEnum):
     UNMIRRORED_ORDER = "unmirrored_order"
     OVERSELL = "oversell"
     STALE_PUSH = "stale_push"
+    ORDER_ACCESS = "order_access"
+    ERPNEXT_FIRST_ORDER = "erpnext_first_order"
+    ORDER_UNREADABLE = "order_unreadable"
+    # Notices: opened once for new order events, resolved once emailed.
+    PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
+    MANUAL_ORDER_EVENT = "manual_order_event"
 
 
 @dataclass(frozen=True)
@@ -117,8 +123,7 @@ def record_check(
     if len(found_subjects) != len(found):
         raise ValueError(f"record_check({kind}): a subject is listed twice")
     with transaction(connection):
-        for problem in found:
-            _record_found(connection, problem, timestamp)
+        record_found(connection, found, now)
         for stored in _open_of_kind(connection, kind):
             if stored.subject in found_subjects:
                 continue
@@ -129,6 +134,19 @@ def record_check(
                 "WHERE kind = ? AND subject = ?",
                 (timestamp, kind, stored.subject),
             )
+
+
+def record_found(
+    connection: sqlite3.Connection, found: Sequence[Problem], now: datetime
+) -> None:
+    """Open or update the found problems inside the caller's transaction.
+
+    Resolves nothing: for a check that reports new findings in the same
+    transaction as the change that caused them.
+    """
+    timestamp = utc_timestamp(now)
+    for problem in found:
+        _record_found(connection, problem, timestamp)
 
 
 def get_problem(

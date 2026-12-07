@@ -35,6 +35,12 @@ it names, and a requested full pass, skip their retry waits: the operator
 asked for this attempt. Their failure counts stay, so requests made during an
 outage do not shorten the waits after it.
 
+With an `[orders]` section and orders not turned off, each pass then reads
+Shopify's changed orders into the event ledger, at most once per the order
+poll interval. A failed order read is logged and retried at the next
+interval; it does not end the inventory part of the pass, which has already
+run. A full pass also purges raw order payloads past their retention.
+
 Between passes the loop backs up the store once a day; a failed backup is
 retried after `BACKUP_RETRY_INTERVAL`, not on every iteration. The last
 backup's time comes from the backup files, so it survives a restart.
@@ -74,6 +80,7 @@ from shopify_erpnext_connector.decisions import (
     save_decisions,
 )
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
+from shopify_erpnext_connector.intake import poll_orders
 from shopify_erpnext_connector.notify import send_pending
 from shopify_erpnext_connector.orders import (
     UNMIRRORED_GRACE,
@@ -103,7 +110,13 @@ from shopify_erpnext_connector.push import (
     stale_pushes,
 )
 from shopify_erpnext_connector.shopify import ShopifyClient, ShopifyError
-from shopify_erpnext_connector.store import dry_run, purge_push_history
+from shopify_erpnext_connector.store import (
+    OrderMode,
+    dry_run,
+    order_settings,
+    purge_order_payloads,
+    purge_push_history,
+)
 
 FULL_PASS_INTERVAL = timedelta(hours=1)
 # The longest wait before a failed item or full pass is retried.
@@ -265,6 +278,7 @@ class Worker:
         self._computing: list[str] = []
         self._held_since: dict[str, datetime] = {}
         self._last_email_check_at: datetime | None = None
+        self._last_order_poll_at: datetime | None = None
         self._backup_directory = backup_directory(config.store_path)
         self._last_backup_at = last_backup_at(self._backup_directory)
         self._backup_failed_at: datetime | None = None
@@ -426,6 +440,7 @@ class Worker:
                 self._last_pass_at = now
                 self._last_pass_full = full
                 result = PassResult.COMPLETED
+        self._poll_orders(now)
         if not dry:
             found = stale_pushes(
                 connection,
@@ -455,6 +470,7 @@ class Worker:
             result = refresh_bindings(connection, self._shopify, self._erpnext, now)
             self._record_binding_problems(result.unbound, now)
             purge_push_history(connection, now)
+            purge_order_payloads(connection, now)
         bindings = load_bindings(connection)
         by_item = {b.item_code: b for b in bindings}
         if full:
@@ -498,6 +514,30 @@ class Worker:
             self._forget_backoff(computed_items)
             return
         self._push(computed, bindings, now)
+
+    def _poll_orders(self, now: datetime) -> None:
+        orders = self._config.orders
+        if orders is None:
+            return
+        settings = order_settings(self._connection)
+        if settings.mode is OrderMode.OFF:
+            return
+        last = self._last_order_poll_at
+        interval = orders.poll_interval
+        if interval is not None and last is not None and now - last < interval:
+            return
+        self._last_order_poll_at = now
+        try:
+            poll_orders(
+                self._connection,
+                self._shopify,
+                self._erpnext,
+                self._config,
+                settings,
+                now,
+            )
+        except (ShopifyError, ErpNextError) as error:
+            _log.warning("order intake ended early: %s", error)
 
     def _due(self, item_code: str, now: datetime) -> bool:
         backoff = self._backoff.get(item_code)

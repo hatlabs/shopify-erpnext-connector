@@ -12,6 +12,7 @@ from shopify_erpnext_connector.config import Config, Environment
 from shopify_erpnext_connector.erpnext import MAX_ATTEMPTS, ErpNextClient
 from shopify_erpnext_connector.notify import (
     EMAIL_RETRY_INTERVAL,
+    KIND_TEXTS,
     MAKE_METHOD,
     MAX_EMAIL_ATTEMPTS,
     render_body,
@@ -502,3 +503,7 @@ def test_queued_email_is_rechecked_each_pass_without_resending(
     )
 
     assert not is_pending(store)
+
+
+def test_every_problem_kind_has_email_texts() -> None:
+    assert set(KIND_TEXTS) == set(ProblemKind)

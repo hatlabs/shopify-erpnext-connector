@@ -12,7 +12,15 @@ from pathlib import Path
 
 import httpx
 import pytest
-from helpers import ERPNEXT_URL, LOCATION_ID, SHOP_DOMAIN, WAREHOUSE, make_config
+from helpers import (
+    ERPNEXT_URL,
+    LOCATION_ID,
+    SHOP_DOMAIN,
+    WAREHOUSE,
+    make_config,
+    make_orders_config,
+)
+from order_fixtures import FakeOrderShop, order_node
 
 from shopify_erpnext_connector import worker as worker_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
@@ -26,6 +34,7 @@ from shopify_erpnext_connector.decisions import (
     load_decision,
 )
 from shopify_erpnext_connector.erpnext import ErpNextClient
+from shopify_erpnext_connector.intake import order_events, stored_order
 from shopify_erpnext_connector.notify import MAKE_METHOD
 from shopify_erpnext_connector.orders import UNMIRRORED_GRACE
 from shopify_erpnext_connector.poller import dirty_items
@@ -37,9 +46,13 @@ from shopify_erpnext_connector.problems import (
 )
 from shopify_erpnext_connector.shopify import CHANGE_FROM_QUANTITY_STALE, ShopifyClient
 from shopify_erpnext_connector.store import (
+    ORDER_PAYLOAD_RETENTION,
     PUSH_HISTORY_RETENTION,
+    OrderMode,
     open_store,
     set_dry_run,
+    set_order_mode,
+    transaction,
     utc_timestamp,
 )
 from shopify_erpnext_connector.worker import (
@@ -105,6 +118,7 @@ class FakeShopify:
         self.mutations: list[list[SentEntry]] = []
         self.variant_reads = 0
         self.order_reads = 0
+        self.order_shop = FakeOrderShop()
 
     def add_variant(
         self, n: int, sku: str, available: int | None = 0, policy: str = "DENY"
@@ -151,6 +165,8 @@ class FakeShopify:
         body = json.loads(request.content)
         query = body["query"]
         variables = body["variables"]
+        if FakeOrderShop.handles(query):
+            return self.order_shop(request)
         if "inventorySetQuantities" in query:
             if self.mutations_down:
                 raise httpx.ReadTimeout("synthetic timeout", request=request)
@@ -2142,3 +2158,90 @@ def test_the_loop_backs_up_the_store_between_passes(world: World) -> None:
         ).fetchall()
     assert pushed == [(3,)]
     assert worker.last_backup_at == NOW
+
+
+# Order intake
+
+
+def orders_world(
+    tmp_path: Path, mode: OrderMode = OrderMode.ON, **orders: object
+) -> World:
+    config = replace(make_config(), orders=replace(make_orders_config(), **orders))
+    world = World(tmp_path / "connector.sqlite3", config)
+    with transaction(world.store):
+        set_order_mode(world.store, mode, NOW - timedelta(hours=1))
+    return world
+
+
+def test_without_an_orders_section_no_orders_are_read(world: World) -> None:
+    world.bind(1, actual=3)
+
+    world.worker.run_pass(NOW)
+
+    assert world.shopify.order_shop.searches == []
+
+
+def test_orders_turned_off_are_not_read(tmp_path: Path) -> None:
+    world = orders_world(tmp_path, OrderMode.OFF)
+
+    world.worker.run_pass(NOW)
+
+    assert world.shopify.order_shop.searches == []
+    world.store.close()
+
+
+def test_a_pass_reads_changed_orders_into_the_ledger(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(order_node(1001, created_at=NOW - SECOND))
+
+    world.worker.run_pass(NOW)
+
+    assert stored_order(world.store, "1001") is not None
+    assert len(order_events(world.store, "1001")) == 1
+    assert world.shopify.available(1) == 3
+    world.store.close()
+
+
+def test_an_order_intake_failure_leaves_inventory_sync_running(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.down = True
+
+    ticket = world.worker.request_pass()
+    world.worker.run_pass(NOW)
+
+    assert world.worker.wait_for_pass(ticket, 0) is PassResult.COMPLETED
+    assert world.shopify.available(1) == 3
+    world.store.close()
+
+
+def test_orders_are_read_at_their_poll_interval(tmp_path: Path) -> None:
+    interval = 6 * POLL
+    world = orders_world(tmp_path, poll_interval=interval)
+
+    for i in range(7):
+        world.worker.run_pass(NOW + i * POLL)
+
+    assert len(world.shopify.order_shop.searches) == 2
+    world.store.close()
+
+
+def test_a_full_pass_purges_old_order_payloads_and_keeps_the_ledger(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.shopify.order_shop.add(order_node(1001, created_at=NOW - SECOND))
+    world.worker.run_pass(NOW)
+
+    later = NOW + ORDER_PAYLOAD_RETENTION + SECOND
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(later)
+
+    count = "SELECT count(*) FROM {}"
+    assert world.store.execute(count.format("order_payloads")).fetchone() == (0,)
+    assert world.store.execute(count.format("order_events")).fetchone() == (1,)
+    assert world.store.execute(count.format("order_records")).fetchone() == (1,)
+    world.store.close()
