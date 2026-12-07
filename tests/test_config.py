@@ -825,6 +825,31 @@ def test_order_durations_must_be_positive_numbers(
         load_config(config_path, secrets_dir)
 
 
+@pytest.mark.parametrize(
+    "field", ["poll_interval_seconds", "settle_seconds", "shortfall_email_delay_hours"]
+)
+def test_order_duration_beyond_timedelta_is_a_config_error(
+    config_path: Path, secrets_dir: Path, field: str
+) -> None:
+    config_path.write_text(with_orders("[orders]\n", f"[orders]\n{field} = 1e100\n"))
+
+    with pytest.raises(ConfigError, match=f"'orders.{field}' is too large"):
+        load_config(config_path, secrets_dir)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("poll_interval_seconds", "1e100"), ("push_stale_after_minutes", str(10**30))],
+)
+def test_worker_duration_beyond_timedelta_is_a_config_error(
+    config_path: Path, secrets_dir: Path, field: str, value: str
+) -> None:
+    config_path.write_text(config_path.read_text() + f"\n[worker]\n{field} = {value}\n")
+
+    with pytest.raises(ConfigError, match=f"'worker.{field}' is too large"):
+        load_config(config_path, secrets_dir)
+
+
 def test_tag_prefix_must_be_a_non_empty_string(
     config_path: Path, secrets_dir: Path
 ) -> None:

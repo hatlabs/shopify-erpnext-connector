@@ -22,6 +22,9 @@ DEFAULT_POLL_INTERVAL_SECONDS = 5
 DEFAULT_PUSH_STALE_AFTER_MINUTES = 30
 DEFAULT_API_PORT = 8080
 DEFAULT_ERPNEXT_FIRST_TAG_PREFIX = "erpnext:"
+_SECOND = timedelta(seconds=1)
+_MINUTE = timedelta(minutes=1)
+_HOUR = timedelta(hours=1)
 DEFAULT_SETTLE_SECONDS = 120
 DEFAULT_SHORTFALL_EMAIL_DELAY_HOURS = 24
 _MAX_PORT = 65535
@@ -340,15 +343,19 @@ def load_config(config_path: Path, secrets_dir: Path) -> Config:
             sender=document.email_address("email.sender"),
         ),
         worker=WorkerConfig(
-            poll_interval=timedelta(
-                seconds=document.positive_number(
+            poll_interval=document.duration(
+                "worker.poll_interval_seconds",
+                document.positive_number(
                     "worker.poll_interval_seconds", DEFAULT_POLL_INTERVAL_SECONDS
-                )
+                ),
+                _SECOND,
             ),
-            push_stale_after=timedelta(
-                minutes=document.positive_integer(
+            push_stale_after=document.duration(
+                "worker.push_stale_after_minutes",
+                document.positive_integer(
                     "worker.push_stale_after_minutes", DEFAULT_PUSH_STALE_AFTER_MINUTES
-                )
+                ),
+                _MINUTE,
             ),
         ),
         api=ApiConfig(port=document.port("api.port", DEFAULT_API_PORT)),
@@ -400,22 +407,26 @@ def _orders(document: "_Document") -> OrdersConfig:
             else DEFAULT_ERPNEXT_FIRST_TAG_PREFIX
         ),
         poll_interval=(
-            timedelta(
-                seconds=document.positive_number("orders.poll_interval_seconds", 0)
+            document.duration(
+                "orders.poll_interval_seconds",
+                document.positive_number("orders.poll_interval_seconds", 0),
+                _SECOND,
             )
             if document.has("orders.poll_interval_seconds")
             else None
         ),
-        settle_time=timedelta(
-            seconds=document.positive_number(
-                "orders.settle_seconds", DEFAULT_SETTLE_SECONDS
-            )
+        settle_time=document.duration(
+            "orders.settle_seconds",
+            document.positive_number("orders.settle_seconds", DEFAULT_SETTLE_SECONDS),
+            _SECOND,
         ),
-        shortfall_email_delay=timedelta(
-            hours=document.positive_number(
+        shortfall_email_delay=document.duration(
+            "orders.shortfall_email_delay_hours",
+            document.positive_number(
                 "orders.shortfall_email_delay_hours",
                 DEFAULT_SHORTFALL_EMAIL_DELAY_HOURS,
-            )
+            ),
+            _HOUR,
         ),
     )
 
@@ -470,6 +481,12 @@ class _Document:
         if not is_number(value) or value <= 0:
             raise self.error(f"'{dotted}' must be a positive number")
         return value
+
+    def duration(self, dotted: str, amount: float, unit: timedelta) -> timedelta:
+        try:
+            return amount * unit
+        except OverflowError:
+            raise self.error(f"'{dotted}' is too large") from None
 
     def positive_integer(self, dotted: str, default: int) -> int:
         if not self.has(dotted):
