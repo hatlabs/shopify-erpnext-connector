@@ -824,3 +824,25 @@ def test_no_fault_sequence_creates_two_documents_for_one_key(
 
     assert len(erpnext.keyed()) == 1
     assert [d["docstatus"] for d in erpnext.keyed()] == [1]
+
+
+CLOSE_METHOD = "erpnext.selling.doctype.sales_order.sales_order.update_status"
+
+
+def test_close_sales_order_calls_update_status_with_the_name_in_the_body() -> None:
+    recorder = Recorder(httpx.Response(200, json={"message": None}))
+
+    make_client(recorder).close_sales_order("SO-0001")
+
+    (request,) = recorder.requests
+    assert request.method == "POST"
+    assert request.url.path == f"/api/method/{CLOSE_METHOD}"
+    assert json.loads(request.content) == {"status": "Closed", "name": "SO-0001"}
+
+
+def test_close_sales_order_is_not_retried_after_a_server_error() -> None:
+    recorder = Recorder(httpx.Response(500, json=SERVER_ERROR_BODY))
+
+    with pytest.raises(ErpNextHTTPError):
+        make_client(recorder).close_sales_order("SO-0001")
+    assert len(recorder.requests) == 1

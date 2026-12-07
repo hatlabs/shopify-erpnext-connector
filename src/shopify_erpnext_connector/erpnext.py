@@ -1,10 +1,14 @@
-"""ERPNext REST client: resource lists, single documents and whitelisted methods.
+"""ERPNext REST client: resource lists, single documents, whitelisted methods
+and documents written at most once by connector key.
 
 Reads are retried on network errors and 5xx up to a bound. Method calls write,
 and ERPNext can commit a write before answering 500, so they are retried only
-when the connection was never made. Logs and errors carry method, host, path
-and status only: no headers, query strings or bodies. Redirects are never
-followed, whatever the injected client's policy: a 3xx raises its status.
+when the connection was never made. Keyed inserts and submits are retried
+after an unknown outcome only once a lookup by key shows nothing was written.
+Logs and errors carry method, host, path and status only: no headers, query
+strings or bodies; Frappe's error texts travel in `ErpNextHTTPError.detail`.
+Redirects are never followed, whatever the injected client's policy: a 3xx
+raises its status.
 """
 
 import json
@@ -29,6 +33,10 @@ CONNECTOR_KEY_FIELD = "connector_key"
 _DRAFT = 0
 _SUBMITTED = 1
 _CANCELLED = 2
+
+_UPDATE_SALES_ORDER_STATUS = (
+    "erpnext.selling.doctype.sales_order.sales_order.update_status"
+)
 
 _log = logging.getLogger(__name__)
 
@@ -246,6 +254,14 @@ class ErpNextClient:
             _log.warning("%s submit not committed, retrying", doctype)
             self._sleep(backoff_seconds(attempt))
         raise AssertionError("unreachable: the last attempt returns or raises")
+
+    def close_sales_order(self, name: str) -> None:
+        """Close the Sales Order, releasing its undelivered reservations.
+
+        Like any method call, not retried after an unknown outcome; the
+        caller re-reads the order's status before trying again.
+        """
+        self.call_method(_UPDATE_SALES_ORDER_STATUS, {"status": "Closed", "name": name})
 
     def call_method(self, method: str, data: Mapping[str, object]) -> object:
         request = self._build(
