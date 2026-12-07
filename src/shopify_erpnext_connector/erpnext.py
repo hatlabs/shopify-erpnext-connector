@@ -307,19 +307,33 @@ class ErpNextClient:
         done: Callable[[Document], bool],
     ) -> Document:
         """Send a keyed write once; after an unknown outcome, the document a
-        lookup by key finds if `done` accepts it."""
+        lookup by key finds if `done` accepts it.
+
+        A failed lookup leaves the outcome unknown. Two live documents found
+        for the key raise `ErpNextDuplicateKeyError`, the stronger finding.
+        """
         try:
             return self._document(request, doctype)
         except ErpNextError as error:
             if not _ambiguous(error):
                 raise
-            found = self.find_by_key(doctype, key)
+            unknown = ErpNextOutcomeUnknownError(f"{doctype} {action} outcome unknown")
+            try:
+                found = self.find_by_key(doctype, key)
+            except ErpNextDuplicateKeyError:
+                raise
+            except ErpNextError as lookup_error:
+                _log.warning(
+                    "%s %s outcome unknown, lookup failed: %s; left to a later call",
+                    doctype,
+                    action,
+                    type(lookup_error).__name__,
+                )
+                raise unknown from error
             if found is not None and done(found):
                 return found
             _log.warning("%s %s outcome unknown, left to a later call", doctype, action)
-            raise ErpNextOutcomeUnknownError(
-                f"{doctype} {action} outcome unknown"
-            ) from error
+            raise unknown from error
 
     def close_sales_order(self, name: str) -> None:
         """Close the Sales Order, releasing its undelivered reservations.

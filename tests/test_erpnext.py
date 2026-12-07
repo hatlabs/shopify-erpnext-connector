@@ -744,6 +744,42 @@ def test_insert_with_unknown_outcome_not_found_is_left_to_a_later_call(
     assert len(erpnext.keyed()) == 1
 
 
+def test_failed_lookup_after_an_unknown_outcome_keeps_it_unknown(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    erpnext = FakeErpNext()
+    erpnext.insert_faults = [Fault.TIMEOUT]
+
+    def lookup_fails_after_the_insert(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and erpnext.inserts:
+            return httpx.Response(503, json=VALIDATION_BODY)
+        return erpnext(request)
+
+    with pytest.raises(ErpNextOutcomeUnknownError) as excinfo:
+        make_client(lookup_fails_after_the_insert).insert_once(
+            "Sales Order", KEY, ORDER_BODY
+        )
+
+    assert isinstance(excinfo.value.__cause__, ErpNextTransportError)
+    assert "ErpNextHTTPError" in caplog.text
+    assert "Jane Example" not in caplog.text
+    assert erpnext.inserts == 1
+
+
+def test_duplicate_found_by_the_lookup_after_an_unknown_outcome_is_raised() -> None:
+    erpnext = FakeErpNext()
+
+    def commit_twice_then_fail(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            erpnext.inserts += 1
+            erpnext.docs += [DRAFT, {**DRAFT, "name": "SO-0002"}]
+            return httpx.Response(500, json=SERVER_ERROR_BODY)
+        return erpnext(request)
+
+    with pytest.raises(ErpNextDuplicateKeyError):
+        make_client(commit_twice_then_fail).insert_once("Sales Order", KEY, ORDER_BODY)
+
+
 def test_insert_committed_after_its_lookup_is_not_sent_again() -> None:
     erpnext = FakeErpNext()
     erpnext.insert_faults = [Fault.TIMEOUT_THEN_LATE_COMMIT]
