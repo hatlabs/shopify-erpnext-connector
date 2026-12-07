@@ -374,6 +374,17 @@ class ErpNextClient:
         """
         self.call_method(_UPDATE_SALES_ORDER_STATUS, {"status": "Closed", "name": name})
 
+    def delete(self, doctype: str, name: str) -> None:
+        """Delete the document; Frappe refuses to delete a submitted one.
+
+        Not retried after an unknown outcome: the caller looks the document
+        up again before trying.
+        """
+        request = self._build(
+            "DELETE", f"/api/resource/{_segment(doctype)}/{_segment(name)}"
+        )
+        self._send(request, idempotent=False)
+
     def call_method(self, method: str, data: Mapping[str, object]) -> object:
         request = self._build(
             "POST", f"/api/method/{_segment(method)}", json=dict(data)

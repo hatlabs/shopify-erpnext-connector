@@ -1193,3 +1193,21 @@ def test_close_sales_order_is_not_retried_after_a_server_error() -> None:
     with pytest.raises(ErpNextHTTPError):
         make_client(recorder).close_sales_order("SO-0001")
     assert len(recorder.requests) == 1
+
+
+def test_delete_sends_delete_on_the_document() -> None:
+    recorder = Recorder(httpx.Response(202, json={"message": "ok"}))
+
+    make_client(recorder).delete("Delivery Note", "DN-0001")
+
+    (request,) = recorder.requests
+    assert request.method == "DELETE"
+    assert request.url.raw_path == b"/api/resource/Delivery%20Note/DN-0001"
+
+
+def test_delete_is_not_retried_after_a_server_error() -> None:
+    recorder = Recorder(httpx.Response(500, json=SERVER_ERROR_BODY))
+
+    with pytest.raises(ErpNextHTTPError):
+        make_client(recorder).delete("Delivery Note", "DN-0001")
+    assert len(recorder.requests) == 1
