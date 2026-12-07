@@ -12,6 +12,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from erpnext_documents import FakeDocuments
 from helpers import (
     ERPNEXT_URL,
     LOCATION_ID,
@@ -20,7 +21,7 @@ from helpers import (
     make_config,
     make_orders_config,
 )
-from order_fixtures import FakeOrderShop, order_node
+from order_fixtures import FakeOrderShop, agreement, order_node, product_sale
 
 from shopify_erpnext_connector import worker as worker_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
@@ -71,7 +72,9 @@ from shopify_erpnext_connector.worker import (
 
 NOW = datetime(2026, 11, 12, 10, 0, tzinfo=UTC)
 SECOND = timedelta(seconds=1)
+HOUR = timedelta(hours=1)
 STALE_AFTER = make_config().worker.push_stale_after
+SETTLE = make_orders_config().settle_time
 POLL = make_config().worker.poll_interval
 REJECTED_CODE = "INVALID_INVENTORY_ITEM"
 
@@ -282,6 +285,8 @@ class FakeErpNext:
         self.make_calls = 0
         self.failing: set[str] = set()
         self.on_make: Callable[[], None] | None = None
+        self.documents = FakeDocuments()
+        self.time_zone_reads = 0
         self._stamp = 0
 
     def add_item(
@@ -298,6 +303,7 @@ class FakeErpNext:
                 "disabled": disabled,
                 "has_variants": has_variants,
                 "is_stock_item": is_stock_item,
+                "is_sales_item": 1,
             }
         )
 
@@ -340,6 +346,10 @@ class FakeErpNext:
         path = request.url.path
         if path == f"/api/method/{MAKE_METHOD}":
             return self._make()
+        if path.endswith("get_time_zone"):
+            self.time_zone_reads += 1
+        if self._booking(request):
+            return self.documents(request)
         if path.startswith("/api/resource/Communication/"):
             name = path.rsplit("/", 1)[1]
             return httpx.Response(200, json={"data": self.communications[name]})
@@ -363,11 +373,24 @@ class FakeErpNext:
             return self._answer("Item", self.items)
         if doctype == "Sales Order":
             ids = _filter_values(filters, "shopify_order_id")
+            lines = self.sales_order_lines + self.documents.sales_order_lines()
             return self._answer(
-                "Sales Order",
-                [r for r in self.sales_order_lines if r["shopify_order_id"] in ids],
+                "Sales Order", [r for r in lines if r["shopify_order_id"] in ids]
             )
         raise AssertionError(f"unexpected request: {path}")
+
+    def _booking(self, request: httpx.Request) -> bool:
+        """Whether the request is order booking's, not phase A's: phase A
+        reads Items and lists Sales Orders by `shopify_order_id in`."""
+        if not FakeDocuments.handles(request):
+            return False
+        path = request.url.path
+        if path == "/api/resource/Item":
+            return False
+        if path == "/api/resource/Sales Order" and request.method == "GET":
+            filters = json.loads(request.url.params["filters"])
+            return not any(f[:2] == ["shopify_order_id", "in"] for f in filters)
+        return True
 
     def _bin_changes(self, filters: list[list[object]]) -> list[dict[str, object]]:
         since = next((str(f[2]) for f in filters if f[0] == "modified"), "")
@@ -2233,7 +2256,10 @@ def test_a_full_pass_purges_old_order_payloads_and_keeps_the_ledger(
     tmp_path: Path,
 ) -> None:
     world = orders_world(tmp_path)
-    world.shopify.order_shop.add(order_node(1001, created_at=NOW - SECOND))
+    # Placed before the cutover, so nothing is booked for it.
+    world.shopify.order_shop.add(
+        order_node(1001, created_at=NOW - 2 * HOUR, updated_at=NOW - SECOND)
+    )
     world.worker.run_pass(NOW)
 
     later = NOW + ORDER_PAYLOAD_RETENTION + SECOND
@@ -2244,4 +2270,118 @@ def test_a_full_pass_purges_old_order_payloads_and_keeps_the_ledger(
     assert world.store.execute(count.format("order_payloads")).fetchone() == (0,)
     assert world.store.execute(count.format("order_events")).fetchone() == (1,)
     assert world.store.execute(count.format("order_records")).fetchone() == (1,)
+    world.store.close()
+
+
+# Order booking
+
+
+def placed_order(n: int, created_at: datetime = NOW - SECOND) -> dict[str, object]:
+    """Order 1000 + n selling one unit of variant n, at 10.00 without tax."""
+    return order_node(
+        int(order_id(n)),
+        created_at=created_at,
+        agreements=[agreement(n, "ORDER", created_at, [product_sale(n, 1, "10.00")])],
+    )
+
+
+def test_a_booked_order_stops_its_unmirrored_subtraction(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=5, available=0)
+    world.shopify.add_order(1, [(1, 1)], created_at=NOW - SECOND)
+    world.shopify.order_shop.add(placed_order(1))
+
+    world.worker.run_pass(NOW)
+    assert decision(world, 1).explanation["unmirrored"] == 1
+    assert world.erpnext.documents.of("Sales Order") == []
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE)
+
+    (sales_order,) = world.erpnext.documents.submitted("Sales Order")
+    assert sales_order["shopify_order_id"] == order_id(1)
+    assert decision(world, 1).explanation["unmirrored"] == 0
+    world.store.close()
+
+
+def test_a_refused_order_leaves_other_orders_and_the_push_running(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.bind(2, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.shopify.order_shop.add(placed_order(2))
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.refusals["Sales Order"] = 1
+
+    ticket = world.worker.request_pass()
+    world.worker.run_pass(NOW + SETTLE)
+
+    assert world.worker.wait_for_pass(ticket, 0) is PassResult.COMPLETED
+    (booked,) = world.erpnext.documents.submitted("Sales Order")
+    assert booked["shopify_order_id"] == order_id(2)
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
+    assert world.shopify.available(1) == world.shopify.available(2) == 3
+    world.store.close()
+
+
+def test_a_failed_order_is_retried_after_its_backoff(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(2, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
+    world.bind(1, actual=3)
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + SECOND)
+
+    # Bound now, but the order waits out its backoff.
+    world.worker.run_pass(NOW + SETTLE + POLL - SECOND)
+    assert world.erpnext.documents.of("Sales Order") == []
+
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    world.store.close()
+
+
+def test_orders_are_booked_on_passes_that_read_no_orders(tmp_path: Path) -> None:
+    world = orders_world(tmp_path, poll_interval=10 * SETTLE)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+
+    world.worker.run_pass(NOW + SETTLE)
+
+    assert len(world.shopify.order_shop.searches) == 1
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    world.store.close()
+
+
+def test_no_order_is_booked_before_a_full_pass_refreshed_the_bindings(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(placed_order(1, created_at=NOW - SETTLE))
+
+    world.worker.run_pass(NOW)
+    assert world.erpnext.documents.writes == []
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+
+    world.worker.run_pass(NOW + POLL)
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    world.store.close()
+
+
+def test_erpnexts_time_zone_is_read_once(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+
+    for i in range(3):
+        world.worker.run_pass(NOW + i * POLL)
+
+    assert world.erpnext.time_zone_reads == 1
     world.store.close()
