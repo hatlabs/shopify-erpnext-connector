@@ -7,7 +7,10 @@ import pytest
 from helpers import ERPNEXT_API_KEY, ERPNEXT_API_SECRET, ERPNEXT_URL, make_config
 
 from shopify_erpnext_connector.erpnext import (
+    CONNECTOR_KEY_FIELD,
+    Document,
     ErpNextClient,
+    ErpNextDuplicateKeyError,
     ErpNextError,
     ErpNextHTTPError,
     ErpNextNotFoundError,
@@ -405,3 +408,57 @@ def test_error_detail_is_none_without_a_json_body() -> None:
     with pytest.raises(ErpNextHTTPError) as excinfo:
         make_client(recorder).call_method("example.method", {})
     assert excinfo.value.detail is None
+
+
+KEY = "order-1001/agreement-2001/sales-order"
+DRAFT: Document = {"name": "SO-0001", CONNECTOR_KEY_FIELD: KEY, "docstatus": 0}
+SUBMITTED: Document = {**DRAFT, "docstatus": 1}
+CANCELLED: Document = {**DRAFT, "name": "SO-0000", "docstatus": 2}
+
+
+def listed(*rows: Document) -> httpx.Response:
+    return httpx.Response(200, json={"data": list(rows)})
+
+
+def test_find_by_key_filters_on_the_key_field_not_the_name() -> None:
+    recorder = Recorder(listed(DRAFT))
+
+    assert make_client(recorder).find_by_key("Sales Order", KEY) == DRAFT
+
+    (request,) = recorder.requests
+    assert request.method == "GET"
+    assert request.url.path == "/api/resource/Sales Order"
+    assert json.loads(request.url.params["filters"]) == [
+        [CONNECTOR_KEY_FIELD, "=", KEY]
+    ]
+    assert json.loads(request.url.params["fields"]) == ["*"]
+
+
+def test_find_by_key_without_a_match_returns_none() -> None:
+    assert make_client(Recorder(listed())).find_by_key("Sales Order", KEY) is None
+
+
+def test_find_by_key_ignores_cancelled_documents() -> None:
+    client = make_client(Recorder(listed(CANCELLED), listed(CANCELLED, SUBMITTED)))
+
+    assert client.find_by_key("Sales Order", KEY) is None
+    assert client.find_by_key("Sales Order", KEY) == SUBMITTED
+
+
+def test_find_by_key_with_two_live_matches_raises() -> None:
+    other: Document = {**DRAFT, "name": "Jane Example"}
+    recorder = Recorder(listed(DRAFT, other))
+
+    with pytest.raises(ErpNextDuplicateKeyError) as excinfo:
+        make_client(recorder).find_by_key("Customer", KEY)
+
+    assert excinfo.value.names == ("SO-0001", "Jane Example")
+    # Customer names are personal data.
+    assert "Jane Example" not in str(excinfo.value)
+
+
+def test_find_by_key_rejects_a_row_without_name_or_docstatus() -> None:
+    recorder = Recorder(listed({CONNECTOR_KEY_FIELD: KEY}))
+
+    with pytest.raises(ErpNextError):
+        make_client(recorder).find_by_key("Sales Order", KEY)

@@ -23,6 +23,10 @@ from shopify_erpnext_connector.retry import MAX_ATTEMPTS, backoff_seconds
 
 UNLIMITED = 0  # Frappe's limit_page_length for "every row"; its default is 20
 
+# The custom field that marks a document as the connector's, and which one.
+CONNECTOR_KEY_FIELD = "connector_key"
+_CANCELLED = 2  # Frappe docstatus: 0 draft, 1 submitted, 2 cancelled
+
 _log = logging.getLogger(__name__)
 
 FilterValue = str | int | float | list[str]
@@ -78,6 +82,17 @@ class ErpNextValidationError(ErpNextHTTPError):
     """417: Frappe refused the request's data."""
 
 
+class ErpNextDuplicateKeyError(ErpNextError):
+    """More than one live document carries the same connector key.
+
+    The names stay out of the text: Customer and Address names are personal.
+    """
+
+    def __init__(self, doctype: str, names: Sequence[str]) -> None:
+        super().__init__(f"{len(names)} live {doctype} documents share a key")
+        self.names = tuple(names)
+
+
 class ErpNextClient:
     def __init__(
         self,
@@ -124,6 +139,22 @@ class ErpNextClient:
         if not isinstance(data, dict):
             raise _unexpected(request)
         return data
+
+    def find_by_key(self, doctype: str, key: str) -> Document | None:
+        """The live (draft or submitted) document carrying `key`, if any.
+
+        Returns its parent fields only, without child tables. Looked up by
+        filter so that no document name, which can be personal, is in a URL.
+        """
+        rows = self.get_list(
+            doctype, fields=["*"], filters=[(CONNECTOR_KEY_FIELD, "=", key)]
+        )
+        live = [row for row in rows if _docstatus(row, doctype) != _CANCELLED]
+        if len(live) > 1:
+            raise ErpNextDuplicateKeyError(
+                doctype, [_name(row, doctype) for row in live]
+            )
+        return live[0] if live else None
 
     def call_method(self, method: str, data: Mapping[str, object]) -> object:
         request = self._build(
@@ -185,6 +216,20 @@ class ErpNextClient:
 
 def _segment(value: str) -> str:
     return quote(value, safe="")
+
+
+def _name(doc: Document, doctype: str) -> str:
+    name = doc.get("name")
+    if not isinstance(name, str):
+        raise ErpNextError(f"{doctype} document without a name")
+    return name
+
+
+def _docstatus(doc: Document, doctype: str) -> int:
+    docstatus = doc.get("docstatus")
+    if not isinstance(docstatus, int):
+        raise ErpNextError(f"{doctype} document without a docstatus")
+    return docstatus
 
 
 def _status_error(where: str, response: httpx.Response) -> ErpNextHTTPError:

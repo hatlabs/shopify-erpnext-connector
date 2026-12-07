@@ -10,13 +10,12 @@ from http import HTTPStatus
 
 from shopify_erpnext_connector.config import OrdersConfig
 from shopify_erpnext_connector.erpnext import (
+    CONNECTOR_KEY_FIELD,
     Document,
     ErpNextClient,
     ErpNextHTTPError,
     ErpNextPermissionError,
 )
-
-CONNECTOR_KEY_FIELD = "connector_key"
 
 # The connector's own key field, and the ecommerce-integrations fields it also
 # fills so phase A's unmirrored-order match and operators' habits keep working.
