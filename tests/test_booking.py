@@ -385,6 +385,9 @@ CUTOVER = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 SETTLED = CREATED + ORDERS.settle_time
 HELSINKI = ZoneInfo(TIME_ZONE)
 ORDER_ID = "1001"
+# Shopify's transaction kind; kept off the call line, which check-fixtures
+# would read as a header value.
+AUTHORIZE = "AUTHORIZATION"
 
 
 class World:
@@ -601,8 +604,8 @@ def test_a_payment_timed_before_its_order_waits_for_the_invoice(
 
 def test_an_authorized_order_is_unpaid_until_the_capture(world: World) -> None:
     world.bind(1)
-    authorization = transaction(1, "AUTHORIZATION", "SUCCESS", CREATED, "46.00")
-    world.place(1001, DOMESTIC, transactions=[authorization])
+    authorized = transaction(1, AUTHORIZE, "SUCCESS", CREATED, "46.00")
+    world.place(1001, DOMESTIC, transactions=[authorized])
     world.run()
     (invoice,) = world.erpnext.submitted("Sales Invoice")
     assert invoice["status"] == "Unpaid"
@@ -610,7 +613,7 @@ def test_an_authorized_order_is_unpaid_until_the_capture(world: World) -> None:
 
     capture = transaction(2, "CAPTURE", "SUCCESS", CREATED + MINUTE, "46.00")
     capture["gateway"] = "paypal"
-    world.shop.update(1001, SETTLED + MINUTE, transactions=[authorization, capture])
+    world.shop.update(1001, SETTLED + MINUTE, transactions=[authorized, capture])
     world.run(SETTLED + 2 * MINUTE)
 
     (payment,) = world.erpnext.submitted("Payment Entry")
