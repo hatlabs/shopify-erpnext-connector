@@ -910,17 +910,17 @@ def _initial_status(
         changes_order = event.source in (
             Source.FULFILLMENT,
             Source.CANCELLATION,
-        ) or _is_later_agreement(event)
+        ) or is_later_agreement(event)
         if event.occurred_at >= cutover and changes_order:
             return EventStatus.MANUAL
         return EventStatus.SKIPPED
     refund = event.source is Source.TRANSACTION and event.kind == REFUND_KIND
-    if _is_later_agreement(event) or refund or event.source is Source.CANCELLATION:
+    if is_later_agreement(event) or refund or event.source is Source.CANCELLATION:
         return EventStatus.MANUAL
     return EventStatus.PENDING
 
 
-def _is_later_agreement(event: Event) -> bool:
+def is_later_agreement(event: Event) -> bool:
     return event.source is Source.AGREEMENT and event.kind != ORDER_REASON
 
 

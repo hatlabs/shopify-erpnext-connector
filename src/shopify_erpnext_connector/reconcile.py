@@ -10,7 +10,10 @@ it. ERPNext-first orders re-read are checked against their tag's Sales Order.
 Outside dry-run, which writes no documents, it then checks that every event
 the ledger has as applied still has its documents in ERPNext, submitted, and
 that the placement's Sales Order and Sales Invoice still carry the totals
-booked from Shopify, to the cent. And it lists the open Sales Orders carrying
+booked from Shopify, to the cent. Documents the connector asked the operator
+to cancel are not checked: those of an order whose cancellation or edit was
+emailed for manual handling, and the Delivery Note of a fulfillment cancelled
+in Shopify. And it lists the open Sales Orders carrying
 the connector's key: each must belong to an order in the ledger that Shopify
 still has.
 
@@ -40,12 +43,16 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextError,
 )
 from shopify_erpnext_connector.intake import (
+    CANCELLED_STATE,
     Classification,
     CustomerDataWithheld,
     EventStatus,
     Reread,
+    Source,
+    StoredEvent,
     StoredOrder,
     check_erpnext_first,
+    is_later_agreement,
     order_events,
     order_record,
     reread_order,
@@ -262,11 +269,22 @@ def _rows(
 
 def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]:
     """The documents the order's applied events were booked with, as the
-    order's record names them."""
+    order's record names them, less those the connector asked the operator
+    to cancel: every document of an order whose cancellation or edit was
+    emailed for manual handling, and the Delivery Note of a fulfillment
+    cancelled in Shopify."""
+    events = order_events(connection, order.order_id)
+    if any(e.status is EventStatus.MANUAL and _changes_order(e) for e in events):
+        return []
+    cancelled = {
+        e.source_id
+        for e in events
+        if e.source is Source.FULFILLMENT and e.state == CANCELLED_STATE
+    }
     record = order_record(connection, order.order_id)
     booked: list[_Booked] = []
-    for event in order_events(connection, order.order_id):
-        if event.status is not EventStatus.APPLIED:
+    for event in events:
+        if event.status is not EventStatus.APPLIED or event.source_id in cancelled:
             continue
         entry = next(
             (
@@ -293,6 +311,11 @@ def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]
                 )
             )
     return booked
+
+
+def _changes_order(event: StoredEvent) -> bool:
+    """A cancellation, or an agreement after the placement: an edit."""
+    return event.source is Source.CANCELLATION or is_later_agreement(event)
 
 
 def _parse_totals(value: object) -> dict[str, Decimal]:

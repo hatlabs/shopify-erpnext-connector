@@ -3,11 +3,20 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
-from order_fixtures import Node, order_gid, order_node, transaction
+from order_fixtures import (
+    Node,
+    agreement,
+    order_gid,
+    order_node,
+    shopify_time,
+    transaction,
+)
 from test_booking import (
+    AFTER,
     CREATED,
     DOMESTIC,
     HELSINKI,
+    MINUTE,
     ORDER_ID,
     SETTLED,
     World,
@@ -218,6 +227,86 @@ def test_a_draft_left_after_a_cancelled_document_flags_the_order(
     assert diverged(world) == {
         "Order": "#1001",
         "Sales Order SO-0001": "not submitted in ERPNext",
+    }
+
+
+def test_cancelling_a_refulfilled_orders_old_delivery_note_raises_nothing(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.run()
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[
+            shipped(1, [(1, 2)], "CANCELLED", updated=AFTER),
+            shipped(2, [(1, 2)], at=AFTER),
+        ],
+    )
+    world.run(AFTER + MINUTE)
+    (old,) = world.erpnext.submitted("Delivery Note")
+    # As the connector's failure email says for a replacement fulfillment.
+    world.erpnext.cancel("Delivery Note", old["name"])
+    world.run(AFTER + 2 * MINUTE)
+
+    reconcile(world, AFTER + 3 * MINUTE)
+
+    assert diverged(world) is None
+
+
+def test_cancelling_the_documents_of_an_order_cancelled_in_shopify_raises_nothing(
+    world: World,
+) -> None:
+    booked_order(world)
+    world.shop.update(1001, AFTER, cancelledAt=shopify_time(AFTER))
+    world.run(AFTER + MINUTE)
+    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) != []
+    world.erpnext.cancel("Sales Invoice", "SI-0001")
+    world.erpnext.cancel("Sales Order", "SO-0001")
+
+    reconcile(world, AFTER + 2 * MINUTE)
+
+    assert diverged(world) is None
+
+
+def test_cancelling_an_edited_orders_invoice_raises_nothing(world: World) -> None:
+    booked_order(world)
+    world.shop.update(
+        1001,
+        AFTER,
+        agreements=[
+            agreement(1001, "ORDER", CREATED, DOMESTIC),
+            agreement(1002, "ORDER_EDIT", AFTER),
+        ],
+    )
+    world.run(AFTER + MINUTE)
+    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) != []
+    world.erpnext.cancel("Sales Invoice", "SI-0001")
+
+    reconcile(world, AFTER + 2 * MINUTE)
+
+    assert diverged(world) is None
+
+
+def test_a_refunded_order_whose_payment_is_cancelled_is_still_flagged(
+    world: World,
+) -> None:
+    booked_order(world, transactions=[sale_event(1)])
+    world.shop.update(
+        1001,
+        AFTER,
+        transactions=[sale_event(1), transaction(2, "REFUND", "SUCCESS", AFTER)],
+    )
+    world.run(AFTER + MINUTE)
+    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) != []
+    world.erpnext.cancel("Payment Entry", "PE-0001")
+
+    reconcile(world, AFTER + 2 * MINUTE)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Payment Entry PE-0001": "cancelled in ERPNext",
     }
 
 
