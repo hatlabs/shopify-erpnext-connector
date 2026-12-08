@@ -26,10 +26,18 @@ from test_booking import (
 
 from shopify_erpnext_connector.booking import book_orders
 from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD
-from shopify_erpnext_connector.intake import EventStatus
+from shopify_erpnext_connector.intake import EventStatus, order_events
+from shopify_erpnext_connector.order_actions import skip_event
 from shopify_erpnext_connector.problems import ProblemKind
 from shopify_erpnext_connector.reconcile import RECENT_ORDERS, reconcile_orders
-from shopify_erpnext_connector.store import OrderMode, OrderSettings, order_settings
+from shopify_erpnext_connector.store import (
+    OrderMode,
+    OrderSettings,
+    order_settings,
+)
+from shopify_erpnext_connector.store import (
+    transaction as store_transaction,
+)
 
 HOUR = timedelta(hours=1)
 LATER = SETTLED + HOUR
@@ -136,6 +144,23 @@ def test_an_old_order_with_a_failed_event_is_read_again(world: World) -> None:
     reconcile(world, CREATED + RECENT_ORDERS + HOUR)
 
     assert world.shop.order_reads == [order_gid(1001)]
+
+
+def test_an_old_order_whose_placement_was_skipped_is_not_read_again(
+    world: World,
+) -> None:
+    world.place(1001, DOMESTIC)
+    world.run()
+    (placement,) = order_events(world.store, ORDER_ID)
+    with store_transaction(world.store):
+        skip_event(world.store, ORDER_ID, placement, "booked by hand", LATER, "alice")
+    world.shop.update(1001, LATER, fulfillments=[shipped(1, [(1, 2)], at=LATER)])
+    world.run(LATER + HOUR)
+    world.shop.order_reads.clear()
+
+    reconcile(world, CREATED + RECENT_ORDERS + HOUR)
+
+    assert world.shop.order_reads == []
 
 
 # Documents checked against what was booked

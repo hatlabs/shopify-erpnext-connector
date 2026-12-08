@@ -187,7 +187,8 @@ def skip_event(
     """Mark a failed event skipped; return the keys of the events skipped.
 
     Skipping the placement skips every open event of the order too: none
-    can be booked without the connector's Sales Order. The failures of a
+    can be booked without the connector's Sales Order, and booking skips
+    those recorded later. The failures of a
     stream left with no failed event are resolved, and the halt's problem
     once no event is halted.
     """

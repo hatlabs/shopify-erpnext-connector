@@ -995,6 +995,7 @@ _SET_VALUE = "frappe.client.set_value"
 # line item ID to the item code booked.
 _PLACED = ("booked", "would book")
 _LINE_ITEMS = "line items"
+_PLACEMENT_SKIPPED = "the order's placement was skipped"
 # What dry-run names the Sales Order it has not made.
 _DRY_RUN_SALES_ORDER = "the order's Sales Order"
 # The record entries of applied events that made documents, with the detail
@@ -1136,7 +1137,8 @@ class _Booking:
     def book(self, order: StoredOrder) -> _Outcome:
         """Apply the order's open accounting events, then its fulfillments
         once its placement is applied. A failure in one stream holds back
-        only that stream's later events; a halt holds back the whole order."""
+        only that stream's later events; a halt holds back the whole order.
+        Every open event of an order whose placement was skipped is skipped."""
         events = order_events(self._connection, order.order_id)
         accounting = [e for e in events if e.stream is Stream.ACCOUNTING]
         placement = next(
@@ -1149,6 +1151,18 @@ class _Booking:
         )
         if placement is None:
             return _Outcome.WAITING
+        if placement.status is EventStatus.SKIPPED:
+            # Without the connector's Sales Order none can be booked; the
+            # operator who skipped the placement books the order by hand.
+            for event in events:
+                if event.status in _OPEN:
+                    detail = {"event": event.key, "outcome": _PLACEMENT_SKIPPED}
+                    self._done(
+                        order,
+                        event,
+                        _Done("skipped", detail, status=EventStatus.SKIPPED),
+                    )
+            return _Outcome.APPLIED
         outcome = self._book_accounting(order, accounting, placement)
         if (
             outcome is _Outcome.ENDED
