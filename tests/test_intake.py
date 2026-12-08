@@ -16,6 +16,7 @@ from order_fixtures import (
     Node,
     agreement,
     fulfillment,
+    order_gid,
     order_node,
     product_sale,
     shopify_time,
@@ -28,12 +29,15 @@ from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import (
     ORDER_POLL_OVERLAP,
     Classification,
+    CustomerDataWithheld,
     EventStatus,
+    Reread,
     Stream,
     held_order_ids,
     order_events,
     order_record,
     poll_orders,
+    reread_order,
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
@@ -1023,3 +1027,91 @@ def test_dry_run_holds_no_order(tmp_path: Path) -> None:
 
     assert held_order_ids(world.store) == set()
     world.store.close()
+
+
+# Re-reading one order
+
+
+def reread(world: World, order_id: str, now: datetime = NOW) -> Reread:
+    return reread_order(
+        world.store,
+        world.shopify_client,
+        world.config,
+        order_settings(world.store),
+        order_id,
+        now,
+    )
+
+
+def test_a_reread_records_a_change_that_did_not_move_updated_at(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(
+        order_node(
+            1001, created_at=at, transactions=[transaction(7, "SALE", "PENDING", at)]
+        )
+    )
+    world.poll()
+    watermark = world.watermark()
+    node = world.shop.orders[order_gid(1001)]
+    node["transactions"] = [transaction(7, "SALE", "SUCCESS", at + MINUTE)]
+    world.poll(NOW + SECOND)
+    assert len(order_events(world.store, "1001")) == 2
+
+    outcome = reread(world, "1001", NOW + 2 * SECOND)
+
+    assert outcome is Reread.RECORDED
+    assert world.statuses("1001")[-1] == (
+        "gid://shopify/OrderTransaction/7#SUCCESS",
+        EventStatus.PENDING,
+    )
+    assert world.watermark() == watermark
+
+
+def test_a_reread_of_an_order_deleted_in_shopify_finds_it_gone(world: World) -> None:
+    world.shop.add(placed(1001, CUTOVER + MINUTE))
+    world.poll()
+    ledger = world.ledger()
+    del world.shop.orders[order_gid(1001)]
+
+    assert reread(world, "1001") is Reread.GONE
+    assert world.ledger() == ledger
+
+
+def test_a_reread_of_an_unreadable_order_records_its_problem_until_it_reads(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(placed(1001, at))
+    world.poll()
+    world.shop.add(too_many_transactions(1001, at))
+
+    assert reread(world, "1001") is Reread.UNREADABLE
+    (problem,) = world.open_of(ProblemKind.ORDER_UNREADABLE)
+    assert problem.subject == order_gid(1001)
+
+    world.shop.add(placed(1001, at))
+
+    assert reread(world, "1001", NOW + SECOND) is Reread.RECORDED
+    assert world.open_of(ProblemKind.ORDER_UNREADABLE) == []
+
+
+def test_a_reread_with_customer_data_withheld_raises(world: World) -> None:
+    world.shop.add(placed(1001, CUTOVER + MINUTE))
+    world.poll()
+    world.shop.customers_denied = True
+
+    with pytest.raises(CustomerDataWithheld):
+        reread(world, "1001")
+
+    assert world.open_of(ProblemKind.ORDER_ACCESS) == []
+
+
+def test_a_reread_during_a_shopify_outage_raises(world: World) -> None:
+    world.shop.add(placed(1001, CUTOVER + MINUTE))
+    world.poll()
+    world.shop.down = True
+
+    with pytest.raises(ShopifyError):
+        reread(world, "1001")
