@@ -289,6 +289,19 @@ def test_a_delivery_note_made_by_hand_is_checked_by_its_name(world: World) -> No
     }
 
 
+def test_a_second_live_document_with_the_key_flags_the_order(world: World) -> None:
+    booked_order(world)
+    invoice = world.erpnext.doc("Sales Invoice", "SI-0001")
+    world.erpnext.docs["Sales Invoice"].append(invoice | {"name": "SI-0002"})
+
+    reconcile(world)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Sales Invoice SI-0001": "2 live documents carry its key",
+    }
+
+
 def test_a_draft_left_after_a_cancelled_document_flags_the_order(
     world: World,
 ) -> None:
