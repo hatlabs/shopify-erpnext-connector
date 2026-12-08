@@ -961,11 +961,20 @@ def append_record(
     now: datetime,
     action: str,
     detail: Mapping[str, object],
+    *,
+    operator: str | None = None,
 ) -> None:
+    """Append an entry; `operator` names who ran the CLI action behind it."""
     connection.execute(
-        "INSERT INTO order_records (order_id, recorded_at, action, detail)"
-        " VALUES (?, ?, ?, ?)",
-        (order_id, utc_timestamp(now), action, json.dumps(detail, sort_keys=True)),
+        "INSERT INTO order_records (order_id, recorded_at, operator, action, detail)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (
+            order_id,
+            utc_timestamp(now),
+            operator,
+            action,
+            json.dumps(detail, sort_keys=True),
+        ),
     )
 
 

@@ -8,19 +8,22 @@ checks would not resolve them: a halted order is never booked again, and a
 skipped event is never booked at all.
 """
 
-import json
 import sqlite3
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
+from shopify_erpnext_connector.booking import (
+    MADE_BY_HAND,
+    RECORDED_DOCUMENTS,
+    STREAM_FAILURES,
+)
 from shopify_erpnext_connector.intake import (
     ORDER_REASON,
     EventStatus,
     Source,
     StoredEvent,
     StoredOrder,
-    Stream,
+    append_record,
     order_events,
     order_record,
     stored_order,
@@ -34,27 +37,6 @@ from shopify_erpnext_connector.store import utc_timestamp
 
 RERUN_RECORD_ACTION = "rerun"
 SKIP_RECORD_ACTION = "skipped"
-
-# The problems booking opens for a failed event of each stream; once none of
-# the stream's events has failed, they are resolved.
-STREAM_FAILURES: Mapping[Stream, tuple[ProblemKind, ...]] = {
-    Stream.ACCOUNTING: (ProblemKind.ORDER_EVENT_FAILED,),
-    Stream.FULFILLMENT: (
-        ProblemKind.ORDER_DELIVERY_FAILED,
-        ProblemKind.ORDER_STOCK_SHORTFALL,
-    ),
-}
-
-# The keys of booking's record details that name a document the connector
-# wrote, by doctype.
-_DOCUMENT_KEYS = (
-    ("sales order", "Sales Order"),
-    ("sales invoice", "Sales Invoice"),
-    ("payment entry", "Payment Entry"),
-    ("delivery note", "Delivery Note"),
-)
-# A record detail marking a Delivery Note the operator made by hand.
-_MADE_BY_HAND = "made by hand"
 
 
 @dataclass(frozen=True)
@@ -119,10 +101,10 @@ def order_documents(
     names that no entry does."""
     found: dict[tuple[str, str], OrderDocument] = {}
     for entry in order_record(connection, order_id):
-        if entry.detail.get(_MADE_BY_HAND):
+        if entry.detail.get(MADE_BY_HAND):
             continue
         event = entry.detail.get("event")
-        for key, doctype in _DOCUMENT_KEYS:
+        for doctype, key in RECORDED_DOCUMENTS.get(entry.action, ()):
             name = entry.detail.get(key)
             if isinstance(name, str) and name:
                 found.setdefault(
@@ -183,13 +165,13 @@ def rerun_order(
             (EventStatus.PENDING.value, order_id, EventStatus.FAILED.value),
         )
     _resolve(connection, ProblemKind.ORDER_EVENT_HALTED, order_id, now)
-    _append_record(
+    append_record(
         connection,
         order_id,
         now,
-        operator,
         RERUN_RECORD_ACTION,
         {"unhalted": list(unhalted), "reset": list(reset)},
+        operator=operator,
     )
     return Rerun(unhalted, reset)
 
@@ -234,13 +216,13 @@ def skip_event(
     if not any(e.halted for e in remaining):
         _resolve(connection, ProblemKind.ORDER_EVENT_HALTED, order_id, now)
     keys = tuple(e.key for e in skipped)
-    _append_record(
+    append_record(
         connection,
         order_id,
         now,
-        operator,
         SKIP_RECORD_ACTION,
         {"event": event.key, "reason": reason, "skipped": list(keys)},
+        operator=operator,
     )
     return keys
 
@@ -258,25 +240,4 @@ def _resolve(
         "UPDATE problems SET resolved_at = ?, email_pending = 0"
         " WHERE kind = ? AND subject = ? AND resolved_at IS NULL",
         (utc_timestamp(now), kind.value, order_id),
-    )
-
-
-def _append_record(
-    connection: sqlite3.Connection,
-    order_id: str,
-    now: datetime,
-    operator: str,
-    action: str,
-    detail: Mapping[str, Sequence[str] | str],
-) -> None:
-    connection.execute(
-        "INSERT INTO order_records (order_id, recorded_at, operator, action, detail)"
-        " VALUES (?, ?, ?, ?, ?)",
-        (
-            order_id,
-            utc_timestamp(now),
-            operator,
-            action,
-            json.dumps(detail, sort_keys=True),
-        ),
     )

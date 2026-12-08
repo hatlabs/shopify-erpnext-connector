@@ -959,7 +959,7 @@ class _Shortfall(BookingBlocked):
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
 # The problems a failed event of each stream opens, the first unless it is a
 # stock shortfall; once none of the stream's events has failed, all resolve.
-_STREAM_FAILURES = {
+STREAM_FAILURES = {
     Stream.ACCOUNTING: (ProblemKind.ORDER_EVENT_FAILED,),
     Stream.FULFILLMENT: (
         ProblemKind.ORDER_DELIVERY_FAILED,
@@ -1928,9 +1928,9 @@ class _Booking:
                 record_found(self._connection, [problem], self._now)
         if not self._dry:
             replaced = (
-                [kind for kinds in _STREAM_FAILURES.values() for kind in kinds]
+                [kind for kinds in STREAM_FAILURES.values() for kind in kinds]
                 if halt
-                else _STREAM_FAILURES[event.stream]
+                else STREAM_FAILURES[event.stream]
             )
             for kind in replaced:
                 if kind is not problem.kind:
@@ -1979,7 +1979,7 @@ class _Booking:
             (order.order_id, event.stream.value, EventStatus.FAILED.value),
         ).fetchone()
         if failed is None:
-            for kind in _STREAM_FAILURES[event.stream]:
+            for kind in STREAM_FAILURES[event.stream]:
                 record_check(
                     self._connection, kind, [], self._now, checked={order.order_id}
                 )
@@ -2008,7 +2008,7 @@ def _problem(
         return Problem(ProblemKind.ORDER_EVENT_HALTED, order.order_id, details, context)
     if short:
         return Problem(ProblemKind.ORDER_STOCK_SHORTFALL, order.order_id, details)
-    return Problem(_STREAM_FAILURES[event.stream][0], order.order_id, details)
+    return Problem(STREAM_FAILURES[event.stream][0], order.order_id, details)
 
 
 def _worse(first: _Outcome, second: _Outcome) -> _Outcome:
