@@ -292,7 +292,8 @@ def _render_status(document: JsonObject) -> str:
         [
             _environment_line(document),
             f"Dry run: {_on_off(_field(document, 'dry_run', bool))}",
-            f"Order mode: {_field(document, 'order_mode', str)}",
+            # A connector older than the CLI does not report it.
+            f"Order mode: {_optional(document, 'order_mode', str) or 'unknown'}",
             f"Last pass: {last_pass}",
             f"Last full pass: {last_full_pass}",
             f"Push lag: {_number(document, 'push_lag_seconds'):g} s",

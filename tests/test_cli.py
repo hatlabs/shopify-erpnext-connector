@@ -295,6 +295,23 @@ def test_status_after_a_completed_full_pass(
     assert "Unsent emails: 1" in lines
 
 
+def test_status_from_a_connector_that_does_not_report_its_order_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    older = {k: v for k, v in STATUS.items() if k != "order_mode"}
+    state.answer(200, {"environment": "staging"} | older)
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "status")
+
+    assert code == 0, err
+    assert "Order mode: unknown" in out.splitlines()
+
+
 def test_status_as_json(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
