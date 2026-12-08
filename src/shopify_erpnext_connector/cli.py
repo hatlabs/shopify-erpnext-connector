@@ -261,7 +261,10 @@ def _table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]:
 
 def _email_state(problem: JsonObject) -> str:
     email = _object(problem, "email")
-    if email.get("pending"):
+    waiting_until = _optional(email, "waiting_until", str)
+    if waiting_until is not None:
+        state = f"waits until {waiting_until}"
+    elif email.get("pending"):
         last = email.get("last_attempt_at") or "never"
         state = f"pending, {email.get('attempts')} attempts, last {last}"
     else:
@@ -301,7 +304,11 @@ def _render_problems(document: JsonObject) -> str:
     lines.append(f"Open problems: {len(problems)}")
     for problem in problems:
         line = f"  {_field(problem, 'key', str)}  opened {problem.get('opened_at')}"
-        if _object(problem, "email").get("pending"):
+        email = _object(problem, "email")
+        waiting_until = _optional(email, "waiting_until", str)
+        if waiting_until is not None:
+            line += f"  email waits until {waiting_until}"
+        elif email.get("pending"):
             line += "  email pending"
         lines.append(line)
     return "\n".join(lines)

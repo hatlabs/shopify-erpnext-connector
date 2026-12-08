@@ -20,8 +20,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
-from shopify_erpnext_connector.config import Environment
-from shopify_erpnext_connector.store import transaction, utc_timestamp
+from shopify_erpnext_connector.config import Environment, OrdersConfig
+from shopify_erpnext_connector.store import (
+    parse_utc_timestamp,
+    transaction,
+    utc_timestamp,
+)
 
 CLI_NAME = "shopify-erpnext-connector"
 
@@ -41,11 +45,18 @@ class ProblemKind(StrEnum):
     # An order event the connector will not retry, since a retry could write a
     # second document; the operator finishes the order by hand.
     ORDER_EVENT_HALTED = "order_event_halted"
+    # A fulfillment whose Delivery Note could not be made; the order's later
+    # fulfillments wait, its payments are still booked.
+    ORDER_DELIVERY_FAILED = "order_delivery_failed"
+    # A Delivery Note ERPNext refused for too little stock; emailed only once
+    # it has been open for the configured delay.
+    ORDER_STOCK_SHORTFALL = "order_stock_shortfall"
     # Notices: opened once for new order events, resolved once emailed.
     PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
     MANUAL_ORDER_EVENT = "manual_order_event"
     ORDER_VAT_ID = "order_vat_id"
     ORDER_PAYMENT_FAILED = "order_payment_failed"
+    ORDER_FULFILLMENT_CANCELLED = "order_fulfillment_cancelled"
 
 
 NOTICE_KINDS = (
@@ -53,6 +64,7 @@ NOTICE_KINDS = (
     ProblemKind.MANUAL_ORDER_EVENT,
     ProblemKind.ORDER_VAT_ID,
     ProblemKind.ORDER_PAYMENT_FAILED,
+    ProblemKind.ORDER_FULFILLMENT_CANCELLED,
 )
 
 
@@ -208,16 +220,38 @@ def unsent_emails(connection: sqlite3.Connection) -> list[StoredProblem]:
     return [problem for problem in open_problems(connection) if problem.email_pending]
 
 
-def count_unsent_emails(connection: sqlite3.Connection) -> int:
-    """The unsent-email metric: open problems whose email is not yet Sent.
+def email_due_at(
+    problem: StoredProblem, orders: OrdersConfig | None
+) -> datetime | None:
+    """When the problem's email becomes due, or None if it is due at once: a
+    stock shortfall is emailed only once it has been open for
+    `shortfall_email_delay`, counted from when it opened, so a change in it
+    does not restart the wait."""
+    if problem.kind is not ProblemKind.ORDER_STOCK_SHORTFALL or orders is None:
+        return None
+    return parse_utc_timestamp(problem.opened_at) + orders.shortfall_email_delay
+
+
+def email_waits(
+    problem: StoredProblem, orders: OrdersConfig | None, now: datetime
+) -> bool:
+    """Whether the problem's email is not due yet (`email_due_at`)."""
+    due_at = email_due_at(problem, orders)
+    return due_at is not None and now < due_at
+
+
+def count_unsent_emails(
+    connection: sqlite3.Connection, orders: OrdersConfig | None, now: datetime
+) -> int:
+    """The unsent-email metric: open problems whose email is due and not yet
+    Sent.
 
     An email whose send attempts ran out stays pending, so it counts here
     until the problem resolves or changes.
     """
-    row = connection.execute(
-        "SELECT count(*) FROM problems WHERE resolved_at IS NULL AND email_pending = 1"
-    ).fetchone()
-    return row[0]
+    return sum(
+        not email_waits(problem, orders, now) for problem in unsent_emails(connection)
+    )
 
 
 # The email-state updates below match the fingerprint, so an outcome for a

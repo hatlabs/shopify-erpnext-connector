@@ -803,6 +803,64 @@ def test_problems_show_of_an_unknown_problem_is_not_found(
     assert f"staging: the connector answered 404: no problem oversell:{VARIANT}" in err
 
 
+SHORTFALL_KEY = "order_stock_shortfall:1001"
+SHORTFALL_DUE = "2026-11-14T10:00:00.000000Z"
+
+
+def shortfall_document(waiting_until: str | None) -> dict[str, object]:
+    return {
+        "key": SHORTFALL_KEY,
+        "kind": "order_stock_shortfall",
+        "subject": "1001",
+        "details": {"Order": "#1001"},
+        "opened_at": utc_timestamp(NOW),
+        "resolved_at": None,
+        "email": {
+            "pending": True,
+            "waiting_until": waiting_until,
+            "attempts": 0,
+            "last_attempt_at": None,
+            "communication": None,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("waiting_until", "listed", "shown"),
+    [
+        (
+            SHORTFALL_DUE,
+            f"email waits until {SHORTFALL_DUE}",
+            f"Email: waits until {SHORTFALL_DUE}",
+        ),
+        (None, "email pending", "Email: pending, 0 attempts, last never"),
+    ],
+)
+def test_problems_say_until_when_a_shortfall_email_waits(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+    waiting_until: str | None,
+    listed: str,
+    shown: str,
+) -> None:
+    state, url = canned
+    configure(monkeypatch, tmp_path, url)
+    problem = shortfall_document(waiting_until)
+
+    state.answer(200, {"environment": "staging", "problems": [problem]})
+    code, list_out, err = run(capsys, "problems")
+    assert code == 0, err
+    state.answer(200, {"environment": "staging", "problem": problem})
+    code, show_out, err = run(capsys, "problems", "show", SHORTFALL_KEY)
+    assert code == 0, err
+
+    (line,) = [line for line in list_out.splitlines() if SHORTFALL_KEY in line]
+    assert line.endswith(listed)
+    assert shown in show_out.splitlines()
+
+
 @pytest.mark.usefixtures("connected")
 def test_problems_as_json(
     store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]

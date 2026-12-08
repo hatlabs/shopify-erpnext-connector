@@ -10,7 +10,8 @@ A send whose outcome is unknown, or whose Communication ended in Error or
 Expired, is retried on a later pass. A failed `make` can have committed its
 Communication before answering, so a retry may duplicate the email; that is
 accepted. Attempts are bounded per problem version and spaced apart, so a
-broken mail account does not repeat the email every pass.
+broken mail account does not repeat the email every pass. A stock shortfall
+is not emailed until its delay is over (`email_waits`).
 """
 
 import html
@@ -29,6 +30,7 @@ from shopify_erpnext_connector.problems import (
     CLI_NAME,
     ProblemKind,
     StoredProblem,
+    email_waits,
     forget_communication,
     problem_key,
     record_communication,
@@ -202,13 +204,48 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_is_wrong=(
             "The connector stopped booking the listed event of this order in "
             "ERPNext and will not retry it, since a retry could write a second "
-            "document. The order's later payments wait."
+            "document. None of the order's later events is booked."
         ),
         what_to_do=(
             "Compare the order's documents in ERPNext with the connector's "
             "record of the order, which shows what it wrote so far, and "
             "finish booking the order there by hand. The connector does not "
             "book this order again."
+        ),
+    ),
+    ProblemKind.ORDER_DELIVERY_FAILED: KindText(
+        title="Shopify fulfillment without a Delivery Note",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "The connector could not make the Delivery Note for the listed "
+            "fulfillment of this order, so the order's later fulfillments "
+            "wait. Its payments are still booked, possibly only at the "
+            "order's next retry. It tries again at growing intervals and "
+            "closes this problem once the Delivery Note is submitted."
+        ),
+        what_to_do=(
+            "Fix what the reason names, or submit the Delivery Note by hand "
+            "with the fulfillment's ID in its Shopify fulfillment ID field: "
+            "the connector then makes none. Never leave two live Delivery "
+            "Notes for one fulfillment."
+        ),
+    ),
+    ProblemKind.ORDER_STOCK_SHORTFALL: KindText(
+        title="Shopify fulfillment waits for stock in ERPNext",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "ERPNext refused the Delivery Note of a Shopify fulfillment of "
+            "this order: the warehouse has too little stock booked for it. "
+            "The connector keeps its draft, tries again at growing intervals "
+            "and closes this problem once the Delivery Note is submitted. The "
+            "order's later fulfillments wait. Its payments are still booked, "
+            "possibly only at the order's next retry."
+        ),
+        what_to_do=(
+            "Book the missing stock in ERPNext, such as a finished build. If "
+            "the goods were shipped from elsewhere, submit a Delivery Note "
+            "carrying the fulfillment's ID by hand; the connector then deletes "
+            "its draft."
         ),
     ),
     ProblemKind.ORDER_VAT_ID: KindText(
@@ -236,6 +273,25 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_to_do=(
             "Check the order's payment in Shopify and follow up with the "
             "buyer. This notice closes once it has been emailed."
+        ),
+    ),
+    ProblemKind.ORDER_FULFILLMENT_CANCELLED: KindText(
+        title="Shopify fulfillment cancelled after its Delivery Note",
+        subject_label="Shopify event",
+        what_is_wrong=(
+            "A fulfillment of this order was cancelled in Shopify after its "
+            "Delivery Note was submitted in ERPNext. The connector does not "
+            "cancel Delivery Notes."
+        ),
+        what_to_do=(
+            "Check whether the goods left the warehouse. If they did not, "
+            "cancel the listed Delivery Note in ERPNext by hand. If they did "
+            "and a new Shopify fulfillment replaces this one, cancel the "
+            "listed Delivery Note too: the connector then makes the new "
+            "fulfillment's Delivery Note. Do not amend it instead: the amended "
+            "copy of a Delivery Note the connector made keeps its key, which "
+            "ERPNext refuses as a duplicate. This notice closes once it has "
+            "been emailed."
         ),
     ),
     ProblemKind.PRE_CUTOVER_ORDER_EVENT: KindText(
@@ -324,7 +380,7 @@ def _advance(
 ) -> None:
     name = problem.communication_name
     if name is None:
-        if not _may_send(problem, now):
+        if not _may_send(problem, config, now):
             return
         name = _send(connection, erpnext, config, problem, now)
     status = erpnext.get_doc("Communication", name).get("delivery_status")
@@ -334,8 +390,10 @@ def _advance(
         forget_communication(connection, problem)
 
 
-def _may_send(problem: StoredProblem, now: datetime) -> bool:
+def _may_send(problem: StoredProblem, config: Config, now: datetime) -> bool:
     if problem.email_attempts >= MAX_EMAIL_ATTEMPTS:
+        return False
+    if email_waits(problem, config.orders, now):
         return False
     last = problem.last_email_attempt_at
     # Stored timestamps are fixed-width UTC, so they order as strings.

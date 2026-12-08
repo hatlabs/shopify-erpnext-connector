@@ -2,7 +2,9 @@
 
 Documents are kept per doctype. Inserts and submits compute what booking
 reads back, as ERPNext would for the connector's bodies: Sales Order and
-Sales Invoice totals, an invoice's outstanding amount and status. Names are
+Sales Invoice totals, an invoice's outstanding amount and status, a Sales
+Order's delivered quantities and status after a Delivery Note, and after
+its cancellation. Names are
 synthetic; customer data comes from the synthetic order fixtures.
 """
 
@@ -23,11 +25,15 @@ _PREFIXES = {
     "Sales Order": "SO",
     "Sales Invoice": "SI",
     "Payment Entry": "PE",
+    "Delivery Note": "DN",
 }
 _SELLING = ("Sales Order", "Sales Invoice")
 _CENT = Decimal("0.01")
 _SUBMITTED = 1
+_CANCELLED = 2
 _VALIDATION_BODY = {"exc_type": "ValidationError", "_server_messages": "[]"}
+# How Frappe answers a stock ledger that would go negative (read from code).
+_SHORTFALL_BODY = {"exc_type": "NegativeStockError", "_server_messages": "[]"}
 
 
 @dataclass
@@ -36,7 +42,11 @@ class FakeDocuments:
     answers them 500 without committing, `nameless` answers them without
     the stored document's name, and `drops_key` stores them without the key.
     `drift` is added to computed grand totals; `shift` moves an amount from
-    computed taxes to the net total."""
+    computed taxes to the net total. A Delivery Note holding an item in
+    `shortages` is refused on submit for too little stock.
+    `submit_refusals` answers the next submits of a doctype with a plain 417
+    ValidationError; `lost_submits` answers them 500 and holds them until
+    `commit_late`, as a submit ERPNext commits after the client gave up."""
 
     docs: dict[str, list[Document]] = field(default_factory=dict)
     items: dict[str, Document] = field(default_factory=dict)
@@ -54,6 +64,10 @@ class FakeDocuments:
     drops_key: set[str] = field(default_factory=set)
     drift: Decimal = Decimal(0)
     shift: Decimal = Decimal(0)
+    shortages: set[str] = field(default_factory=set)
+    submit_refusals: dict[str, int] = field(default_factory=dict)
+    lost_submits: dict[str, int] = field(default_factory=dict)
+    held_submits: list[tuple[str, Document]] = field(default_factory=list)
     set_values: list[Document] = field(default_factory=list)
     writes: list[tuple[str, str]] = field(default_factory=list)
 
@@ -99,6 +113,8 @@ class FakeDocuments:
             return _ok("data", self.doc(doctype, name))
         if request.method == "POST":
             return self._insert(doctype, json.loads(request.content))
+        if request.method == "DELETE":
+            return self._delete(doctype, name)
         assert request.method == "PUT"
         return self._update(doctype, name, json.loads(request.content))
 
@@ -156,17 +172,73 @@ class FakeDocuments:
         doc["total_taxes_and_charges"] = float(charged - self.shift)
         doc["grand_total"] = float(net + charged + self.drift)
 
+    def _delete(self, doctype: str, name: object) -> httpx.Response:
+        self.writes.append(("delete", doctype))
+        doc = self.doc(doctype, name)
+        if doc["docstatus"] != 0:
+            return httpx.Response(417, json=_VALIDATION_BODY)
+        self.docs[doctype].remove(doc)
+        return httpx.Response(202, json={"message": "ok"})
+
     def _update(self, doctype: str, name: object, update: Document) -> httpx.Response:
         self.writes.append(("submit", doctype))
         doc = self.doc(doctype, name)
+        if (
+            doctype == "Delivery Note"
+            and update.get("docstatus") == _SUBMITTED
+            and any(row["item_code"] in self.shortages for row in _rows(doc))
+        ):
+            return httpx.Response(417, json=_SHORTFALL_BODY)
+        if update.get("docstatus") == _SUBMITTED:
+            if self.submit_refusals.get(doctype):
+                self.submit_refusals[doctype] -= 1
+                return httpx.Response(417, json=_VALIDATION_BODY)
+            if self.lost_submits.get(doctype):
+                self.lost_submits[doctype] -= 1
+                self.held_submits.append((doctype, doc))
+                return httpx.Response(500, json={})
         doc.update(update)
         if update.get("docstatus") == _SUBMITTED:
-            if doctype == "Sales Invoice":
-                doc["outstanding_amount"] = doc["grand_total"]
-                doc["status"] = "Unpaid"
-            if doctype == "Payment Entry":
-                self._settle(doc)
+            self._submit(doctype, doc)
         return _ok("data", doc)
+
+    def commit_late(self) -> None:
+        """Commit the submits `lost_submits` answered 500."""
+        for doctype, doc in self.held_submits:
+            doc["docstatus"] = _SUBMITTED
+            self._submit(doctype, doc)
+        self.held_submits.clear()
+
+    def cancel(self, doctype: str, name: object) -> None:
+        """Cancel a submitted document by hand, as the operator would."""
+        doc = self.doc(doctype, name)
+        assert doc["docstatus"] == _SUBMITTED
+        doc["docstatus"] = _CANCELLED
+        if doctype == "Delivery Note":
+            self._deliver(doc, sign=-1)
+
+    def _submit(self, doctype: str, doc: Document) -> None:
+        if doctype == "Sales Order":
+            for row in _rows(doc):
+                row["delivered_qty"] = 0
+            doc["status"] = "To Deliver and Bill"
+        if doctype == "Delivery Note":
+            self._deliver(doc)
+        if doctype == "Sales Invoice":
+            doc["outstanding_amount"] = doc["grand_total"]
+            doc["status"] = "Unpaid"
+        if doctype == "Payment Entry":
+            self._settle(doc)
+
+    def _deliver(self, note: Document, sign: int = 1) -> None:
+        for row in _rows(note):
+            order = self.doc("Sales Order", row["against_sales_order"])
+            (line,) = [r for r in _rows(order) if r["name"] == row["so_detail"]]
+            delivered = sign * _float(row["qty"])
+            line["delivered_qty"] = _float(line["delivered_qty"]) + delivered
+            rows = _rows(order)
+            done = all(_float(r["delivered_qty"]) >= _float(r["qty"]) for r in rows)
+            order["status"] = "Completed" if done else "To Deliver and Bill"
 
     def _settle(self, payment: Document) -> None:
         references = payment["references"]
@@ -187,7 +259,7 @@ class FakeDocuments:
                 "shopify_order_id": order.get("shopify_order_id"),
                 "item_code": row["item_code"],
                 "stock_qty": row["qty"],
-                "delivered_qty": 0,
+                "delivered_qty": row["delivered_qty"],
                 "conversion_factor": 1,
                 "warehouse": row["warehouse"],
                 "delivered_by_supplier": 0,
@@ -201,6 +273,10 @@ def _rows(doc: Mapping[str, object]) -> list[Document]:
     rows = doc["items"]
     assert isinstance(rows, list)
     return rows
+
+
+def _float(value: object) -> float:
+    return float(str(value))
 
 
 def _matches(row: Mapping[str, object], condition: list[object]) -> bool:

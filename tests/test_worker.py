@@ -21,7 +21,14 @@ from helpers import (
     make_config,
     make_orders_config,
 )
-from order_fixtures import FakeOrderShop, agreement, order_node, product_sale
+from order_fixtures import (
+    FakeOrderShop,
+    agreement,
+    fulfillment,
+    order_node,
+    product_sale,
+)
+from order_fixtures import transaction as order_transaction
 
 from shopify_erpnext_connector import worker as worker_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
@@ -2214,9 +2221,16 @@ def test_the_loop_backs_up_the_store_between_passes(world: World) -> None:
 
 
 def orders_world(
-    tmp_path: Path, mode: OrderMode = OrderMode.ON, **orders: object
+    tmp_path: Path,
+    mode: OrderMode = OrderMode.ON,
+    *,
+    email_enabled: bool = False,
+    **orders: object,
 ) -> World:
-    config = replace(make_config(), orders=replace(make_orders_config(), **orders))
+    config = replace(
+        make_config(email_enabled=email_enabled),
+        orders=replace(make_orders_config(), **orders),
+    )
     world = World(tmp_path / "connector.sqlite3", config)
     with transaction(world.store):
         set_order_mode(world.store, mode, NOW - timedelta(hours=1))
@@ -2509,3 +2523,78 @@ def test_erpnexts_time_zone_is_read_once(tmp_path: Path) -> None:
 
     assert world.erpnext.time_zone_reads == 1
     world.store.close()
+
+
+# Fulfillments
+
+
+SHORTFALL_DELAY = make_orders_config().shortfall_email_delay
+# The pass that books the order and first tries its Delivery Note.
+FIRST_TRY = NOW + SETTLE
+
+
+def short_world(tmp_path: Path, *, email_enabled: bool = False) -> World:
+    """Order 1001, fulfilled and booked, its Delivery Note short of stock."""
+    world = orders_world(tmp_path, email_enabled=email_enabled)
+    world.bind(1, actual=3)
+    node = placed_order(1)
+    node["fulfillments"] = [fulfillment(1, "SUCCESS", NOW - SECOND)]
+    world.shopify.order_shop.add(node)
+    world.erpnext.documents.shortages.add(item_code(1))
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(FIRST_TRY)
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == [order_id(1)]
+    return world
+
+
+def test_a_shortfall_does_not_hold_back_a_later_payment(tmp_path: Path) -> None:
+    world = short_world(tmp_path)
+    payment = order_transaction(1, "SALE", "SUCCESS", FIRST_TRY, "10.00")
+    payment["gateway"] = "shopify_payments"
+    world.shopify.order_shop.update(
+        int(order_id(1)), FIRST_TRY + SECOND, transactions=[payment]
+    )
+
+    world.worker.run_pass(FIRST_TRY + MAX_RETRY_BACKOFF)
+
+    assert len(world.erpnext.documents.submitted("Payment Entry")) == 1
+    assert world.erpnext.documents.submitted("Delivery Note") == []
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == [order_id(1)]
+    world.store.close()
+
+
+def test_a_shortfall_cleared_within_its_delay_is_never_emailed(
+    tmp_path: Path,
+) -> None:
+    world = short_world(tmp_path, email_enabled=True)
+    world.erpnext.documents.shortages.clear()
+
+    world.worker.run_pass(FIRST_TRY + HOUR)
+
+    assert len(world.erpnext.documents.submitted("Delivery Note")) == 1
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    world.worker.run_pass(FIRST_TRY + 2 * SHORTFALL_DELAY)
+    assert shortfall_emails(world) == 0
+    world.store.close()
+
+
+def test_a_shortfall_lasting_past_its_delay_is_emailed_once(tmp_path: Path) -> None:
+    world = short_world(tmp_path, email_enabled=True)
+
+    world.worker.run_pass(FIRST_TRY + SHORTFALL_DELAY - SECOND)
+    assert shortfall_emails(world) == 0
+
+    world.worker.run_pass(FIRST_TRY + SHORTFALL_DELAY)
+    world.worker.run_pass(FIRST_TRY + SHORTFALL_DELAY + MAX_RETRY_BACKOFF)
+    assert shortfall_emails(world) == 1
+    stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
+    assert stored is not None
+    assert not stored.email_pending
+    world.store.close()
+
+
+def shortfall_emails(world: World) -> int:
+    """The shortfall's send attempts; the order also gets a VAT ID notice."""
+    stored = get_problem(world.store, ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
+    assert stored is not None
+    return stored.email_attempts

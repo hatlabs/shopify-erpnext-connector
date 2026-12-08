@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from helpers import make_orders_config
 
 from shopify_erpnext_connector.config import Environment
 from shopify_erpnext_connector.problems import (
@@ -29,6 +30,7 @@ NOW = datetime(2026, 11, 12, 10, 0, tzinfo=UTC)
 LATER = NOW + timedelta(minutes=5)
 VARIANT = "gid://shopify/ProductVariant/1001"
 OTHER_VARIANT = "gid://shopify/ProductVariant/1002"
+ORDERS = make_orders_config()
 
 
 def unbound(subject: str = VARIANT, sku: str = "TEST-SKU-001") -> Problem:
@@ -171,7 +173,7 @@ def test_problem_absent_on_a_later_pass_is_resolved_without_email(
     assert stored.resolved_at == utc_timestamp(LATER)
     assert not stored.email_pending
     assert open_problems(store) == []
-    assert count_unsent_emails(store) == 0
+    assert count_unsent_emails(store, ORDERS, NOW) == 0
 
 
 def test_resolved_problem_that_reopens_is_emailed_again(
@@ -352,10 +354,10 @@ def test_unsent_count_covers_open_problems_awaiting_delivery(
     record_communication(store, stored, "COMM-0001")
 
     # Handed to ERPNext but not yet Sent still counts.
-    assert count_unsent_emails(store) == 2
+    assert count_unsent_emails(store, ORDERS, NOW) == 2
 
     record_delivered(store, stored)
-    assert count_unsent_emails(store) == 1
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
 
 
 def test_problem_key_and_show_command_name_the_problem() -> None:
@@ -431,3 +433,14 @@ def test_a_failed_order_event_is_no_notice(store: sqlite3.Connection) -> None:
     resolve_delivered_notices(store, LATER)
 
     assert [p.subject for p in open_problems(store)] == ["1001"]
+
+
+def test_unsent_count_leaves_out_a_shortfall_within_its_email_delay(
+    store: sqlite3.Connection,
+) -> None:
+    shortfall = Problem(ProblemKind.ORDER_STOCK_SHORTFALL, "1001", {"Order": "#1001"})
+    record_check(store, ProblemKind.ORDER_STOCK_SHORTFALL, [shortfall], NOW)
+    due = NOW + ORDERS.shortfall_email_delay
+
+    assert count_unsent_emails(store, ORDERS, due - timedelta(seconds=1)) == 0
+    assert count_unsent_emails(store, ORDERS, due) == 1

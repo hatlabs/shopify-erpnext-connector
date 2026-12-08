@@ -15,6 +15,7 @@ from order_fixtures import (
     FakeOrderShop,
     Node,
     agreement,
+    fulfillment,
     order_node,
     other_sale,
     product_sale,
@@ -55,6 +56,8 @@ from shopify_erpnext_connector.intake import (
 from shopify_erpnext_connector.problems import (
     ProblemKind,
     StoredProblem,
+    count_unsent_emails,
+    get_problem,
     open_problems,
 )
 from shopify_erpnext_connector.shopify import ShopifyClient
@@ -457,6 +460,7 @@ class World:
         sales: list[Node],
         *,
         transactions: list[Node] | None = None,
+        fulfillments: list[Node] | None = None,
         country: str = "FI",
         tax_id: str | None = None,
         guest: bool = False,
@@ -468,6 +472,7 @@ class World:
                 created_at=CREATED,
                 agreements=[agreement(n, "ORDER", CREATED, sales)],
                 transactions=transactions,
+                fulfillments=fulfillments,
                 country=country,
                 tax_id=tax_id,
                 guest=guest,
@@ -1237,3 +1242,758 @@ def _items(doc: Document) -> list[Document]:
     rows = doc["items"]
     assert isinstance(rows, list)
     return rows
+
+
+# Fulfillments to Delivery Notes
+
+
+FULFILLED = CREATED + MINUTE
+AFTER = SETTLED + MINUTE
+TWO_LINES = [product_sale(1, 1, "10.00"), product_sale(2, 1, "20.00")]
+
+
+def shipped(
+    n: int,
+    lines: list[tuple[int, int]],
+    status: str = "SUCCESS",
+    at: datetime = FULFILLED,
+    updated: datetime | None = None,
+) -> Node:
+    """Fulfillment `n` of (line item, quantity) `lines`."""
+    return fulfillment(n, status, at, updated, lines)
+
+
+def fulfillment_key(n: int, status: str = "SUCCESS") -> str:
+    return f"gid://shopify/Fulfillment/{n}#{status}"
+
+
+def hand_made_note(name: str = "DN-HAND", docstatus: int = 1) -> Document:
+    """A Delivery Note for fulfillment 1 made in ERPNext, not by the connector."""
+    return {"name": name, "shopify_fulfillment_id": "1", "docstatus": docstatus}
+
+
+def rows_of(note: Document) -> list[tuple[object, object, object, object]]:
+    return [
+        (row["item_code"], row["qty"], row["against_sales_order"], row["so_detail"])
+        for row in _items(note)
+    ]
+
+
+def test_a_fulfillment_becomes_a_delivery_note_against_the_sales_order(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+
+    result = world.run()
+
+    assert result == BookingPass(progressed=(ORDER_ID,))
+    (order,) = world.erpnext.submitted("Sales Order")
+    (note,) = world.erpnext.submitted("Delivery Note")
+    so = order["name"]
+    # One Shopify line became two rows a cent apart; both are delivered.
+    assert rows_of(note) == [
+        (item(1), 1, so, f"{so}-I1"),
+        (item(1), 1, so, f"{so}-I2"),
+    ]
+    assert [row["rate"] for row in _items(note)] == [14.34, 14.35]
+    assert note["connector_key"] == f"{fulfillment_key(1)}:delivery-note"
+    assert note["shopify_fulfillment_id"] == "1"
+    assert note["shopify_order_id"] == ORDER_ID
+    assert note["shopify_order_number"] == "#1001"
+    assert note["customer"] == order["customer"]
+    assert note["set_warehouse"] == WAREHOUSE
+    assert note["naming_series"] == ORDERS.naming_series.delivery_note
+    # ERPNext dates a Delivery Note when it is submitted, so one that waited
+    # for stock is not dated before the stock arrived.
+    assert "posting_date" not in note
+    assert "taxes" not in note
+    assert order["status"] == "Completed"
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert world.actions() == ["classified", "booked", "delivered"]
+    detail = order_record(world.store, ORDER_ID)[-1].detail
+    assert detail["delivery note"] == note["name"]
+    assert detail["lines"] == [[item(1), 2]]
+
+
+def test_two_fulfillments_make_two_delivery_notes(world: World) -> None:
+    world.bind(1)
+    world.bind(2)
+    world.place(
+        1001,
+        TWO_LINES,
+        fulfillments=[
+            shipped(1, [(1, 1)]),
+            shipped(2, [(2, 1)], at=FULFILLED + MINUTE),
+        ],
+    )
+
+    world.run()
+
+    first, second = world.erpnext.submitted("Delivery Note")
+    assert rows_of(first) == [(item(1), 1, "SO-0001", "SO-0001-I1")]
+    assert rows_of(second) == [(item(2), 1, "SO-0001", "SO-0001-I2")]
+    assert (first["shopify_fulfillment_id"], second["shopify_fulfillment_id"]) == (
+        "1",
+        "2",
+    )
+    assert world.erpnext.doc("Sales Order", "SO-0001")["status"] == "Completed"
+
+
+def test_fulfillments_of_one_line_deliver_its_rows_in_turn(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 1)])])
+    world.run()
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[shipped(1, [(1, 1)]), shipped(2, [(1, 1)], at=AFTER)],
+    )
+
+    world.run(AFTER + MINUTE)
+
+    first, second = world.erpnext.submitted("Delivery Note")
+    assert rows_of(first) == [(item(1), 1, "SO-0001", "SO-0001-I1")]
+    assert rows_of(second) == [(item(1), 1, "SO-0001", "SO-0001-I2")]
+
+
+def test_a_fulfillment_delivers_the_item_bound_when_the_order_was_placed(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2)
+    world.place(1001, TWO_LINES)
+    world.run()
+    # An accepted SKU change binds variant 1 to item 2 after the placement.
+    world.store.execute("DELETE FROM bindings WHERE variant_id = ?", (variant(2),))
+    world.store.execute(
+        "UPDATE bindings SET item_code = ? WHERE variant_id = ?",
+        (item(2), variant(1)),
+    )
+    world.shop.update(1001, AFTER, fulfillments=[shipped(1, [(1, 1)], at=AFTER)])
+
+    world.run(AFTER + MINUTE)
+
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert rows_of(note) == [(item(1), 1, "SO-0001", "SO-0001-I1")]
+
+
+def test_a_fulfillment_waits_for_its_orders_placement(world: World) -> None:
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+
+    world.run()
+
+    assert world.erpnext.writes == []
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+
+    world.bind(1)
+    world.run(AFTER)
+
+    assert len(world.erpnext.submitted("Delivery Note")) == 1
+
+
+@pytest.mark.parametrize("status", ["OPEN", "PENDING", "ERROR", "FAILURE"])
+def test_a_fulfillment_that_did_not_ship_makes_no_delivery_note(
+    world: World, status: str
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)], status)])
+
+    result = world.run()
+
+    assert result.progressed == (ORDER_ID,)
+    assert world.erpnext.of("Delivery Note") == []
+    assert world.statuses()[fulfillment_key(1, status)] is EventStatus.SKIPPED
+
+
+def test_a_shortfall_keeps_the_draft_until_stock_is_booked(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+
+    first = world.run()
+    world.run(AFTER)
+
+    assert first.failed == (ORDER_ID,)
+    (draft,) = world.erpnext.of("Delivery Note")
+    assert draft["docstatus"] == 0
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.FAILED
+    (problem,) = world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL)
+    assert problem.subject == ORDER_ID
+    assert problem.details["Reason"] == (
+        "ERPNext has too little stock to submit the Delivery Note"
+        f" {draft['name']} (NegativeStockError)"
+    )
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert world.actions() == ["classified", "booked", "failed"]
+
+    world.erpnext.shortages.clear()
+    result = world.run(AFTER + MINUTE)
+
+    assert result.progressed == (ORDER_ID,)
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert note["name"] == draft["name"]
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    assert world.actions()[-1] == "delivered"
+
+
+def test_a_payment_halt_stops_the_fulfillments_of_the_same_pass(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(
+        1001,
+        DOMESTIC,
+        transactions=[sale_event(1)],
+        fulfillments=[shipped(1, [(1, 2)])],
+    )
+    world.erpnext.drops_key.add("Payment Entry")
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    assert len(world.open_of(ProblemKind.ORDER_EVENT_HALTED)) == 1
+    assert world.erpnext.of("Delivery Note") == []
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+
+
+def test_a_delivery_halt_stops_the_cancellations_of_the_same_pass(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2)
+    world.place(
+        1001,
+        TWO_LINES,
+        fulfillments=[
+            shipped(1, [(1, 1)]),
+            shipped(2, [(2, 1)], "CANCELLED", at=FULFILLED + MINUTE),
+        ],
+    )
+    world.erpnext.drops_key.add("Delivery Note")
+
+    world.run()
+
+    assert len(world.open_of(ProblemKind.ORDER_EVENT_HALTED)) == 1
+    assert world.statuses()[fulfillment_key(2, "CANCELLED")] is EventStatus.PENDING
+
+
+def test_a_shortfall_holds_back_later_fulfillments_but_not_payments(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2)
+    world.place(
+        1001,
+        TWO_LINES,
+        transactions=[sale_event(1, amount="30.00")],
+        fulfillments=[
+            shipped(1, [(1, 1)]),
+            shipped(2, [(2, 1)], at=FULFILLED + MINUTE),
+        ],
+    )
+    world.erpnext.shortages.add(item(1))
+
+    world.run()
+
+    assert len(world.erpnext.submitted("Payment Entry")) == 1
+    (draft,) = world.erpnext.of("Delivery Note")
+    assert rows_of(draft)[0][0] == item(1)
+    assert world.statuses()[fulfillment_key(2)] is EventStatus.PENDING
+
+
+def test_a_hand_made_delivery_note_resolves_a_shortfall(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+    world.run()
+    hand_made = hand_made_note()
+    world.erpnext.docs["Delivery Note"].append(hand_made)
+
+    result = world.run(AFTER)
+
+    assert result.progressed == (ORDER_ID,)
+    assert world.erpnext.of("Delivery Note") == [hand_made]
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.APPLIED
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    last = order_record(world.store, ORDER_ID)[-1]
+    assert last.action == "delivered"
+    assert last.detail["delivery note"] == "DN-HAND"
+    assert last.detail["made by hand"] is True
+
+
+def test_a_hand_made_delivery_note_found_first_is_not_doubled(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    hand_made = hand_made_note()
+    world.erpnext.docs["Delivery Note"] = [hand_made]
+
+    world.run()
+
+    assert world.erpnext.of("Delivery Note") == [hand_made]
+    assert ("insert", "Delivery Note") not in world.erpnext.writes
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.APPLIED
+
+
+def test_two_delivery_notes_for_one_fulfillment_block_it(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.docs["Delivery Note"] = [
+        hand_made_note(name) for name in ("DN-HAND-1", "DN-HAND-2")
+    ]
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        "Delivery Notes DN-HAND-1, DN-HAND-2 already carry this fulfillment"
+    )
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+
+
+def test_a_draft_not_the_connectors_blocks_the_fulfillment(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.docs["Delivery Note"] = [hand_made_note(docstatus=0)]
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        "Delivery Note DN-HAND already carries this fulfillment"
+    )
+    assert ("insert", "Delivery Note") not in world.erpnext.writes
+
+
+def test_a_fulfilled_line_not_on_the_sales_order_is_flagged(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2), (7, 1)])])
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    assert world.erpnext.of("Delivery Note") == []
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        "Shopify line item 7 is not in the order's placement, so not on its Sales Order"
+    )
+
+
+def test_a_hand_made_delivery_note_settles_a_line_not_on_the_sales_order(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2), (7, 1)])])
+    world.run()
+    world.erpnext.docs["Delivery Note"] = [hand_made_note()]
+
+    result = world.run(AFTER)
+
+    assert result.progressed == (ORDER_ID,)
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.APPLIED
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+
+
+def test_a_fulfillment_beyond_the_undelivered_quantity_is_flagged(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 3)])])
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        f"Item {item(1)}: 3 fulfilled, 2 left to deliver on Sales Order SO-0001"
+    )
+
+
+def test_a_fulfillment_cancelled_after_its_delivery_note_is_flagged(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.run()
+    world.shop.update(
+        1001, AFTER, fulfillments=[shipped(1, [(1, 2)], "CANCELLED", updated=AFTER)]
+    )
+
+    world.run(AFTER + MINUTE)
+
+    (note,) = world.erpnext.submitted("Delivery Note")
+    (notice,) = world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED)
+    assert notice.subject == fulfillment_key(1, "CANCELLED")
+    assert notice.details["Delivery Note"] == note["name"]
+    assert world.statuses()[fulfillment_key(1, "CANCELLED")] is EventStatus.APPLIED
+    assert world.actions()[-1] == "flagged"
+
+
+def test_a_refulfillment_names_the_cancelled_fulfillments_delivery_note(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.run()
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[
+            shipped(1, [(1, 2)], "CANCELLED", updated=AFTER),
+            shipped(2, [(1, 2)], at=AFTER),
+        ],
+    )
+
+    result = world.run(AFTER + MINUTE)
+
+    assert result.failed == (ORDER_ID,)
+    (old,) = world.erpnext.submitted("Delivery Note")
+    assert old["shopify_fulfillment_id"] == "1"
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        f"Item {item(1)}: 2 fulfilled, 0 left to deliver on Sales Order SO-0001;"
+        f" Delivery Note {old['name']} still delivers cancelled fulfillment 1:"
+        f" if this fulfillment replaces it, cancel {old['name']} and the"
+        " connector then makes this fulfillment's Delivery Note"
+    )
+
+    world.erpnext.cancel("Delivery Note", old["name"])
+    result = world.run(AFTER + 2 * MINUTE)
+
+    assert result.progressed == (ORDER_ID,)
+    (new,) = world.erpnext.submitted("Delivery Note")
+    assert new["shopify_fulfillment_id"] == "2"
+    assert rows_of(new) == rows_of(old)
+    assert world.statuses()[fulfillment_key(2)] is EventStatus.APPLIED
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+
+
+def test_a_fulfillment_cancelled_while_short_withdraws_its_draft(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+    world.run()
+    world.shop.update(
+        1001, AFTER, fulfillments=[shipped(1, [(1, 2)], "CANCELLED", updated=AFTER)]
+    )
+
+    result = world.run(AFTER + MINUTE)
+
+    assert result.progressed == (ORDER_ID,)
+    assert world.erpnext.of("Delivery Note") == []
+    statuses = world.statuses()
+    assert statuses[fulfillment_key(1)] is EventStatus.SKIPPED
+    assert statuses[fulfillment_key(1, "CANCELLED")] is EventStatus.SKIPPED
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    assert world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED) == []
+    withdrawn = order_record(world.store, ORDER_ID)[-2]
+    assert withdrawn.action == "skipped"
+    assert withdrawn.detail["deleted draft"] == "DN-0001"
+
+
+def test_a_cancellation_behind_a_shortfall_is_flagged_at_once(world: World) -> None:
+    world.bind(1)
+    world.bind(2)
+    delivered = shipped(1, [(1, 1)])
+    short = shipped(2, [(2, 1)], at=FULFILLED + MINUTE)
+    world.place(1001, TWO_LINES, fulfillments=[delivered, short])
+    world.erpnext.shortages.add(item(2))
+    world.run()
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[shipped(1, [(1, 1)], "CANCELLED", updated=AFTER), short],
+    )
+
+    result = world.run(AFTER + MINUTE)
+
+    assert result.failed == (ORDER_ID,)
+    statuses = world.statuses()
+    assert statuses[fulfillment_key(2)] is EventStatus.FAILED
+    assert statuses[fulfillment_key(1, "CANCELLED")] is EventStatus.APPLIED
+    (notice,) = world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED)
+    assert notice.subject == fulfillment_key(1, "CANCELLED")
+    assert len(world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL)) == 1
+
+
+def test_a_fulfillment_held_back_then_cancelled_is_withdrawn(world: World) -> None:
+    world.bind(1)
+    world.bind(2)
+    short = shipped(1, [(1, 1)])
+    held = shipped(2, [(2, 1)], at=FULFILLED + MINUTE)
+    world.place(1001, TWO_LINES, fulfillments=[short, held])
+    world.erpnext.shortages.add(item(1))
+    world.run()
+    assert world.statuses()[fulfillment_key(2)] is EventStatus.PENDING
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[short, shipped(2, [(2, 1)], "CANCELLED", updated=AFTER)],
+    )
+
+    world.run(AFTER + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[fulfillment_key(1)] is EventStatus.FAILED
+    assert statuses[fulfillment_key(2)] is EventStatus.SKIPPED
+    assert statuses[fulfillment_key(2, "CANCELLED")] is EventStatus.SKIPPED
+    (draft,) = world.erpnext.of("Delivery Note")
+    assert draft["shopify_fulfillment_id"] == "1"
+
+
+def test_a_short_fulfillment_settled_by_hand_then_cancelled_is_delivered(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+    world.run()
+    hand_made = hand_made_note()
+    world.erpnext.docs["Delivery Note"].append(hand_made)
+    world.shop.update(
+        1001, AFTER, fulfillments=[shipped(1, [(1, 2)], "CANCELLED", updated=AFTER)]
+    )
+
+    result = world.run(AFTER + MINUTE)
+
+    assert result.progressed == (ORDER_ID,)
+    assert world.erpnext.of("Delivery Note") == [hand_made]
+    statuses = world.statuses()
+    assert statuses[fulfillment_key(1)] is EventStatus.APPLIED
+    assert statuses[fulfillment_key(1, "CANCELLED")] is EventStatus.APPLIED
+    delivered = order_record(world.store, ORDER_ID)[-2]
+    assert delivered.action == "delivered"
+    assert delivered.detail["delivery note"] == "DN-HAND"
+    assert delivered.detail["made by hand"] is True
+    assert delivered.detail["deleted draft"] == "DN-0001"
+    (notice,) = world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED)
+    assert notice.details["Delivery Note"] == "DN-HAND"
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+
+
+def test_a_hand_made_draft_after_a_shortfall_replaces_it_with_a_failure(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+    world.run()
+    world.erpnext.docs["Delivery Note"].append(hand_made_note(docstatus=0))
+
+    result = world.run(AFTER)
+
+    assert result.failed == (ORDER_ID,)
+    (problem,) = open_problems(world.store)
+    assert problem.kind is ProblemKind.ORDER_DELIVERY_FAILED
+    assert problem.details["Reason"] == (
+        "Delivery Notes DN-0001, DN-HAND already carry this fulfillment"
+    )
+    shortfall = get_problem(world.store, ProblemKind.ORDER_STOCK_SHORTFALL, ORDER_ID)
+    assert shortfall is not None
+    assert shortfall.resolved_at is not None
+
+
+def test_a_refused_delivery_note_fails_only_the_fulfillment(world: World) -> None:
+    world.bind(1)
+    world.place(
+        1001,
+        DOMESTIC,
+        transactions=[sale_event(1)],
+        fulfillments=[shipped(1, [(1, 2)])],
+    )
+    world.erpnext.refusals["Delivery Note"] = 1
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    assert len(world.erpnext.submitted("Payment Entry")) == 1
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        "ERPNext refused the Delivery Note (417 ValidationError)"
+    )
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+
+    world.run(AFTER)
+
+    assert len(world.erpnext.submitted("Delivery Note")) == 1
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+
+
+def test_a_delivery_note_submit_refused_for_another_reason_is_emailed_at_once(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.submit_refusals["Delivery Note"] = 1
+
+    result = world.run()
+
+    assert result.failed == (ORDER_ID,)
+    (draft,) = world.erpnext.of("Delivery Note")
+    assert draft["docstatus"] == 0
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        "ERPNext refused the Delivery Note (417 ValidationError)"
+    )
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    assert count_unsent_emails(world.store, ORDERS, SETTLED) == 1
+
+
+def test_a_delivery_note_submit_committed_unanswered_is_delivered_next_pass(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.lost_submits["Delivery Note"] = 1
+
+    first = world.run()
+
+    assert first == BookingPass(unsettled=(ORDER_ID,))
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+
+    world.erpnext.commit_late()
+    result = world.run(AFTER)
+
+    assert result.progressed == (ORDER_ID,)
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert world.erpnext.of("Delivery Note") == [note]
+    assert world.erpnext.writes.count(("submit", "Delivery Note")) == 1
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.APPLIED
+    assert open_problems(world.store) == []
+    last = order_record(world.store, ORDER_ID)[-1]
+    assert last.action == "delivered"
+    assert last.detail["delivery note"] == note["name"]
+
+
+def test_a_lost_delivery_note_insert_is_left_to_the_next_pass(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.lost["Delivery Note"] = 1
+
+    first = world.run()
+
+    assert first == BookingPass(unsettled=(ORDER_ID,))
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+
+    world.run(AFTER)
+
+    assert len(world.erpnext.submitted("Delivery Note")) == 1
+
+
+def test_a_server_error_on_a_delivery_read_ends_the_pass(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.run()
+    world.shop.update(1001, AFTER, fulfillments=[shipped(1, [(1, 2)], at=AFTER)])
+    poll_orders(
+        world.store,
+        world.shopify_client,
+        world.erpnext_client,
+        world.config,
+        order_settings(world.store),
+        AFTER,
+    )
+
+    def down(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/resource/Delivery"):
+            return httpx.Response(503, json={})
+        return world.erpnext(request)
+
+    erpnext = ErpNextClient(
+        world.config,
+        httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(down)),
+        sleep=lambda _: None,
+    )
+    result = book_orders(
+        world.store,
+        erpnext,
+        world.config,
+        order_settings(world.store),
+        AFTER,
+        HELSINKI,
+        bool,
+        lambda _order_id: 0,
+    )
+
+    assert result == BookingPass(unsettled=(ORDER_ID,), ended=True)
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+
+
+def test_dry_run_records_what_it_would_deliver(tmp_path: Path) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+
+    world.run()
+
+    assert world.erpnext.writes == []
+    assert world.actions() == ["classified", "would book", "would deliver"]
+    detail = order_record(world.store, ORDER_ID)[-1].detail
+    assert detail["lines"] == [[item(1), 2]]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    world.store.close()
+
+
+def test_dry_run_blocks_a_fulfillment_beyond_the_placed_quantity(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 3)])])
+
+    world.run()
+
+    assert world.actions() == ["classified", "would book", "would block"]
+    assert order_record(world.store, ORDER_ID)[-1].detail["reasons"] == [
+        f"Item {item(1)}: 3 fulfilled, 2 left to deliver on the order's Sales Order"
+    ]
+    world.store.close()
+
+
+def test_dry_run_counts_what_earlier_fulfillments_would_deliver(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(
+        1001,
+        DOMESTIC,
+        fulfillments=[
+            shipped(1, [(1, 1)]),
+            shipped(2, [(1, 1)], at=FULFILLED + MINUTE),
+            shipped(3, [(1, 1)], at=FULFILLED + 2 * MINUTE),
+        ],
+    )
+
+    world.run()
+
+    assert world.actions() == [
+        "classified",
+        "would book",
+        "would deliver",
+        "would deliver",
+        "would block",
+    ]
+    assert order_record(world.store, ORDER_ID)[-1].detail["reasons"] == [
+        f"Item {item(1)}: 1 fulfilled, 0 left to deliver on the order's Sales Order"
+    ]
+    world.store.close()
+
+
+def test_dry_run_records_a_blocked_fulfillment_once(tmp_path: Path) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(7, 1)])])
+
+    world.run()
+    world.run(AFTER)
+
+    assert world.actions() == ["classified", "would book", "would block"]
+    assert open_problems(world.store) == []
+    world.store.close()

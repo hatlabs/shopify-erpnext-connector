@@ -26,9 +26,10 @@ Sales Order is checked after each read of the order, by a later poll if this
 one fails first, and while the order is flagged.
 Every other order is connector-owned. A connector-owned order that gets the
 tag before any of its events was applied becomes ERPNext-first: the tag can
-be added after the order is created. Until edits, refunds and cancellations
-are applied automatically (step B2), those of connector-owned orders are
-recorded as manual and emailed once.
+be added after the order is created. A connector-owned order's placement,
+payments and fulfillments wait as pending for booking. Until edits, refunds
+and cancellations are applied automatically (step B2), those of
+connector-owned orders are recorded as manual and emailed once.
 
 Manual events are emailed as notices: one problem per order read that found
 new manual events, resolved once its email is delivered. In dry-run nothing

@@ -1,12 +1,19 @@
 import json
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
-from helpers import EMAIL_RECIPIENT, EMAIL_SENDER, ERPNEXT_URL, make_config
+from helpers import (
+    EMAIL_RECIPIENT,
+    EMAIL_SENDER,
+    ERPNEXT_URL,
+    make_config,
+    make_orders_config,
+)
 
 from shopify_erpnext_connector.config import Config, Environment
 from shopify_erpnext_connector.erpnext import MAX_ATTEMPTS, ErpNextClient
@@ -28,6 +35,7 @@ from shopify_erpnext_connector.problems import (
 from shopify_erpnext_connector.store import open_store
 
 NOW = datetime(2026, 11, 12, 10, 0, tzinfo=UTC)
+ORDERS = make_orders_config()
 VARIANT = "gid://shopify/ProductVariant/1001"
 OTHER_VARIANT = "gid://shopify/ProductVariant/1002"
 # run_pass sends from production by default.
@@ -274,14 +282,14 @@ def test_delivery_not_sent_keeps_the_email_pending_and_counted(
     run_pass(store, erpnext, [unbound()])
 
     assert is_pending(store)
-    assert count_unsent_emails(store) == 1
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
 
     erpnext.set_status("comm0001", "Sent")
     run_pass(store, erpnext, [unbound()])
 
     assert len(erpnext.make_calls) == 1
     assert not is_pending(store)
-    assert count_unsent_emails(store) == 0
+    assert count_unsent_emails(store, ORDERS, NOW) == 0
 
 
 def test_email_read_before_its_status_was_seen_counts_as_delivered(
@@ -342,7 +350,7 @@ def test_no_email_after_the_attempts_run_out_and_it_counts_as_unsent(
 
     assert len(erpnext.make_calls) == MAX_EMAIL_ATTEMPTS
     assert is_pending(store)
-    assert count_unsent_emails(store) == 1
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
 
 
 def test_changed_fingerprint_resets_the_attempts(
@@ -400,7 +408,7 @@ def test_sending_disabled_records_the_problem_without_calling_erpnext(
 
     assert erpnext.requests == []
     assert is_pending(store)
-    assert count_unsent_emails(store) == 1
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
 
 
 def test_resolved_problem_is_not_sent(
@@ -492,7 +500,7 @@ def test_queued_email_is_rechecked_each_pass_without_resending(
 
     assert len(erpnext.make_calls) == 1
     assert email_attempts(store) == 1
-    assert count_unsent_emails(store) == 1
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
 
     erpnext.set_status("comm0001", "Sent")
     run_pass(
@@ -516,6 +524,26 @@ def test_order_failed_email_warns_that_booking_by_hand_books_twice() -> None:
     assert "twice" in text.what_to_do
 
 
+@pytest.mark.parametrize(
+    "kind", [ProblemKind.ORDER_DELIVERY_FAILED, ProblemKind.ORDER_STOCK_SHORTFALL]
+)
+def test_delivery_emails_say_payments_may_wait_for_the_next_retry(
+    kind: ProblemKind,
+) -> None:
+    text = KIND_TEXTS[kind]
+
+    assert "payments do not" not in text.what_is_wrong
+    assert "payments are still booked" in text.what_is_wrong
+    assert "next retry" in text.what_is_wrong
+
+
+def test_cancelled_fulfillment_email_covers_a_replacement_fulfillment() -> None:
+    text = KIND_TEXTS[ProblemKind.ORDER_FULFILLMENT_CANCELLED]
+
+    assert "a new Shopify fulfillment replaces this one" in text.what_to_do
+    assert "Do not amend it" in text.what_to_do
+
+
 def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
     text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
 
@@ -523,3 +551,77 @@ def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
     assert "by hand" in text.what_to_do
     assert "twice" not in text.what_to_do
     assert "books the order itself" not in text.what_to_do
+
+
+SHORTFALL_DELAY = ORDERS.shortfall_email_delay
+
+
+def shortfall(last_tried: datetime = NOW) -> Problem:
+    return Problem(
+        kind=ProblemKind.ORDER_STOCK_SHORTFALL,
+        subject="1001",
+        details={"Order": "#1001", "Reason": "Too little stock"},
+        context={"Last tried": last_tried.isoformat()},
+    )
+
+
+def shortfall_pass(
+    store: sqlite3.Connection,
+    erpnext: FakeErpNext,
+    found: list[Problem],
+    now: datetime,
+) -> None:
+    config = replace(
+        make_config(environment=Environment.PRODUCTION, email_enabled=True),
+        orders=ORDERS,
+    )
+    run_pass(
+        store,
+        erpnext,
+        found,
+        kind=ProblemKind.ORDER_STOCK_SHORTFALL,
+        config=config,
+        now=now,
+    )
+
+
+def test_a_shortfall_is_not_emailed_within_its_delay(
+    store: sqlite3.Connection, erpnext: FakeErpNext
+) -> None:
+    shortfall_pass(store, erpnext, [shortfall()], NOW)
+    later = NOW + SHORTFALL_DELAY - ONE_SECOND
+    shortfall_pass(store, erpnext, [shortfall(later)], later)
+
+    assert erpnext.make_calls == []
+    stored = get_problem(store, ProblemKind.ORDER_STOCK_SHORTFALL, "1001")
+    assert stored is not None
+    assert stored.email_pending
+    assert stored.email_attempts == 0
+
+
+def test_a_shortfall_lasting_past_its_delay_is_emailed_once(
+    store: sqlite3.Connection, erpnext: FakeErpNext
+) -> None:
+    shortfall_pass(store, erpnext, [shortfall()], NOW)
+    # The context changes on every retry; the delay runs from the opening.
+    for hours in (1, 12, 23):
+        moment = NOW + timedelta(hours=hours)
+        shortfall_pass(store, erpnext, [shortfall(moment)], moment)
+    due = NOW + SHORTFALL_DELAY
+    shortfall_pass(store, erpnext, [shortfall(due)], due)
+    shortfall_pass(store, erpnext, [shortfall(due + ONE_SECOND)], due + ONE_SECOND)
+
+    assert len(erpnext.make_calls) == 1
+
+
+def test_a_shortfall_resolved_within_its_delay_is_never_emailed(
+    store: sqlite3.Connection, erpnext: FakeErpNext
+) -> None:
+    shortfall_pass(store, erpnext, [shortfall()], NOW)
+    shortfall_pass(store, erpnext, [], NOW + timedelta(hours=1))
+    shortfall_pass(store, erpnext, [], NOW + 2 * SHORTFALL_DELAY)
+
+    assert erpnext.make_calls == []
+    stored = get_problem(store, ProblemKind.ORDER_STOCK_SHORTFALL, "1001")
+    assert stored is not None
+    assert stored.resolved_at is not None

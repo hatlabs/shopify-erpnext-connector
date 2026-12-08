@@ -67,6 +67,8 @@ from shopify_erpnext_connector.problems import (
     StoredProblem,
     count_open_problems,
     count_unsent_emails,
+    email_due_at,
+    email_waits,
     get_problem,
     open_problems,
     parse_problem_key,
@@ -388,14 +390,14 @@ class ApiServer:
                 ),
                 "push_lag_seconds": self._push_lag(connection),
                 "open_problems": sum(count_open_problems(connection).values()),
-                "unsent_emails": count_unsent_emails(connection),
+                "unsent_emails": self._unsent_emails(connection),
             },
         )
 
     def problems(self, request: _Request) -> _Response:
         problems = open_problems(request.connection)
         return self.json(
-            HTTPStatus.OK, {"problems": [_problem_json(p) for p in problems]}
+            HTTPStatus.OK, {"problems": [self.problem_json(p) for p in problems]}
         )
 
     def problem(self, request: _Request) -> _Response:
@@ -406,13 +408,13 @@ class ApiServer:
         stored = None if parsed is None else get_problem(request.connection, *parsed)
         if stored is None:
             return self.error(HTTPStatus.NOT_FOUND, f"no problem {key}")
-        return self.json(HTTPStatus.OK, {"problem": _problem_json(stored)})
+        return self.json(HTTPStatus.OK, {"problem": self.problem_json(stored)})
 
     def bindings(self, request: _Request) -> _Response:
         problems = open_problems(request.connection)
 
         def of_kind(kind: ProblemKind) -> list[dict[str, object]]:
-            return [_problem_json(p) for p in problems if p.kind is kind]
+            return [self.problem_json(p) for p in problems if p.kind is kind]
 
         new_skus = {
             p.subject: p.details.get(SKU_DETAIL)
@@ -460,7 +462,9 @@ class ApiServer:
                 "variant_id": variant_id,
                 "bound_item_code": item_code,
                 "binding_problem": (
-                    None if binding_problem is None else _problem_json(binding_problem)
+                    None
+                    if binding_problem is None
+                    else self.problem_json(binding_problem)
                 ),
                 "decision": _decision_json(decision),
                 "sku_change": (
@@ -641,7 +645,7 @@ class ApiServer:
                     "key": key,
                     "dry_run": dry_run(connection),
                     "pass": result,
-                    "problem": _problem_json(problem),
+                    "problem": self.problem_json(problem),
                 },
             )
 
@@ -712,8 +716,8 @@ class ApiServer:
             ),
             _Gauge(
                 "connector_unsent_emails",
-                "Open problems whose email has not been confirmed sent.",
-                {"": count_unsent_emails(connection)},
+                "Open problems whose email is due and not confirmed sent.",
+                {"": self._unsent_emails(connection)},
             ),
             _Gauge(
                 "connector_dry_run",
@@ -729,6 +733,33 @@ class ApiServer:
         ]
         text = "\n".join(gauge.render() for gauge in gauges) + "\n"
         return _Response(HTTPStatus.OK, text.encode(), METRICS_CONTENT_TYPE)
+
+    def _unsent_emails(self, connection: sqlite3.Connection) -> int:
+        return count_unsent_emails(connection, self._config.orders, self._clock())
+
+    def problem_json(self, problem: StoredProblem) -> dict[str, object]:
+        """The problem as the API shows it. `email.waiting_until` is set while
+        a pending email is not due yet, as `count_unsent_emails` sees it."""
+        orders = self._config.orders
+        due_at = email_due_at(problem, orders)
+        waits = problem.email_pending and email_waits(problem, orders, self._clock())
+        return {
+            "key": problem_key(problem.kind, problem.subject),
+            "kind": problem.kind,
+            "subject": problem.subject,
+            "details": dict(problem.details),
+            "opened_at": problem.opened_at,
+            "resolved_at": problem.resolved_at,
+            "email": {
+                "pending": problem.email_pending,
+                "waiting_until": (
+                    utc_timestamp(due_at) if waits and due_at is not None else None
+                ),
+                "attempts": problem.email_attempts,
+                "last_attempt_at": problem.last_email_attempt_at,
+                "communication": problem.communication_name,
+            },
+        }
 
     def _push_lag(self, connection: sqlite3.Connection) -> float:
         """Seconds the oldest value not yet pushed has waited; 0 if none waits."""
@@ -777,23 +808,6 @@ def _decision_json(decision: DatedDecision | None) -> dict[str, object] | None:
     if decision is None:
         return None
     return asdict(decision.decision) | {"decided_at": decision.decided_at}
-
-
-def _problem_json(problem: StoredProblem) -> dict[str, object]:
-    return {
-        "key": problem_key(problem.kind, problem.subject),
-        "kind": problem.kind,
-        "subject": problem.subject,
-        "details": dict(problem.details),
-        "opened_at": problem.opened_at,
-        "resolved_at": problem.resolved_at,
-        "email": {
-            "pending": problem.email_pending,
-            "attempts": problem.email_attempts,
-            "last_attempt_at": problem.last_email_attempt_at,
-            "communication": problem.communication_name,
-        },
-    }
 
 
 def _json_object(content: bytes) -> Mapping[str, object] | str:
