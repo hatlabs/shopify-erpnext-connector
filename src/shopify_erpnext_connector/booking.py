@@ -75,6 +75,7 @@ from shopify_erpnext_connector.intake import (
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
+    EVENT_KEY_DETAIL,
     Problem,
     ProblemKind,
     record_check,
@@ -707,12 +708,12 @@ def totals_match(expected: Totals) -> TotalsCheck:
 
 def _fields_match(wanted: Mapping[str, Decimal]) -> TotalsCheck:
     def check(doc: Document) -> bool:
-        return not _differing(doc, wanted)
+        return not differing_totals(doc, wanted)
 
     return check
 
 
-def _differing(doc: Document, wanted: Mapping[str, Decimal]) -> list[str]:
+def differing_totals(doc: Document, wanted: Mapping[str, Decimal]) -> list[str]:
     """Each field whose value differs, with ERPNext's and Shopify's values."""
     found = ((field, cents(doc.get(field)), value) for field, value in wanted.items())
     return [
@@ -958,7 +959,7 @@ class _Shortfall(BookingBlocked):
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
 # The problems a failed event of each stream opens, the first unless it is a
 # stock shortfall; once none of the stream's events has failed, all resolve.
-_STREAM_FAILURES = {
+STREAM_FAILURES = {
     Stream.ACCOUNTING: (ProblemKind.ORDER_EVENT_FAILED,),
     Stream.FULFILLMENT: (
         ProblemKind.ORDER_DELIVERY_FAILED,
@@ -994,8 +995,30 @@ _SET_VALUE = "frappe.client.set_value"
 # line item ID to the item code booked.
 _PLACED = ("booked", "would book")
 _LINE_ITEMS = "line items"
+_PLACEMENT_SKIPPED = "the order's placement was skipped"
 # What dry-run names the Sales Order it has not made.
 _DRY_RUN_SALES_ORDER = "the order's Sales Order"
+# The record entries of applied events that made documents, with the detail
+# naming each document; a Delivery Note made by hand carries no key of ours.
+RECORDED_DOCUMENTS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    "booked": (("Sales Order", "sales order"), ("Sales Invoice", "sales invoice")),
+    "paid": (("Payment Entry", "payment entry"),),
+    "delivered": ((_DELIVERY_NOTE, "delivery note"),),
+}
+MADE_BY_HAND = "made by hand"
+# The detail of a placement's entry holding the totals booked, by field.
+BOOKED_TOTALS = "totals"
+_KEY_SUFFIXES = {
+    "Sales Order": "sales-order",
+    "Sales Invoice": "sales-invoice",
+    "Payment Entry": "payment-entry",
+    _DELIVERY_NOTE: "delivery-note",
+}
+
+
+def document_key(event_key: str, doctype: str) -> str:
+    """The connector key of the document booking makes for the event."""
+    return f"{event_key}:{_KEY_SUFFIXES[doctype]}"
 
 
 def book_orders(
@@ -1114,7 +1137,8 @@ class _Booking:
     def book(self, order: StoredOrder) -> _Outcome:
         """Apply the order's open accounting events, then its fulfillments
         once its placement is applied. A failure in one stream holds back
-        only that stream's later events; a halt holds back the whole order."""
+        only that stream's later events; a halt holds back the whole order.
+        Every open event of an order whose placement was skipped is skipped."""
         events = order_events(self._connection, order.order_id)
         accounting = [e for e in events if e.stream is Stream.ACCOUNTING]
         placement = next(
@@ -1127,6 +1151,18 @@ class _Booking:
         )
         if placement is None:
             return _Outcome.WAITING
+        if placement.status is EventStatus.SKIPPED:
+            # Without the connector's Sales Order none can be booked; the
+            # operator who skipped the placement books the order by hand.
+            for event in events:
+                if event.status in _OPEN:
+                    detail = {"event": event.key, "outcome": _PLACEMENT_SKIPPED}
+                    self._done(
+                        order,
+                        event,
+                        _Done("skipped", detail, status=EventStatus.SKIPPED),
+                    )
+            return _Outcome.APPLIED
         outcome = self._book_accounting(order, accounting, placement)
         if (
             outcome is _Outcome.ENDED
@@ -1229,7 +1265,7 @@ class _Booking:
                 )
             detail |= {
                 "delivery note": _text(others[0].get("name"), _DELIVERY_NOTE),
-                "made by hand": True,
+                MADE_BY_HAND: True,
             }
             return _Done("delivered", detail | self._delete_drafts(ours))
         # Submitted by an earlier pass whose answer was lost: what it
@@ -1538,7 +1574,7 @@ class _Booking:
         )
         detail: dict[str, object] = {
             "event": event.key,
-            "totals": placement.totals.as_record(),
+            BOOKED_TOTALS: placement.totals.as_record(),
             "lines": [
                 [line.item_code, line.qty, str(line.rate)] for line in placement.lines
             ],
@@ -1551,7 +1587,7 @@ class _Booking:
             detail["flagged"] = placement.vat_notice
         if self._dry:
             return _Done("would book", detail)
-        so_key = f"{event.key}:sales-order"
+        so_key = document_key(event.key, "Sales Order")
         self._refuse_other_sales_orders(order, so_key)
         parties = self._parties(placement, event)
         date = self._date(event.occurred_at)
@@ -1566,7 +1602,7 @@ class _Booking:
         rows = self._erpnext.get_doc("Sales Order", sales_order).get("items")
         invoice = self._submit(
             "Sales Invoice",
-            f"{event.key}:sales-invoice",
+            document_key(event.key, "Sales Invoice"),
             sales_invoice_body(
                 placement,
                 parties,
@@ -1646,7 +1682,7 @@ class _Booking:
         )
         payment = self._submit(
             "Payment Entry",
-            f"{event.key}:payment-entry",
+            document_key(event.key, "Payment Entry"),
             body,
             {"paid_amount": amount},
         )
@@ -1672,7 +1708,7 @@ class _Booking:
         if not isinstance(name, str):
             raise ErpNextError(f"{doctype} document without a name")
         if isinstance(result, HeldDraft):
-            differing = "; ".join(_differing(result.document, wanted))
+            differing = "; ".join(differing_totals(result.document, wanted))
             raise BookingBlocked(
                 [
                     f"The {doctype} draft {name} has totals other than Shopify's"
@@ -1906,9 +1942,9 @@ class _Booking:
                 record_found(self._connection, [problem], self._now)
         if not self._dry:
             replaced = (
-                [kind for kinds in _STREAM_FAILURES.values() for kind in kinds]
+                [kind for kinds in STREAM_FAILURES.values() for kind in kinds]
                 if halt
-                else _STREAM_FAILURES[event.stream]
+                else STREAM_FAILURES[event.stream]
             )
             for kind in replaced:
                 if kind is not problem.kind:
@@ -1957,7 +1993,7 @@ class _Booking:
             (order.order_id, event.stream.value, EventStatus.FAILED.value),
         ).fetchone()
         if failed is None:
-            for kind in _STREAM_FAILURES[event.stream]:
+            for kind in STREAM_FAILURES[event.stream]:
                 record_check(
                     self._connection, kind, [], self._now, checked={order.order_id}
                 )
@@ -1980,12 +2016,13 @@ def _problem(
     if documents:
         details["In ERPNext so far"] = ", ".join(documents)
     if halt:
-        kind = ProblemKind.ORDER_EVENT_HALTED
-    elif short:
-        kind = ProblemKind.ORDER_STOCK_SHORTFALL
-    else:
-        kind = _STREAM_FAILURES[event.stream][0]
-    return Problem(kind, order.order_id, details)
+        # Shown for the skip command, not fingerprinted: adding it emails no
+        # problem again.
+        context = {EVENT_KEY_DETAIL: event.key}
+        return Problem(ProblemKind.ORDER_EVENT_HALTED, order.order_id, details, context)
+    if short:
+        return Problem(ProblemKind.ORDER_STOCK_SHORTFALL, order.order_id, details)
+    return Problem(STREAM_FAILURES[event.stream][0], order.order_id, details)
 
 
 def _worse(first: _Outcome, second: _Outcome) -> _Outcome:
@@ -2003,7 +2040,7 @@ def _not_shipped(_order: StoredOrder, event: StoredEvent) -> _Done:
 
 
 def _delivery_key(event: StoredEvent) -> str:
-    return f"{event.key}:delivery-note"
+    return document_key(event.key, _DELIVERY_NOTE)
 
 
 def _fulfillment_id(event: StoredEvent) -> str:

@@ -210,6 +210,17 @@ def test_mirrored_order_past_grace_raises_no_problem() -> None:
     assert unmirrored_problems(match, NOW, UNMIRRORED_GRACE) == []
 
 
+def test_an_order_the_ledger_holds_raises_no_unmirrored_problem() -> None:
+    orders = [order(1, (VARIANT_A, 1)), order(2, (VARIANT_A, 1))]
+    match = match_orders(orders, [], BOUND)
+
+    problems = unmirrored_problems(match, NOW, UNMIRRORED_GRACE, held={"1001"})
+
+    assert [problem.subject for problem in problems] == ["1002"]
+    # Its units are still subtracted from what is pushed.
+    assert match.unmirrored_by_variant == {VARIANT_A: 2}
+
+
 # Shopify fetch
 
 

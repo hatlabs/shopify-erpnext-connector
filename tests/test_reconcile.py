@@ -1,0 +1,608 @@
+from collections.abc import Iterator
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+from order_fixtures import (
+    Node,
+    agreement,
+    order_gid,
+    order_node,
+    shopify_time,
+    transaction,
+)
+from test_booking import (
+    AFTER,
+    CREATED,
+    DOMESTIC,
+    HELSINKI,
+    MINUTE,
+    ORDER_ID,
+    SETTLED,
+    World,
+    sale_event,
+    shipped,
+)
+
+from shopify_erpnext_connector import reconcile as reconcile_module
+from shopify_erpnext_connector.booking import book_orders
+from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD
+from shopify_erpnext_connector.intake import EventStatus, order_events
+from shopify_erpnext_connector.order_actions import skip_event
+from shopify_erpnext_connector.problems import Problem, ProblemKind, record_found
+from shopify_erpnext_connector.reconcile import RECENT_ORDERS, reconcile_orders
+from shopify_erpnext_connector.store import (
+    OrderMode,
+    OrderSettings,
+    order_settings,
+)
+from shopify_erpnext_connector.store import (
+    transaction as store_transaction,
+)
+
+HOUR = timedelta(hours=1)
+LATER = SETTLED + HOUR
+TAG = "erpnext:SO-HAND-0001"
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Iterator[World]:
+    world = World(tmp_path / "connector.sqlite3")
+    yield world
+    world.store.close()
+
+
+def reconcile(world: World, now: datetime = LATER) -> None:
+    reconcile_orders(
+        world.store,
+        world.shopify_client,
+        world.erpnext_client,
+        world.config,
+        order_settings(world.store),
+        now,
+    )
+
+
+def book(world: World, now: datetime = LATER) -> None:
+    book_orders(
+        world.store,
+        world.erpnext_client,
+        world.config,
+        order_settings(world.store),
+        now,
+        HELSINKI,
+        lambda _order_id: True,
+        lambda _order_id: 0,
+    )
+
+
+def diverged(world: World, order_id: str = ORDER_ID) -> dict[str, str] | None:
+    found = [
+        p for p in world.open_of(ProblemKind.ORDER_DIVERGED) if p.subject == order_id
+    ]
+    return dict(found[0].details) if found else None
+
+
+def booked_order(
+    world: World,
+    *,
+    transactions: list[Node] | None = None,
+    fulfillments: list[Node] | None = None,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, transactions=transactions, fulfillments=fulfillments)
+    world.run()
+
+
+# Re-reading orders the poll did not see change
+
+
+def test_a_payment_whose_success_did_not_move_updated_at_is_booked(
+    world: World,
+) -> None:
+    pending = sale_event(1)
+    pending["status"] = "PENDING"
+    booked_order(world, transactions=[pending])
+    success = sale_event(1)
+    world.shop.orders[order_gid(1001)]["transactions"] = [success]
+    world.run(LATER)
+    assert world.erpnext.of("Payment Entry") == []
+
+    reconcile(world)
+    book(world)
+
+    assert world.statuses()["gid://shopify/OrderTransaction/1#SUCCESS"] is (
+        EventStatus.APPLIED
+    )
+    (payment,) = world.erpnext.submitted("Payment Entry")
+    assert payment["paid_amount"] == 46.0
+
+
+def test_an_old_order_with_nothing_open_is_not_read_again(world: World) -> None:
+    booked_order(world)
+    world.erpnext.doc("Sales Order", "SO-0001")["status"] = "Completed"
+    world.shop.order_reads.clear()
+
+    reconcile(world, CREATED + RECENT_ORDERS + HOUR)
+
+    assert world.shop.order_reads == []
+
+
+def test_an_old_order_with_an_open_sales_order_is_read_again(world: World) -> None:
+    booked_order(world)
+    world.shop.order_reads.clear()
+
+    reconcile(world, CREATED + RECENT_ORDERS + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1001)]
+
+
+def test_an_old_order_with_only_an_open_problem_is_read_and_cleared(
+    world: World,
+) -> None:
+    booked_order(world)
+    world.erpnext.doc("Sales Order", "SO-0001")["status"] = "Completed"
+    invoice = world.erpnext.doc("Sales Invoice", "SI-0001")
+    invoice["grand_total"] = 50.0
+    reconcile(world)
+    assert diverged(world) is not None
+    invoice["grand_total"] = 46.0
+    world.shop.order_reads.clear()
+
+    reconcile(world, CREATED + RECENT_ORDERS + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1001)]
+    assert diverged(world) is None
+
+
+def test_an_old_order_left_unreadable_is_read_and_cleared(world: World) -> None:
+    booked_order(world)
+    world.erpnext.doc("Sales Order", "SO-0001")["status"] = "Completed"
+    unreadable = Problem(ProblemKind.ORDER_UNREADABLE, order_gid(1001), {})
+    with store_transaction(world.store):
+        record_found(world.store, [unreadable], LATER)
+    world.shop.order_reads.clear()
+
+    reconcile(world, CREATED + RECENT_ORDERS + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1001)]
+    assert world.open_of(ProblemKind.ORDER_UNREADABLE) == []
+
+
+def test_an_old_order_with_a_failed_event_is_read_again(world: World) -> None:
+    world.place(1001, DOMESTIC)
+    world.run()
+    world.shop.order_reads.clear()
+
+    reconcile(world, CREATED + RECENT_ORDERS + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1001)]
+
+
+def test_an_old_order_whose_placement_was_skipped_is_not_read_again(
+    world: World,
+) -> None:
+    world.place(1001, DOMESTIC)
+    world.run()
+    (placement,) = order_events(world.store, ORDER_ID)
+    with store_transaction(world.store):
+        skip_event(world.store, ORDER_ID, placement, "booked by hand", LATER, "alice")
+    world.shop.update(1001, LATER, fulfillments=[shipped(1, [(1, 2)], at=LATER)])
+    world.run(LATER + HOUR)
+    world.shop.order_reads.clear()
+
+    reconcile(world, CREATED + RECENT_ORDERS + HOUR)
+
+    assert world.shop.order_reads == []
+
+
+@pytest.fixture
+def read_limit_of_two(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reconcile_module, "ORDER_READ_LIMIT", 2)
+
+
+def booked_orders(world: World, count: int) -> None:
+    world.bind(1)
+    for n in range(1001, 1001 + count):
+        world.place(n, DOMESTIC)
+    world.run()
+
+
+@pytest.mark.usefixtures("read_limit_of_two")
+def test_rereads_are_capped_and_the_rest_are_read_next(world: World) -> None:
+    booked_orders(world, 3)
+    world.erpnext.doc("Sales Invoice", "SI-0003")["grand_total"] = 50.0
+    world.shop.order_reads.clear()
+
+    reconcile(world)
+
+    assert world.shop.order_reads == [order_gid(1001), order_gid(1002)]
+    # Documents are checked for every candidate, read or not.
+    assert diverged(world, "1003") is not None
+
+    world.shop.order_reads.clear()
+    reconcile(world, LATER + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1003), order_gid(1001)]
+
+
+@pytest.mark.usefixtures("read_limit_of_two")
+def test_an_orphan_whose_order_was_not_read_again_stays_flagged(
+    world: World,
+) -> None:
+    booked_orders(world, 3)
+    del world.shop.orders[order_gid(1002)]
+    reconcile(world)
+    assert set(orphans(world)) == {"SO-0002"}
+    world.shop.order_reads.clear()
+
+    # Reads 1003 and 1001, which were read longest ago, not 1002.
+    reconcile(world, LATER + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1003), order_gid(1001)]
+    assert set(orphans(world)) == {"SO-0002"}
+
+
+# Documents checked against what was booked
+
+
+def test_an_invoice_changed_by_hand_flags_the_order_until_it_is_restored(
+    world: World,
+) -> None:
+    booked_order(world)
+    invoice = world.erpnext.doc("Sales Invoice", "SI-0001")
+    invoice["grand_total"] = 50.0
+
+    reconcile(world)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Sales Invoice SI-0001": (
+            "ERPNext's totals differ from those booked: grand_total 50.00,"
+            " Shopify 46.00"
+        ),
+    }
+
+    invoice["grand_total"] = 46.0
+    reconcile(world, LATER + HOUR)
+
+    assert diverged(world) is None
+
+
+def test_a_cancelled_payment_entry_flags_the_order(world: World) -> None:
+    booked_order(world, transactions=[sale_event(1)])
+    world.erpnext.cancel("Payment Entry", "PE-0001")
+
+    reconcile(world)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Payment Entry PE-0001": "cancelled in ERPNext",
+    }
+
+
+def test_a_deleted_sales_order_and_delivery_note_flag_the_order(
+    world: World,
+) -> None:
+    booked_order(world, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.docs["Delivery Note"].clear()
+    world.erpnext.docs["Sales Order"].clear()
+
+    reconcile(world)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Sales Order SO-0001": "missing in ERPNext",
+        "Delivery Note DN-0001": "missing in ERPNext",
+    }
+
+
+def test_a_delivery_note_made_by_hand_is_checked_by_its_name(world: World) -> None:
+    world.bind(1)
+    world.erpnext.docs["Delivery Note"] = [
+        {
+            "name": "DN-HAND",
+            "shopify_fulfillment_id": "1",
+            "docstatus": 1,
+            "items": [],
+        }
+    ]
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.run()
+    reconcile(world)
+    assert diverged(world) is None
+
+    world.erpnext.doc("Delivery Note", "DN-HAND")["docstatus"] = 2
+    reconcile(world, LATER + HOUR)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Delivery Note DN-HAND": "cancelled in ERPNext",
+    }
+
+
+def test_a_second_live_document_with_the_key_flags_the_order(world: World) -> None:
+    booked_order(world)
+    invoice = world.erpnext.doc("Sales Invoice", "SI-0001")
+    world.erpnext.docs["Sales Invoice"].append(invoice | {"name": "SI-0002"})
+
+    reconcile(world)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Sales Invoice SI-0001": "2 live documents carry its key",
+    }
+
+
+def test_a_draft_left_after_a_cancelled_document_flags_the_order(
+    world: World,
+) -> None:
+    booked_order(world)
+    world.erpnext.doc("Sales Order", "SO-0001")["docstatus"] = 0
+
+    reconcile(world)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Sales Order SO-0001": "not submitted in ERPNext",
+    }
+
+
+def test_cancelling_a_refulfilled_orders_old_delivery_note_raises_nothing(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.run()
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[
+            shipped(1, [(1, 2)], "CANCELLED", updated=AFTER),
+            shipped(2, [(1, 2)], at=AFTER),
+        ],
+    )
+    world.run(AFTER + MINUTE)
+    (old,) = world.erpnext.submitted("Delivery Note")
+    # As the connector's failure email says for a replacement fulfillment.
+    world.erpnext.cancel("Delivery Note", old["name"])
+    world.run(AFTER + 2 * MINUTE)
+
+    reconcile(world, AFTER + 3 * MINUTE)
+
+    assert diverged(world) is None
+
+
+def test_cancelling_the_documents_of_an_order_cancelled_in_shopify_raises_nothing(
+    world: World,
+) -> None:
+    booked_order(world)
+    world.shop.update(1001, AFTER, cancelledAt=shopify_time(AFTER))
+    world.run(AFTER + MINUTE)
+    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) != []
+    world.erpnext.cancel("Sales Invoice", "SI-0001")
+    world.erpnext.cancel("Sales Order", "SO-0001")
+
+    reconcile(world, AFTER + 2 * MINUTE)
+
+    assert diverged(world) is None
+
+
+def test_cancelling_an_edited_orders_invoice_raises_nothing(world: World) -> None:
+    booked_order(world)
+    world.shop.update(
+        1001,
+        AFTER,
+        agreements=[
+            agreement(1001, "ORDER", CREATED, DOMESTIC),
+            agreement(1002, "ORDER_EDIT", AFTER),
+        ],
+    )
+    world.run(AFTER + MINUTE)
+    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) != []
+    world.erpnext.cancel("Sales Invoice", "SI-0001")
+
+    reconcile(world, AFTER + 2 * MINUTE)
+
+    assert diverged(world) is None
+
+
+def test_a_refunded_order_whose_payment_is_cancelled_is_still_flagged(
+    world: World,
+) -> None:
+    booked_order(world, transactions=[sale_event(1)])
+    world.shop.update(
+        1001,
+        AFTER,
+        transactions=[sale_event(1), transaction(2, "REFUND", "SUCCESS", AFTER)],
+    )
+    world.run(AFTER + MINUTE)
+    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) != []
+    world.erpnext.cancel("Payment Entry", "PE-0001")
+
+    reconcile(world, AFTER + 2 * MINUTE)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Payment Entry PE-0001": "cancelled in ERPNext",
+    }
+
+
+def test_an_order_as_booked_raises_nothing(world: World) -> None:
+    booked_order(
+        world, transactions=[sale_event(1)], fulfillments=[shipped(1, [(1, 2)])]
+    )
+
+    reconcile(world)
+
+    assert world.open_of(ProblemKind.ORDER_DIVERGED) == []
+    assert world.open_of(ProblemKind.ORPHANED_SALES_ORDER) == []
+
+
+# Sales Orders whose Shopify order is gone
+
+
+def orphan(name: str = "SO-9999", order_id: str = "9999") -> dict[str, object]:
+    return {
+        "name": name,
+        "docstatus": 1,
+        "status": "To Deliver and Bill",
+        CONNECTOR_KEY_FIELD: f"gid://shopify/OrderAgreement/{order_id}:sales-order",
+        "shopify_order_id": order_id,
+        "items": [],
+    }
+
+
+def orphans(world: World) -> dict[str, dict[str, str]]:
+    return {
+        p.subject: dict(p.details)
+        for p in world.open_of(ProblemKind.ORPHANED_SALES_ORDER)
+    }
+
+
+def test_a_sales_order_of_an_order_unknown_to_the_ledger_is_flagged_until_closed(
+    world: World,
+) -> None:
+    world.erpnext.docs["Sales Order"] = [orphan()]
+
+    reconcile(world)
+
+    assert orphans(world) == {
+        "SO-9999": {
+            "Shopify order ID": "9999",
+            "Reason": "The connector's ledger holds no such Shopify order",
+        }
+    }
+
+    world.erpnext.doc("Sales Order", "SO-9999")["status"] = "Closed"
+    reconcile(world, LATER + HOUR)
+
+    assert orphans(world) == {}
+
+
+def test_a_sales_order_of_an_order_deleted_in_shopify_is_flagged(
+    world: World,
+) -> None:
+    booked_order(world)
+    del world.shop.orders[order_gid(1001)]
+
+    reconcile(world)
+
+    assert orphans(world) == {
+        "SO-0001": {
+            "Shopify order ID": ORDER_ID,
+            "Order": "#1001",
+            "Reason": "The Shopify order no longer exists",
+        }
+    }
+
+
+def test_a_sales_order_without_the_connectors_key_is_not_listed(
+    world: World,
+) -> None:
+    hand_made = orphan()
+    del hand_made[CONNECTOR_KEY_FIELD]
+    world.erpnext.docs["Sales Order"] = [hand_made]
+
+    reconcile(world)
+
+    assert orphans(world) == {}
+
+
+# ERPNext-first orders
+
+
+def test_an_erpnext_first_order_whose_sales_order_was_deleted_is_flagged(
+    world: World,
+) -> None:
+    world.erpnext.docs["Sales Order"] = [
+        {"name": "SO-HAND-0001", "docstatus": 1, "status": "Completed", "items": []}
+    ]
+    world.shop.add(order_node(1001, created_at=CREATED, tags=(TAG,)))
+    world.run()
+    assert world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER) == []
+    world.erpnext.docs["Sales Order"].clear()
+
+    reconcile(world)
+
+    (problem,) = world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER)
+    assert problem.subject == ORDER_ID
+
+
+# Dry-run and failures
+
+
+def test_dry_run_rereads_orders_without_reading_erpnext(tmp_path: Path) -> None:
+    world = World(tmp_path / "dry.sqlite3", OrderMode.DRY_RUN)
+    pending = sale_event(1)
+    pending["status"] = "PENDING"
+    world.bind(1)
+    world.place(1001, DOMESTIC, transactions=[pending])
+    world.run()
+    world.shop.orders[order_gid(1001)]["transactions"] = [sale_event(1)]
+    world.erpnext.requests.clear()
+
+    reconcile(world)
+
+    assert "gid://shopify/OrderTransaction/1#SUCCESS" in world.statuses()
+    assert world.erpnext.requests == []
+    world.store.close()
+
+
+def test_a_shopify_failure_ends_reconciliation_and_resolves_nothing(
+    world: World,
+) -> None:
+    booked_order(world)
+    world.place(1002, DOMESTIC)
+    world.run()
+    world.erpnext.doc("Sales Invoice", "SI-0001")["grand_total"] = 50.0
+    world.erpnext.docs["Sales Order"].append(orphan())
+    reconcile(world)
+    assert diverged(world) is not None
+    assert set(orphans(world)) == {"SO-9999"}
+    world.erpnext.doc("Sales Invoice", "SI-0001")["grand_total"] = 46.0
+    world.erpnext.doc("Sales Order", "SO-9999")["status"] = "Closed"
+    world.shop.broken_orders.add(order_gid(1002))
+
+    reconcile(world, LATER + HOUR)
+
+    assert diverged(world) is not None
+    assert set(orphans(world)) == {"SO-9999"}
+
+
+def test_an_erpnext_failure_ends_reconciliation_quietly(world: World) -> None:
+    booked_order(world)
+    world.erpnext.doc("Sales Invoice", "SI-0001")["grand_total"] = 50.0
+    reconcile(world)
+    world.erpnext.doc("Sales Invoice", "SI-0001")["grand_total"] = 46.0
+    world.erpnext.down = True
+    world.shop.order_reads.clear()
+
+    reconcile(world, LATER + HOUR)
+
+    assert diverged(world) is not None
+    assert world.shop.order_reads == []
+
+
+def test_withheld_customer_data_ends_reconciliation_quietly(world: World) -> None:
+    booked_order(world)
+    world.shop.customers_denied = True
+
+    reconcile(world)
+
+    assert world.open_of(ProblemKind.ORDER_ACCESS) == []
+
+
+def test_reconciliation_needs_orders_on(world: World) -> None:
+    pending = transaction(1, "SALE", "PENDING", CREATED)
+    world.place(1001, DOMESTIC, transactions=[pending])
+
+    with pytest.raises(ValueError, match="orders"):
+        reconcile_orders(
+            world.store,
+            world.shopify_client,
+            world.erpnext_client,
+            world.config,
+            OrderSettings(OrderMode.OFF, None, None),
+            LATER,
+        )

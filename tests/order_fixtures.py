@@ -266,7 +266,10 @@ class FakeOrderShop:
         variables: Node = body["variables"]
         if "query OrderChanges" in query:
             return self._changes(variables)
-        node = self.orders[str(variables["id"])]
+        node = self.orders.get(str(variables["id"]))
+        if node is None:
+            # A deleted order, or one that never existed, reads as null.
+            return _data({"order": None})
         if node["id"] in self.broken_orders:
             return httpx.Response(500, json={})
         if "query IntakeOrder" in query:

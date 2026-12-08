@@ -77,6 +77,7 @@ def make_config(
 class PassRequest:
     full: bool
     items: tuple[str, ...]
+    orders: tuple[str, ...] = ()
 
 
 @dataclass
@@ -94,9 +95,15 @@ class FakeWorker:
     during_pass: Callable[[], None] | None = None
     waits: list[tuple[int, float]] = field(default_factory=list)
 
-    def request_pass(self, *, full: bool = False, items: Collection[str] = ()) -> int:
+    def request_pass(
+        self,
+        *,
+        full: bool = False,
+        items: Collection[str] = (),
+        orders: Collection[str] = (),
+    ) -> int:
         assert self.writer_lock.locked()
-        self.requests.append(PassRequest(full, tuple(items)))
+        self.requests.append(PassRequest(full, tuple(items), tuple(orders)))
         return len(self.requests)
 
     def wait_for_pass(self, ticket: int, timeout: float) -> PassResult:

@@ -42,8 +42,13 @@ from shopify_erpnext_connector.decisions import (
     comparison_report,
     load_decision,
 )
-from shopify_erpnext_connector.erpnext import ErpNextClient
-from shopify_erpnext_connector.intake import EventStatus, order_events, stored_order
+from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
+from shopify_erpnext_connector.intake import (
+    EventStatus,
+    order_events,
+    order_record,
+    stored_order,
+)
 from shopify_erpnext_connector.notify import MAKE_METHOD
 from shopify_erpnext_connector.orders import UNMIRRORED_GRACE
 from shopify_erpnext_connector.poller import dirty_items
@@ -53,7 +58,11 @@ from shopify_erpnext_connector.problems import (
     get_problem,
     open_problems,
 )
-from shopify_erpnext_connector.shopify import CHANGE_FROM_QUANTITY_STALE, ShopifyClient
+from shopify_erpnext_connector.shopify import (
+    CHANGE_FROM_QUANTITY_STALE,
+    ShopifyClient,
+    ShopifyError,
+)
 from shopify_erpnext_connector.store import (
     ORDER_PAYLOAD_RETENTION,
     PUSH_HISTORY_RETENTION,
@@ -1539,9 +1548,15 @@ LONG_SLEEP = timedelta(seconds=10 * WAIT_SECONDS)
 NO_PASS_WINDOW_SECONDS = 0.5
 
 
-def request(worker: Worker, *, full: bool = False, items: Collection[str] = ()) -> int:
+def request(
+    worker: Worker,
+    *,
+    full: bool = False,
+    items: Collection[str] = (),
+    orders: Collection[str] = (),
+) -> int:
     with worker.writer_lock:
-        return worker.request_pass(full=full, items=items)
+        return worker.request_pass(full=full, items=items, orders=orders)
 
 
 def sleep_long(world: World) -> Worker:
@@ -2391,6 +2406,47 @@ def test_a_failed_order_is_retried_after_its_backoff(tmp_path: Path) -> None:
     world.store.close()
 
 
+def test_a_requested_order_is_booked_before_its_backoff_ends(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(2, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
+    world.bind(1, actual=3)
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + SECOND)
+    assert world.erpnext.documents.of("Sales Order") == []
+
+    request(world.worker, orders=[order_id(1)])
+    world.worker.run_pass(NOW + SETTLE + 2 * SECOND)
+
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    world.store.close()
+
+
+def test_a_requested_order_starts_its_failure_count_again(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(2, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    # Two failures in a row: the next wait would be twice the poll interval.
+    world.worker.run_pass(NOW + SETTLE)
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    again = NOW + SETTLE + POLL + SECOND
+
+    request(world.worker, orders=[order_id(1)])
+    world.worker.run_pass(again)
+    world.bind(1, actual=3)
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(again + POLL - SECOND)
+    assert world.erpnext.documents.of("Sales Order") == []
+
+    world.worker.run_pass(again + POLL)
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    world.store.close()
+
+
 def test_a_server_error_on_a_booking_read_leaves_the_order_and_the_push(
     tmp_path: Path,
 ) -> None:
@@ -2514,6 +2570,67 @@ def test_no_order_is_booked_before_a_full_pass_refreshed_the_bindings(
     world.store.close()
 
 
+def test_only_a_full_pass_reconciles_orders_with_erpnext(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    (invoice,) = world.erpnext.documents.submitted("Sales Invoice")
+    invoice["grand_total"] = 99.0
+
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    assert world.open_of(ProblemKind.ORDER_DIVERGED) == []
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + 2 * POLL)
+    assert world.open_of(ProblemKind.ORDER_DIVERGED) == [order_id(1)]
+    world.store.close()
+
+
+@pytest.mark.parametrize(
+    "error", [ShopifyError("Shopify is down"), ErpNextError("ERPNext is down")]
+)
+def test_a_full_pass_whose_order_poll_failed_does_not_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    world = orders_world(tmp_path)
+    reconciled: list[datetime] = []
+
+    def failing_poll(*args: object) -> None:
+        raise error
+
+    def reconcile(*args: object) -> None:
+        reconciled.append(NOW)
+
+    monkeypatch.setattr(worker_module, "poll_orders", failing_poll)
+    monkeypatch.setattr(worker_module, "reconcile_orders", reconcile)
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW)
+
+    assert reconciled == []
+    world.store.close()
+
+
+def test_an_order_the_connector_fails_to_book_is_not_also_unmirrored(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=5)
+    world.shopify.add_order(1, [(1, 1)], created_at=NOW - SECOND)
+    world.shopify.order_shop.add(placed_order(1))
+    world.erpnext.documents.refusals["Sales Order"] = 100
+    world.worker.run_pass(NOW)
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + UNMIRRORED_GRACE)
+
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
+    assert world.open_of(ProblemKind.UNMIRRORED_ORDER) == []
+    world.store.close()
+
+
 def test_erpnexts_time_zone_is_read_once(tmp_path: Path) -> None:
     world = orders_world(tmp_path)
     world.bind(1, actual=3)
@@ -2598,3 +2715,153 @@ def shortfall_emails(world: World) -> int:
     stored = get_problem(world.store, ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
     assert stored is not None
     return stored.email_attempts
+
+
+# Operator order commands through the API
+
+
+def settled_world(tmp_path: Path, mode: OrderMode = OrderMode.ON) -> World:
+    """Orders booked from the pass after they are read, at the worker's NOW."""
+    return orders_world(tmp_path, mode, settle_time=timedelta(0))
+
+
+def rerun_through_api(world: World, order: str) -> httpx.Response:
+    """Re-run `order` as the CLI does, with the worker's loop running."""
+    server = api_server(world)
+    answers: list[httpx.Response] = []
+
+    def operator() -> None:
+        answers.append(post(server, world, "/order/rerun", {"order": order}))
+
+    server.start()
+    try:
+        run_alongside(world.worker, operator)
+    finally:
+        server.close()
+    (answer,) = answers
+    assert answer.status_code == 200, answer.text
+    return answer
+
+
+def failed_for_an_unbound_sku(world: World) -> None:
+    """Order 1001's placement failed: its variant was unbound. Then bound."""
+    world.bind(2, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW)
+    assert {e.status for e in order_events(world.store, order_id(1))} == {
+        EventStatus.FAILED
+    }
+    world.bind(1, actual=3)
+    world.worker.request_pass(full=True)
+    # Refreshes the bindings; the order waits out its backoff.
+    world.worker.run_pass(NOW)
+    assert world.erpnext.documents.of("Sales Order") == []
+
+
+def test_an_order_rerun_after_its_sku_is_bound_books_it_and_clears(
+    tmp_path: Path,
+) -> None:
+    world = settled_world(tmp_path)
+    failed_for_an_unbound_sku(world)
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
+
+    answer = rerun_through_api(world, f"#{order_id(1)}").json()
+
+    assert answer["pass"] == PassResult.COMPLETED
+    # The VAT ID notice closes once emailed, so it does not keep the order open.
+    assert answer["cleared"] is True
+    assert [p["kind"] for p in answer["problems"]] == [ProblemKind.ORDER_VAT_ID]
+    assert answer["events"] == [
+        answer["events"][0] | {"status": "applied", "halted": False}
+    ]
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    world.store.close()
+
+
+def test_an_order_rerun_clears_its_halt_and_books_it(tmp_path: Path) -> None:
+    world = settled_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.drops_key.add("Sales Order")
+    world.worker.run_pass(NOW)
+    assert world.open_of(ProblemKind.ORDER_EVENT_HALTED) == [order_id(1)]
+    # The operator deletes the Sales Order ERPNext stored without its key.
+    world.erpnext.documents.drops_key.clear()
+    world.erpnext.documents.docs["Sales Order"].clear()
+
+    answer = rerun_through_api(world, order_id(1)).json()
+
+    assert answer["unhalted"] == [placement_key(1)]
+    assert answer["cleared"] is True
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    assert world.open_of(ProblemKind.ORDER_EVENT_HALTED) == []
+    world.store.close()
+
+
+def test_an_order_rerun_in_dry_run_retries_its_failed_events(
+    tmp_path: Path,
+) -> None:
+    world = settled_world(tmp_path, OrderMode.DRY_RUN)
+    failed_for_an_unbound_sku(world)
+
+    answer = rerun_through_api(world, order_id(1)).json()
+
+    assert answer["reset"] == [placement_key(1)]
+    assert [e["status"] for e in answer["events"]] == ["applied"]
+    assert world.erpnext.documents.writes == []
+    world.store.close()
+
+
+def placement_key(n: int) -> str:
+    return f"gid://shopify/OrderAgreement/{n}"
+
+
+def test_a_skipped_payment_lets_the_later_payment_be_booked(
+    tmp_path: Path,
+) -> None:
+    world = settled_world(tmp_path)
+    world.bind(1, actual=3)
+    node = placed_order(1, created_at=NOW - 3 * SECOND)
+    # No account is configured for the manual gateway, so it fails.
+    by_hand = order_transaction(2, "SALE", "SUCCESS", NOW - 2 * SECOND)
+    paid = order_transaction(3, "SALE", "SUCCESS", NOW - SECOND)
+    paid["gateway"] = "shopify_payments"
+    node["transactions"] = [by_hand, paid]
+    world.shopify.order_shop.add(node)
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW)
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
+    assert world.erpnext.documents.of("Payment Entry") == []
+    by_hand_key = f"{by_hand['id']}#SUCCESS"
+    server = api_server(world)
+    server.start()
+    try:
+        answer = post(
+            server,
+            world,
+            "/order/skip",
+            {"order": order_id(1), "event": by_hand_key, "reason": "Paid in cash"},
+        )
+    finally:
+        server.close()
+    assert answer.status_code == 200, answer.text
+
+    # Backed off after its failure, but asked for.
+    world.worker.run_pass(NOW)
+
+    assert len(world.erpnext.documents.submitted("Payment Entry")) == 1
+    statuses = {e.key: e.status for e in order_events(world.store, order_id(1))}
+    assert statuses[by_hand_key] is EventStatus.SKIPPED
+    assert statuses[f"{paid['id']}#SUCCESS"] is EventStatus.APPLIED
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    audit = world.store.execute("SELECT operator, action FROM audit_log").fetchall()
+    assert audit == [("alice", "order-skip")]
+    (skipped,) = [
+        e for e in order_record(world.store, order_id(1)) if e.action == "skipped"
+    ]
+    assert skipped.operator == "alice"
+    assert skipped.detail["reason"] == "Paid in cash"
+    world.store.close()

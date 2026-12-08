@@ -19,11 +19,11 @@ what a pass works on first takes the worker's writer lock, waiting at most
 `writer_lock_timeout` for a running pass. Dry-run does not: a pass reads it
 once at its start, so a change takes effect from the next pass and can be
 made while ERPNext or Shopify is slow.
-`push` and `rerun` then release the lock and wait at most `pass_wait_timeout`
-for the pass they asked for, and name how it went in `pass`: "completed",
-"ended early" (it did not do the work asked; the log says why) or "not
-finished". A pass not finished in time still answers 200: the request stands
-and the worker runs it.
+`push`, `rerun` and `order/rerun` then release the lock and wait at most
+`pass_wait_timeout` for the pass they asked for, and name how it went in
+`pass`: "completed", "ended early" (it did not do the work asked; the log
+says why) or "not finished". A pass not finished in time still answers 200:
+the request stands and the worker runs it.
 
 Request logs go through `logging` and never include headers, so a token is
 never logged.
@@ -35,7 +35,7 @@ import logging
 import socket
 import sqlite3
 import threading
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -61,8 +61,27 @@ from shopify_erpnext_connector.decisions import (
     comparison_report,
     load_dated_decision,
 )
+from shopify_erpnext_connector.intake import (
+    Classification,
+    EventStatus,
+    StoredOrder,
+    order_events,
+    order_record,
+    stored_order,
+)
+from shopify_erpnext_connector.order_actions import (
+    LedgerEvent,
+    find_order,
+    ledger,
+    order_documents,
+    order_problems,
+    rerun_order,
+    sales_invoice,
+    skip_event,
+)
 from shopify_erpnext_connector.poller import dirty_items, insert_dirty
 from shopify_erpnext_connector.problems import (
+    NOTICE_KINDS,
     ProblemKind,
     StoredProblem,
     count_open_problems,
@@ -76,7 +95,14 @@ from shopify_erpnext_connector.problems import (
 )
 from shopify_erpnext_connector.push import recent_pushes, unpushed_since
 from shopify_erpnext_connector.retry import READ_TIMEOUT_SECONDS
-from shopify_erpnext_connector.store import dry_run, set_dry_run, utc_timestamp
+from shopify_erpnext_connector.store import (
+    OrderMode,
+    dry_run,
+    order_settings,
+    set_dry_run,
+    set_order_mode,
+    utc_timestamp,
+)
 from shopify_erpnext_connector.worker import (
     BINDING_PROBLEM_KINDS,
     NO_SKU,
@@ -116,6 +142,9 @@ DRY_RUN_ACTION = "dry-run"
 ACCEPT_SKU_CHANGE_ACTION = "accept-sku-change"
 PUSH_ACTION = "push"
 RERUN_ACTION = "rerun"
+ORDER_RERUN_ACTION = "order-rerun"
+ORDER_SKIP_ACTION = "order-skip"
+ORDER_MODE_ACTION = "order-mode"
 
 _BEARER_SCHEME = "bearer"
 
@@ -143,7 +172,11 @@ class WorkerState(Protocol):
     def writer_lock(self) -> threading.Lock: ...
 
     def request_pass(
-        self, *, full: bool = False, items: Collection[str] = ()
+        self,
+        *,
+        full: bool = False,
+        items: Collection[str] = (),
+        orders: Collection[str] = (),
     ) -> int: ...
 
     def wait_for_pass(self, ticket: int, timeout: float) -> PassResult: ...
@@ -389,6 +422,7 @@ class ApiServer:
                     else utc_timestamp(last_full_pass_at)
                 ),
                 "push_lag_seconds": self._push_lag(connection),
+                "order_mode": order_settings(connection).mode,
                 "open_problems": sum(count_open_problems(connection).values()),
                 "unsent_emails": self._unsent_emails(connection),
             },
@@ -651,14 +685,223 @@ class ApiServer:
 
         return _Waiting(ticket, answer)
 
+    def order(self, request: _Request) -> _Response:
+        reference = request.query.get("order")
+        if not reference:
+            return self.error(HTTPStatus.BAD_REQUEST, "the order parameter is required")
+        connection = request.connection
+        order = find_order(connection, reference)
+        if order is None:
+            return self.error(HTTPStatus.NOT_FOUND, f"no order {reference}")
+        order_id = order.order_id
+        return self.json(
+            HTTPStatus.OK,
+            {
+                "order": _order_json(connection, order),
+                "events": _events_json(ledger(connection, order_id)),
+                "documents": [asdict(d) for d in order_documents(connection, order_id)],
+                "record": [
+                    {
+                        "recorded_at": utc_timestamp(entry.recorded_at),
+                        "operator": entry.operator,
+                        "action": entry.action,
+                        "detail": dict(entry.detail),
+                    }
+                    for entry in order_record(connection, order_id)
+                ],
+                "problems": [
+                    self.problem_json(p) for p in order_problems(connection, order_id)
+                ],
+            },
+        )
+
+    def order_rerun(self, request: _Request) -> _Response | _Waiting:
+        order = self._body_order(request)
+        if isinstance(order, _Response):
+            return order
+        connection = request.connection
+        mode = order_settings(connection).mode
+        if self._config.orders is None:
+            return self.error(
+                HTTPStatus.CONFLICT,
+                "the configuration has no [orders] section;"
+                f" nothing would book order {order.name}",
+            )
+        if mode is OrderMode.OFF:
+            return self.error(
+                HTTPStatus.CONFLICT,
+                f"orders are off; nothing would book order {order.name}",
+            )
+        if order.classification is not Classification.CONNECTOR_OWNED:
+            return self.error(
+                HTTPStatus.CONFLICT,
+                f"order {order.name} is {order.classification};"
+                " the connector does not book it",
+            )
+        order_id = order.order_id
+        rerun = rerun_order(
+            connection,
+            order_id,
+            self._clock(),
+            self._operator(request),
+            dry=mode is OrderMode.DRY_RUN,
+        )
+        detail = {
+            "order_id": order_id,
+            "unhalted": list(rerun.unhalted),
+            "reset": list(rerun.reset),
+        }
+        self.audit_mutation(request, ORDER_RERUN_ACTION, detail)
+        ticket = self._worker.request_pass(orders=[order_id])
+
+        def answer(result: PassResult) -> _Response:
+            booked = stored_order(connection, order_id)
+            # Orders are never deleted.
+            assert booked is not None
+            problems = self._open_order_problems(connection, order_id)
+            events = ledger(connection, order_id)
+            return self.json(
+                HTTPStatus.OK,
+                {
+                    "order": _order_json(connection, booked),
+                    "unhalted": detail["unhalted"],
+                    "reset": detail["reset"],
+                    "pass": result,
+                    "events": _events_json(events),
+                    "problems": [self.problem_json(p) for p in problems],
+                    # A notice closes once emailed, whatever the pass did;
+                    # dry run opens no problem for an event it fails.
+                    "cleared": all(p.kind in NOTICE_KINDS for p in problems)
+                    and not any(
+                        e.halted or e.event.status is EventStatus.FAILED for e in events
+                    ),
+                },
+            )
+
+        return _Waiting(ticket, answer)
+
+    def order_skip(self, request: _Request) -> _Response:
+        order = self._body_order(request)
+        if isinstance(order, _Response):
+            return order
+        key = request.body.get("event")
+        if not isinstance(key, str) or not key:
+            return self.error(
+                HTTPStatus.BAD_REQUEST,
+                "the body needs 'event' as an event key that `order` shows",
+            )
+        reason = request.body.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            return self.error(
+                HTTPStatus.BAD_REQUEST,
+                "the body needs 'reason' saying why the event is skipped",
+            )
+        connection = request.connection
+        order_id = order.order_id
+        event = next(
+            (e for e in order_events(connection, order_id) if e.key == key), None
+        )
+        if event is None:
+            return self.error(
+                HTTPStatus.NOT_FOUND, f"order {order.name} has no event {key}"
+            )
+        if event.status is not EventStatus.FAILED:
+            return self.error(
+                HTTPStatus.CONFLICT,
+                f"event {key} is {event.status}; only a failed event can be skipped",
+            )
+        reason = reason.strip()
+        skipped = skip_event(
+            connection, order_id, event, reason, self._clock(), self._operator(request)
+        )
+        self.audit_mutation(
+            request,
+            ORDER_SKIP_ACTION,
+            {
+                "order_id": order_id,
+                "event": key,
+                "reason": reason,
+                "skipped": list(skipped),
+            },
+        )
+        self._worker.request_pass(orders=[order_id])
+        return self.json(
+            HTTPStatus.OK,
+            {
+                "order": _order_json(connection, order),
+                "event": key,
+                "skipped": list(skipped),
+                "events": _events_json(ledger(connection, order_id)),
+                "problems": [
+                    self.problem_json(p)
+                    for p in self._open_order_problems(connection, order_id)
+                ],
+            },
+        )
+
+    def change_order_mode(self, request: _Request) -> _Response:
+        value = request.body.get("mode")
+        modes = {str(mode): mode for mode in OrderMode}
+        mode = modes.get(value) if isinstance(value, str) else None
+        if mode is None:
+            return self.error(
+                HTTPStatus.BAD_REQUEST,
+                f"the body needs 'mode' as one of {', '.join(modes)}",
+            )
+        if mode is not OrderMode.OFF and self._config.orders is None:
+            return self.error(
+                HTTPStatus.CONFLICT,
+                "the configuration has no [orders] section; orders can only be off",
+            )
+        connection = request.connection
+        was = order_settings(connection).mode
+        if mode is not was:
+            try:
+                set_order_mode(connection, mode, self._clock())
+            except ValueError as error:
+                return self.error(HTTPStatus.CONFLICT, str(error))
+            self.audit_mutation(request, ORDER_MODE_ACTION, {"old": was, "new": mode})
+        settings = order_settings(connection)
+        return self.json(
+            HTTPStatus.OK,
+            {
+                "order_mode": settings.mode,
+                "changed": mode is not was,
+                "cutover_at": _optional_timestamp(settings.cutover_at),
+                "dry_run_started_at": _optional_timestamp(settings.dry_run_started_at),
+            },
+        )
+
+    def _body_order(self, request: _Request) -> StoredOrder | _Response:
+        reference = request.body.get("order")
+        if not isinstance(reference, str) or not reference:
+            return self.error(
+                HTTPStatus.BAD_REQUEST,
+                "the body needs 'order' as an order ID or name",
+            )
+        order = find_order(request.connection, reference)
+        if order is None:
+            return self.error(HTTPStatus.NOT_FOUND, f"no order {reference}")
+        return order
+
+    def _open_order_problems(
+        self, connection: sqlite3.Connection, order_id: str
+    ) -> list[StoredProblem]:
+        return [
+            p for p in order_problems(connection, order_id) if p.resolved_at is None
+        ]
+
+    def _operator(self, request: _Request) -> str:
+        # Operator routes reach a handler only with an operator's token.
+        assert request.operator is not None
+        return request.operator
+
     def audit_mutation(
         self, request: _Request, action: str, detail: Mapping[str, object]
     ) -> None:
-        # Operator routes reach a handler only with an operator's token.
-        assert request.operator is not None
         audit(
             request.connection,
-            request.operator,
+            self._operator(request),
             action,
             json.dumps(detail),
             self._clock(),
@@ -786,6 +1029,10 @@ _ROUTES: Mapping[str, _Route | _WaitingRoute] = {
     ),
     "/push": _WaitingRoute("POST", _Access.OPERATOR, ApiServer.push),
     "/rerun": _WaitingRoute("POST", _Access.OPERATOR, ApiServer.rerun),
+    "/order": _Route("GET", _Access.OPERATOR, ApiServer.order),
+    "/order/rerun": _WaitingRoute("POST", _Access.OPERATOR, ApiServer.order_rerun),
+    "/order/skip": _Route("POST", _Access.OPERATOR, ApiServer.order_skip),
+    "/order-mode": _Route("POST", _Access.OPERATOR, ApiServer.change_order_mode),
 }
 
 
@@ -802,6 +1049,40 @@ def _binding_problem(
         ),
         None,
     )
+
+
+def _order_json(
+    connection: sqlite3.Connection, order: StoredOrder
+) -> dict[str, object]:
+    return {
+        "order_id": order.order_id,
+        "name": order.name,
+        "created_at": utc_timestamp(order.created_at),
+        "classification": order.classification,
+        "dry_run": order.dry_run,
+        "sales_order": order.sales_order,
+        "sales_invoice": sales_invoice(connection, order.order_id),
+    }
+
+
+def _events_json(events: Sequence[LedgerEvent]) -> list[dict[str, object]]:
+    return [
+        {
+            "key": e.event.key,
+            "source": e.event.source,
+            "kind": e.event.kind,
+            "stream": e.event.stream,
+            "state": e.event.state,
+            "occurred_at": utc_timestamp(e.event.occurred_at),
+            "status": e.event.status,
+            "halted": e.halted,
+        }
+        for e in events
+    ]
+
+
+def _optional_timestamp(moment: datetime | None) -> str | None:
+    return None if moment is None else utc_timestamp(moment)
 
 
 def _decision_json(decision: DatedDecision | None) -> dict[str, object] | None:

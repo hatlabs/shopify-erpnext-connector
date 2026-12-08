@@ -14,6 +14,7 @@ from shopify_erpnext_connector.problems import (
     count_unsent_emails,
     get_problem,
     open_problems,
+    order_command,
     problem_key,
     record_check,
     record_communication,
@@ -378,6 +379,40 @@ def test_show_command_quotes_a_subject_the_shell_would_split() -> None:
     assert command == (
         "shopify-erpnext-connector --env staging"
         " problems show 'ambiguous_sku:SKU WITH SPACE'"
+    )
+
+
+ORDER_SUBJECT_KINDS = [
+    ProblemKind.ERPNEXT_FIRST_ORDER,
+    ProblemKind.ORDER_EVENT_FAILED,
+    ProblemKind.ORDER_EVENT_HALTED,
+    ProblemKind.ORDER_DELIVERY_FAILED,
+    ProblemKind.ORDER_STOCK_SHORTFALL,
+    ProblemKind.ORDER_VAT_ID,
+    ProblemKind.ORDER_DIVERGED,
+]
+
+
+@pytest.mark.parametrize("kind", ORDER_SUBJECT_KINDS)
+def test_show_command_of_an_order_problem_shows_the_order(kind: ProblemKind) -> None:
+    command = show_command(kind, "5550001", Environment.PRODUCTION)
+
+    assert command == "shopify-erpnext-connector --env production order 5550001"
+
+
+def test_order_command_quotes_its_arguments() -> None:
+    command = order_command(
+        "order-skip",
+        "5550001",
+        Environment.STAGING,
+        "gid://shopify/OrderTransaction/1#SUCCESS",
+        "--reason",
+        "TEXT",
+    )
+
+    assert command == (
+        "shopify-erpnext-connector --env staging order-skip 5550001"
+        " 'gid://shopify/OrderTransaction/1#SUCCESS' --reason TEXT"
     )
 
 

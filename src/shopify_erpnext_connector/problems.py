@@ -28,6 +28,8 @@ from shopify_erpnext_connector.store import (
 )
 
 CLI_NAME = "shopify-erpnext-connector"
+# The detail naming the event an order problem is about, by its ledger key.
+EVENT_KEY_DETAIL = "Event key"
 
 
 class ProblemKind(StrEnum):
@@ -51,6 +53,13 @@ class ProblemKind(StrEnum):
     # A Delivery Note ERPNext refused for too little stock; emailed only once
     # it has been open for the configured delay.
     ORDER_STOCK_SHORTFALL = "order_stock_shortfall"
+    # An order whose documents in ERPNext no longer match what the connector
+    # booked, found by reconciliation.
+    ORDER_DIVERGED = "order_diverged"
+    # An open Sales Order with the connector's key whose Shopify order the
+    # ledger does not hold or Shopify no longer has; its subject is the
+    # Sales Order's name.
+    ORPHANED_SALES_ORDER = "orphaned_sales_order"
     # Notices: opened once for new order events, resolved once emailed.
     PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
     MANUAL_ORDER_EVENT = "manual_order_event"
@@ -117,14 +126,41 @@ def parse_problem_key(key: str) -> tuple[ProblemKind, str] | None:
     return (parsed, subject) if subject else None
 
 
+# Kinds whose subject is the Shopify order ID of an order in the ledger, so
+# the order's own record shows them. An unmirrored order is one the ledger
+# does not hold.
+ORDER_SUBJECT_KINDS = frozenset(
+    {
+        ProblemKind.ERPNEXT_FIRST_ORDER,
+        ProblemKind.ORDER_EVENT_FAILED,
+        ProblemKind.ORDER_EVENT_HALTED,
+        ProblemKind.ORDER_DELIVERY_FAILED,
+        ProblemKind.ORDER_STOCK_SHORTFALL,
+        ProblemKind.ORDER_VAT_ID,
+        ProblemKind.ORDER_DIVERGED,
+    }
+)
+
+
 def show_command(kind: ProblemKind, subject: str, environment: Environment) -> str:
-    """The CLI command showing the problem, asking this environment's connector.
+    """The CLI command showing the problem, asking this environment's connector:
+    the order's record for a problem of an order, else the problem itself.
 
     Without `--env` the CLI asks whichever connector the operator's shell
     selects, which answers truthfully that it has no such problem.
     """
+    if kind in ORDER_SUBJECT_KINDS:
+        return order_command("order", subject, environment)
     key = shlex.quote(problem_key(kind, subject))
     return f"{CLI_NAME} --env {environment} problems show {key}"
+
+
+def order_command(
+    action: str, order_id: str, environment: Environment, *arguments: str
+) -> str:
+    """The CLI command running `action` on the order in this environment."""
+    words = " ".join(shlex.quote(word) for word in (order_id, *arguments))
+    return f"{CLI_NAME} --env {environment} {action} {words}"
 
 
 def record_check(

@@ -53,7 +53,9 @@ from shopify_erpnext_connector.intake import (
     order_record,
     poll_orders,
 )
+from shopify_erpnext_connector.order_actions import skip_event
 from shopify_erpnext_connector.problems import (
+    Problem,
     ProblemKind,
     StoredProblem,
     count_unsent_emails,
@@ -1029,6 +1031,21 @@ def test_an_insert_stored_without_its_key_halts_the_order(world: World) -> None:
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
 
 
+def test_a_halted_problem_names_its_event_without_fingerprinting_it(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.drops_key.add("Sales Order")
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
+    assert problem.details["Event key"] == "gid://shopify/OrderAgreement/1001"
+    unkeyed = {k: v for k, v in problem.details.items() if k != "Event key"}
+    assert problem.fingerprint == Problem(problem.kind, ORDER_ID, unkeyed).fingerprint
+
+
 def test_a_repeated_failure_is_recorded_and_reported_once(world: World) -> None:
     world.place(1001, DOMESTIC)
 
@@ -1997,3 +2014,31 @@ def test_dry_run_records_a_blocked_fulfillment_once(tmp_path: Path) -> None:
     assert world.actions() == ["classified", "would book", "would block"]
     assert open_problems(world.store) == []
     world.store.close()
+
+
+def test_events_after_a_skipped_placement_are_skipped_quietly(world: World) -> None:
+    world.place(1001, DOMESTIC)
+    world.run()
+    (placement,) = order_events(world.store, ORDER_ID)
+    with store_transaction(world.store):
+        skip_event(world.store, ORDER_ID, placement, "booked by hand", AFTER, "alice")
+    world.shop.update(
+        1001,
+        AFTER,
+        transactions=[sale_event(1, AFTER)],
+        fulfillments=[shipped(1, [(1, 2)], at=AFTER)],
+    )
+
+    result = world.run(AFTER + MINUTE)
+
+    assert result == BookingPass(progressed=(ORDER_ID,))
+    assert set(world.statuses().values()) == {EventStatus.SKIPPED}
+    entries = order_record(world.store, ORDER_ID)[-2:]
+    assert [(e.action, dict(e.detail)) for e in entries] == [
+        ("skipped", {"event": key, "outcome": "the order's placement was skipped"})
+        for key in ("gid://shopify/OrderTransaction/1#SUCCESS", fulfillment_key(1))
+    ]
+    assert open_problems(world.store) == []
+    assert world.erpnext.of("Payment Entry") == []
+    assert world.erpnext.of("Delivery Note") == []
+    assert world.run(AFTER + 2 * MINUTE) == BookingPass()

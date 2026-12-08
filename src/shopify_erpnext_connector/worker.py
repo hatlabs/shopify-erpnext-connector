@@ -33,7 +33,8 @@ An operator command can ask for a pass with `request_pass` and wait for it
 with `wait_for_pass`. The request wakes the loop from its sleep, and the items
 it names, and a requested full pass, skip their retry waits: the operator
 asked for this attempt. Their failure counts stay, so requests made during an
-outage do not shorten the waits after it.
+outage do not shorten the waits after it. The orders it names lose their
+backoff altogether: the operator changed what made them fail.
 
 With an `[orders]` section and orders not turned off, each pass first reads
 Shopify's changed orders into the event ledger, at most once per the order
@@ -88,7 +89,7 @@ from shopify_erpnext_connector.decisions import (
     save_decisions,
 )
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
-from shopify_erpnext_connector.intake import poll_orders
+from shopify_erpnext_connector.intake import held_order_ids, poll_orders
 from shopify_erpnext_connector.notify import send_pending
 from shopify_erpnext_connector.orders import (
     UNMIRRORED_GRACE,
@@ -117,6 +118,7 @@ from shopify_erpnext_connector.push import (
     push,
     stale_pushes,
 )
+from shopify_erpnext_connector.reconcile import reconcile_orders
 from shopify_erpnext_connector.shopify import ShopifyClient, ShopifyError
 from shopify_erpnext_connector.store import (
     OrderMode,
@@ -321,12 +323,20 @@ class Worker:
         """When the newest store backup was taken; None if there is none."""
         return self._last_backup_at
 
-    def request_pass(self, *, full: bool = False, items: Collection[str] = ()) -> int:
+    def request_pass(
+        self,
+        *,
+        full: bool = False,
+        items: Collection[str] = (),
+        orders: Collection[str] = (),
+    ) -> int:
         """Ask for a pass to start now; return its ticket for `wait_for_pass`.
 
         Call with `writer_lock` held. `full` makes it a full pass; `items` are
         computed in it even while they wait to be retried. Their failure
         counts stay, so a requested attempt that fails waits longer still.
+        `orders` are booked in it with their backoff forgotten: an operator
+        asks for them after changing what made them fail.
         """
         if full:
             self._full_pass_requested = True
@@ -338,6 +348,8 @@ class Worker:
             backoff = self._backoff.get(code)
             if backoff is not None:
                 self._backoff[code] = replace(backoff, retry_at=_DUE_AT_ANY_TIME)
+        for order_id in orders:
+            self._order_backoff.pop(order_id, None)
         with self._passes:
             self._wake = True
             self._passes.notify_all()
@@ -434,7 +446,7 @@ class Worker:
         ) and (
             self._full_pass_backoff is None or self._full_pass_backoff.retry_at <= now
         )
-        self._orders(now)
+        self._orders(now, full=full)
         try:
             self._sync(now, full=full, dry=dry)
         except (ShopifyError, ErpNextError) as error:
@@ -510,7 +522,9 @@ class Worker:
         record_check(
             connection,
             ProblemKind.UNMIRRORED_ORDER,
-            unmirrored_problems(match, now, UNMIRRORED_GRACE),
+            unmirrored_problems(
+                match, now, UNMIRRORED_GRACE, held=held_order_ids(connection)
+            ),
             now,
         )
         record_check(
@@ -528,7 +542,7 @@ class Worker:
             return
         self._push(computed, bindings, now)
 
-    def _orders(self, now: datetime) -> None:
+    def _orders(self, now: datetime, *, full: bool) -> None:
         orders = self._config.orders
         if orders is None:
             return
@@ -537,6 +551,7 @@ class Worker:
             return
         last = self._last_order_poll_at
         interval = orders.poll_interval
+        poll_failed = False
         if interval is None or last is None or now - last >= interval:
             self._last_order_poll_at = now
             try:
@@ -550,6 +565,17 @@ class Worker:
                 )
             except (ShopifyError, ErpNextError) as error:
                 _log.warning("order intake ended early: %s", error)
+                poll_failed = True
+        # Reconciliation would wait out the same outage under the writer lock.
+        if full and not poll_failed:
+            reconcile_orders(
+                self._connection,
+                self._shopify,
+                self._erpnext,
+                self._config,
+                settings,
+                now,
+            )
         # Bindings stored before a restart may predate SKU changes.
         if self._last_full_pass_at is not None:
             self._book_orders(settings, now)

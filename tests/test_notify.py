@@ -28,6 +28,7 @@ from shopify_erpnext_connector.notify import (
 from shopify_erpnext_connector.problems import (
     Problem,
     ProblemKind,
+    StoredProblem,
     count_unsent_emails,
     get_problem,
     record_check,
@@ -551,6 +552,117 @@ def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
     assert "by hand" in text.what_to_do
     assert "twice" not in text.what_to_do
     assert "books the order itself" not in text.what_to_do
+
+
+def test_halted_order_email_says_skipping_the_placement_skips_the_rest() -> None:
+    text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
+
+    assert (
+        "If the halted event is the order's placement, the skip command skips"
+        " the order's other events too, now and later: book its payments and"
+        " deliveries by hand as well."
+    ) in text.what_to_do
+    assert "goes on with the order's later events" not in text.what_to_do
+
+
+def stored(kind: ProblemKind, subject: str, details: dict[str, str]) -> StoredProblem:
+    return StoredProblem(
+        kind=kind,
+        subject=subject,
+        details=details,
+        fingerprint="x",
+        opened_at="2026-11-12T10:00:00.000000Z",
+        resolved_at=None,
+        email_pending=True,
+        communication_name=None,
+        email_attempts=0,
+        last_email_attempt_at=None,
+    )
+
+
+CLI = "shopify-erpnext-connector --env production"
+EVENT_KEY = "gid://shopify/OrderAgreement/1001"
+
+
+def test_halted_order_email_names_rerun_and_skip_for_the_halted_event() -> None:
+    problem = stored(
+        ProblemKind.ORDER_EVENT_HALTED,
+        "1001",
+        {"Order": "#1001", "Reason": "stopped", "Event key": EVENT_KEY},
+    )
+
+    body = render_body(problem, Environment.PRODUCTION)
+
+    assert f"<code>{CLI} order 1001</code>" in body
+    assert f"<code>{CLI} order-rerun 1001</code>" in body
+    assert f"<code>{CLI} order-skip 1001 {EVENT_KEY} --reason TEXT</code>" in body
+    assert "closes by itself" not in body
+    footer = body.rpartition("<p>")[2]
+    assert "re-run command" in footer
+    assert "skip command" in footer
+
+
+def test_halted_order_email_without_the_event_key_names_a_placeholder() -> None:
+    problem = stored(ProblemKind.ORDER_EVENT_HALTED, "1001", {"Order": "#1001"})
+
+    body = render_body(problem, Environment.PRODUCTION)
+
+    assert f"{CLI} order-skip 1001 EVENT-KEY --reason TEXT" in body
+
+
+def test_halted_order_email_says_rerun_or_skip_instead_of_closing_alone() -> None:
+    text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
+
+    assert "re-run" in text.what_to_do
+    assert "skip" in text.what_to_do
+    assert "does not book this order again" not in text.what_to_do
+
+
+@pytest.mark.parametrize(
+    "kind", [ProblemKind.ORDER_EVENT_FAILED, ProblemKind.ORDER_DELIVERY_FAILED]
+)
+def test_failed_order_email_names_the_rerun_command(kind: ProblemKind) -> None:
+    problem = stored(kind, "1001", {"Order": "#1001"})
+
+    body = render_body(problem, Environment.PRODUCTION)
+
+    assert f"<code>{CLI} order 1001</code>" in body
+    assert f"<code>{CLI} order-rerun 1001</code>" in body
+    assert "order-skip" not in body
+    assert "closes by itself" in body
+
+
+def test_reconciliation_emails_name_their_documents_and_commands() -> None:
+    diverged = stored(
+        ProblemKind.ORDER_DIVERGED,
+        "1001",
+        {"Order": "#1001", "Sales Invoice SI-0001": "cancelled in ERPNext"},
+    )
+    orphaned = stored(
+        ProblemKind.ORPHANED_SALES_ORDER,
+        "SO-0001",
+        {"Shopify order ID": "1001", "Reason": "The Shopify order no longer exists"},
+    )
+
+    diverged_body = render_body(diverged, Environment.PRODUCTION)
+    orphaned_body = render_body(orphaned, Environment.PRODUCTION)
+
+    assert "Sales Invoice SI-0001" in diverged_body
+    assert f"<code>{CLI} order 1001</code>" in diverged_body
+    assert "order-rerun" not in diverged_body
+    assert (
+        f"<code>{CLI} problems show orphaned_sales_order:SO-0001</code>"
+        in orphaned_body
+    )
+
+
+def test_an_inventory_email_names_no_order_command() -> None:
+    problem = stored(ProblemKind.UNBOUND_SKU, VARIANT, {"SKU": "TEST-SKU-001"})
+
+    body = render_body(problem, Environment.PRODUCTION)
+
+    assert SHOW_COMMAND in body
+    assert "order-rerun" not in body
 
 
 SHORTFALL_DELAY = ORDERS.shortfall_email_delay

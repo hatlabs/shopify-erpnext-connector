@@ -5,6 +5,7 @@ import socket
 import sqlite3
 import threading
 from collections.abc import Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,7 +14,19 @@ from pathlib import Path
 
 import httpx
 import pytest
-from helpers import FakeWorker, make_config
+from helpers import FakeWorker, make_config, make_orders_config
+from order_ledger import (
+    LATER_PAYMENT,
+    ORDER_ID,
+    ORDER_NAME,
+    PAYMENT,
+    PLACEMENT,
+    add_event,
+    add_order,
+    add_placement,
+    open_problem,
+)
+from order_ledger import NOW as LEDGER_TIME
 
 from shopify_erpnext_connector import cli
 from shopify_erpnext_connector.api import (
@@ -22,8 +35,14 @@ from shopify_erpnext_connector.api import (
     WRITER_LOCK_TIMEOUT_SECONDS,
     ApiServer,
 )
-from shopify_erpnext_connector.config import ApiConfig, Environment, Secret
+from shopify_erpnext_connector.config import (
+    ApiConfig,
+    Environment,
+    OrdersConfig,
+    Secret,
+)
 from shopify_erpnext_connector.decisions import Decision, save_decisions
+from shopify_erpnext_connector.intake import EventStatus, append_record
 from shopify_erpnext_connector.problems import (
     Problem,
     ProblemKind,
@@ -36,9 +55,12 @@ from shopify_erpnext_connector.problems import (
 )
 from shopify_erpnext_connector.push import PushOutcome
 from shopify_erpnext_connector.store import (
+    OrderMode,
     dry_run,
     open_store,
     set_dry_run,
+    set_order_mode,
+    transaction,
     utc_timestamp,
 )
 
@@ -58,6 +80,7 @@ STATUS = {
     "last_pass_full": True,
     "last_full_pass_at": "2026-11-13T09:00:00.000000Z",
     "push_lag_seconds": 0,
+    "order_mode": "off",
     "open_problems": 0,
     "unsent_emails": 0,
 }
@@ -145,17 +168,30 @@ def store(store_path: Path) -> Iterator[sqlite3.Connection]:
 
 
 @pytest.fixture
-def api(store_path: Path) -> Iterator[ApiServer]:
+def orders_config() -> OrdersConfig | None:
+    return None
+
+
+@pytest.fixture
+def worker() -> FakeWorker:
+    return FakeWorker()
+
+
+@pytest.fixture
+def api(
+    store_path: Path, orders_config: OrdersConfig | None, worker: FakeWorker
+) -> Iterator[ApiServer]:
     config = make_config()
     config = replace(
         config,
         store_path=store_path,
         api=ApiConfig(port=0),
+        orders=orders_config,
         secrets=replace(
             config.secrets, operator_tokens={"alice": Secret(OPERATOR_TOKEN)}
         ),
     )
-    server = ApiServer(config, FakeWorker())
+    server = ApiServer(config, worker)
     server.start()
     yield server
     server.close()
@@ -237,6 +273,7 @@ def test_status_against_the_connector(
     assert "Dry run: on" in out
     assert "Last pass: none yet" in out
     assert "Last full pass: none yet" in out
+    assert "Order mode: off" in out
     assert OPERATOR_TOKEN not in out + err
 
 
@@ -264,6 +301,23 @@ def test_status_after_a_completed_full_pass(
     assert "Push lag: 42.5 s" in lines
     assert "Open problems: 3" in lines
     assert "Unsent emails: 1" in lines
+
+
+def test_status_from_a_connector_that_does_not_report_its_order_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    older = {k: v for k, v in STATUS.items() if k != "order_mode"}
+    state.answer(200, {"environment": "staging"} | older)
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "status")
+
+    assert code == 0, err
+    assert "Order mode: unknown" in out.splitlines()
 
 
 def test_status_as_json(
@@ -1200,6 +1254,9 @@ def test_a_mutation_posts_its_body_with_the_token_and_environment(
         ["push", VARIANT],
         ["push", "--all"],
         ["rerun", f"unbound_sku:{VARIANT}"],
+        ["order-rerun", ORDER_ID],
+        ["order-skip", ORDER_ID, PAYMENT, "--reason", "Paid by hand"],
+        ["order-mode", "on"],
     ],
 )
 def test_a_mutation_on_production_needs_env_on_the_command_line(
@@ -1318,6 +1375,14 @@ def test_a_command_that_waits_for_a_pass_outwaits_the_connector() -> None:
     [
         (["push", "--all"], {"item_count": 1, "still_dirty": 0}),
         (["rerun", f"unbound_sku:{VARIANT}"], {"key": f"unbound_sku:{VARIANT}"}),
+        (
+            ["order-rerun", ORDER_ID],
+            {
+                "order": {"order_id": ORDER_ID, "name": ORDER_NAME},
+                "unhalted": [],
+                "reset": [],
+            },
+        ),
     ],
 )
 def test_push_and_rerun_wait_as_long_as_the_connector(
@@ -1626,3 +1691,405 @@ def test_rerun_of_an_unknown_problem_is_reported(
     assert out == ""
     assert "404" in err
     assert audit_rows(store) == []
+
+
+# Orders
+
+
+def orders_on(store: sqlite3.Connection) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW - timedelta(hours=1))
+
+
+def failed_payment(store: sqlite3.Connection, *, halted: bool = False) -> None:
+    """Order #1001, booked, its payment failed and the next one waiting."""
+    add_order(store, sales_order="SO-0001", sales_invoice="SI-0001")
+    add_placement(store)
+    add_event(store, PAYMENT, status=EventStatus.FAILED, halted=halted, at=1)
+    add_event(store, LATER_PAYMENT, at=2)
+    append_record(
+        store,
+        ORDER_ID,
+        NOW,
+        "booked",
+        {"event": PLACEMENT, "sales order": "SO-0001", "sales invoice": "SI-0001"},
+    )
+    kind = ProblemKind.ORDER_EVENT_HALTED if halted else ProblemKind.ORDER_EVENT_FAILED
+    open_problem(store, kind, now=NOW)
+
+
+def email_command(command: str) -> list[str]:
+    """The arguments of a command as a problem email names it."""
+    program, *argv = shlex.split(command)
+    assert program == CLI_NAME
+    return argv
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_shows_its_events_documents_record_and_problems(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed_payment(store, halted=True)
+
+    code, out, err = run(
+        capsys, *email_command(f"{CLI_NAME} --env staging order {ORDER_ID}")
+    )
+
+    assert code == 0, err
+    lines = out.splitlines()
+    assert lines[:6] == [
+        "Environment: staging",
+        f"Order: {ORDER_NAME} ({ORDER_ID})",
+        f"Created: {utc_timestamp(LEDGER_TIME - timedelta(seconds=10))}",
+        "Classification: connector-owned",
+        "Sales Order: SO-0001",
+        "Sales Invoice: SI-0001",
+    ]
+    assert "Events:" in lines
+    (payment,) = [line for line in lines if line.startswith(f"  {PAYMENT} ")]
+    assert payment.split()[-2:] == ["failed,", "halted"]
+    assert f"  Sales Order SO-0001 (for {PLACEMENT})" in lines
+    assert f"  Sales Invoice SI-0001 (for {PLACEMENT})" in lines
+    (booked,) = [line for line in lines if "booked" in line]
+    assert booked.startswith(f"  {utc_timestamp(NOW)}  connector  booked  ")
+    assert "sales order: SO-0001" in booked
+    problem = f"  order_event_halted:{ORDER_ID}  opened {utc_timestamp(NOW)}  open"
+    at = lines.index(problem)
+    assert lines[at + 1] == f"    Order: {ORDER_NAME}"
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_shows_no_details_of_a_resolved_problem(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed_payment(store)
+    store.execute("UPDATE problems SET resolved_at = ?", (utc_timestamp(NOW),))
+
+    code, out, err = run(capsys, "order", ORDER_ID)
+
+    assert code == 0, err
+    assert out.splitlines()[-1].endswith(f"resolved {utc_timestamp(NOW)}")
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_by_name_with_nothing_recorded_yet(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_order(store)
+
+    code, out, err = run(capsys, "order", ORDER_NAME)
+
+    assert code == 0, err
+    lines = out.splitlines()
+    assert "Sales Order: none" in lines
+    assert "Events: none" in lines
+    assert "Documents: none" in lines
+    assert "Record: none" in lines
+    assert "Problems: none" in lines
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_recorded_in_dry_run_says_so(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_order(store, dry_run=True)
+
+    code, out, err = run(capsys, "order", ORDER_ID)
+
+    assert code == 0, err
+    assert "Recorded in order dry-run: yes" in out.splitlines()
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_as_json(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed_payment(store)
+
+    code, out, _ = run(capsys, "order", ORDER_ID, "--json")
+
+    assert code == 0
+    document = json.loads(out)
+    assert document["order"]["name"] == ORDER_NAME
+    assert [e["key"] for e in document["events"]] == [
+        PLACEMENT,
+        PAYMENT,
+        LATER_PAYMENT,
+    ]
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_of_an_unknown_order_is_reported(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, out, err = run(capsys, "order", "#9999")
+
+    assert code == cli.EXIT_FAILURE
+    assert out == ""
+    assert "404" in err
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_order_rerun_reports_the_halt_cleared(
+    store: sqlite3.Connection,
+    store_path: Path,
+    worker: FakeWorker,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    orders_on(store)
+    failed_payment(store, halted=True)
+
+    def apply_payment() -> None:
+        with closing(open_store(store_path)) as connection:
+            connection.execute(
+                "UPDATE order_events SET status = 'applied' WHERE source_id = ?",
+                (PAYMENT,),
+            )
+
+    worker.during_pass = apply_payment
+
+    code, out, err = run(
+        capsys, *email_command(f"{CLI_NAME} --env staging order-rerun {ORDER_ID}")
+    )
+
+    assert code == 0, err
+    lines = out.splitlines()
+    assert lines[:3] == [
+        "Environment: staging",
+        f"Order: {ORDER_NAME} ({ORDER_ID})",
+        f"Halt cleared: {PAYMENT}",
+    ]
+    assert lines[-1] == "After the pass: cleared"
+    assert audit_rows(store) == [("alice", "order-rerun")]
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_order_rerun_reports_problems_still_open(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    orders_on(store)
+    failed_payment(store)
+
+    code, out, err = run(capsys, "order-rerun", ORDER_NAME)
+
+    assert code == 0, err
+    assert out.splitlines()[-3:] == [
+        "After the pass: still open",
+        f"  order_event_failed:{ORDER_ID}  opened {utc_timestamp(NOW)}",
+        f"    Order: {ORDER_NAME}",
+    ]
+
+
+def test_order_rerun_says_which_events_went_back_to_pending(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    state.answer(200, rerun_answer() | {"reset": [PAYMENT]})
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "order-rerun", ORDER_ID)
+
+    assert code == 0, err
+    assert f"Set back to pending: {PAYMENT}" in out.splitlines()
+    assert state.posted == [("/order/rerun", {"order": ORDER_ID})]
+
+
+def test_an_order_rerun_whose_pass_did_not_end_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    state.answer(200, rerun_answer() | {"pass": "not finished"})
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "order-rerun", ORDER_ID)
+
+    assert code == 0, err
+    assert out.splitlines()[-1] == f"Check `order {ORDER_ID}` later."
+
+
+def rerun_answer() -> dict[str, object]:
+    return {
+        "environment": "staging",
+        "order": {"order_id": ORDER_ID, "name": ORDER_NAME},
+        "unhalted": [],
+        "reset": [],
+        "pass": "completed",
+        "events": [],
+        "problems": [],
+        "cleared": True,
+    }
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_rerun_with_orders_off_is_reported(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed_payment(store, halted=True)
+
+    code, out, err = run(capsys, "order-rerun", ORDER_ID)
+
+    assert code == cli.EXIT_FAILURE
+    assert out == ""
+    assert "409" in err
+    assert audit_rows(store) == []
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_skip_reports_the_skipped_events_and_open_problems(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed_payment(store)
+    command = (
+        f"{CLI_NAME} --env staging order-skip {ORDER_ID} {shlex.quote(PAYMENT)}"
+        " --reason 'Paid by bank transfer'"
+    )
+
+    code, out, err = run(capsys, *email_command(command))
+
+    assert code == 0, err
+    lines = out.splitlines()
+    assert lines[:3] == [
+        "Environment: staging",
+        f"Order: {ORDER_NAME} ({ORDER_ID})",
+        f"Skipped: {PAYMENT}",
+    ]
+    assert lines[-1] == "Open problems: none"
+    assert audit_rows(store) == [("alice", "order-skip")]
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_skip_of_an_event_that_has_not_failed_is_reported(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed_payment(store)
+
+    code, out, err = run(
+        capsys, "order-skip", ORDER_ID, LATER_PAYMENT, "--reason", "Duplicate"
+    )
+
+    assert code == cli.EXIT_FAILURE
+    assert out == ""
+    assert "409" in err
+
+
+def test_order_skip_needs_a_reason(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["order-skip", ORDER_ID, PAYMENT])
+
+    assert exit_info.value.code == USAGE_ERROR
+    assert "--reason" in capsys.readouterr().err
+
+
+def test_order_skip_posts_the_order_event_and_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "order": {"order_id": ORDER_ID, "name": ORDER_NAME},
+            "event": PAYMENT,
+            "skipped": [PAYMENT],
+            "events": [],
+            "problems": [],
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+
+    code, _, err = run(capsys, "order-skip", ORDER_NAME, PAYMENT, "--reason", "Gift")
+
+    assert code == 0, err
+    assert state.posted == [
+        ("/order/skip", {"order": ORDER_NAME, "event": PAYMENT, "reason": "Gift"})
+    ]
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_order_mode_dry_run_names_its_start(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(capsys, "order-mode", "dry-run")
+
+    assert code == 0, err
+    lines = out.splitlines()
+    assert lines[:2] == ["Environment: staging", "Order mode: dry-run"]
+    assert lines[2].startswith("Dry run started: ")
+    assert audit_rows(store) == [("alice", "order-mode")]
+
+
+def test_order_mode_on_names_the_cutover(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    cutover = utc_timestamp(NOW)
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "order_mode": "on",
+            "changed": True,
+            "cutover_at": cutover,
+            "dry_run_started_at": None,
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "order-mode", "on")
+
+    assert code == 0, err
+    assert out.splitlines() == [
+        "Environment: staging",
+        "Order mode: on",
+        f"Cutover: {cutover}",
+    ]
+    assert state.posted == [("/order-mode", {"mode": "on"})]
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_mode_already_set_says_so(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(capsys, "order-mode", "off")
+
+    assert code == 0, err
+    assert out.splitlines() == [
+        "Environment: staging",
+        "Order mode: already off; nothing changed",
+    ]
+    assert audit_rows(store) == []
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_mode_without_an_orders_section_is_reported(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(capsys, "order-mode", "on")
+
+    assert code == cli.EXIT_FAILURE
+    assert "409" in err
+    assert "[orders]" in err
+
+
+def test_order_mode_takes_off_dry_run_or_on(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["order-mode", "maybe"])
+
+    assert exit_info.value.code == USAGE_ERROR

@@ -47,7 +47,7 @@ import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from enum import StrEnum
+from enum import Enum, StrEnum
 
 from shopify_erpnext_connector.config import Config
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
@@ -90,6 +90,7 @@ FULFILLMENT_LINE_LIMIT = 50
 # Sales Order names per ERPNext request, keeping the `in` filter's URL short.
 SALES_ORDER_CHUNK_SIZE = 100
 
+ORDER_GID_PREFIX = "gid://shopify/Order/"
 ORDER_REASON = "ORDER"
 REFUND_KIND = "REFUND"
 FULFILLMENT_KIND = "FULFILLMENT"
@@ -287,8 +288,18 @@ class _OrderRead:
     payload: Mapping[str, object]
 
 
-class _AccessDenied(Exception):
+class CustomerDataWithheld(Exception):
     """Shopify withheld orders or their customer fields."""
+
+
+class Reread(Enum):
+    """What reading one order by ID found."""
+
+    RECORDED = "recorded"
+    # Shopify has no such order: it was deleted.
+    GONE = "gone"
+    # The order cannot be read whole; it has an ORDER_UNREADABLE problem.
+    UNREADABLE = "unreadable"
 
 
 class _OrderUnreadable(ShopifyError):
@@ -329,24 +340,20 @@ def poll_orders(
 
     def take(gid: str, watermark: datetime | None) -> None:
         attempted.add(gid)
-        read, problem = _read_or_problem(shopify, gid)
-        with transaction(connection):
-            if read is not None:
-                _record_order(
-                    connection,
-                    read,
-                    orders.erpnext_first_tag_prefix,
-                    cutover,
-                    dry,
-                    now,
-                )
-                read_ids.append(read.order_id)
-            if problem is None:
-                readable.add(gid)
-            else:
-                record_found(connection, [problem], now)
-            if watermark is not None:
-                _advance_watermark(connection, watermark)
+        outcome = _take(
+            connection,
+            shopify,
+            gid,
+            orders.erpnext_first_tag_prefix,
+            cutover,
+            dry,
+            now,
+            watermark,
+        )
+        if outcome is Reread.RECORDED:
+            read_ids.append(gid)
+        if outcome is not Reread.UNREADABLE:
+            readable.add(gid)
 
     # Orders already known to be unreadable are retried only through their
     # problems, after the listing: re-reading them while listing would let
@@ -370,7 +377,7 @@ def poll_orders(
                 break
         for gid in sorted(unreadable - attempted)[: ORDER_READ_LIMIT - len(attempted)]:
             take(gid, None)
-    except _AccessDenied:
+    except CustomerDataWithheld:
         access = Problem(
             ProblemKind.ORDER_ACCESS,
             config.shop_domain,
@@ -385,7 +392,70 @@ def poll_orders(
         )
         if read_ids:
             _log.info("order intake read %d changed orders", len(read_ids))
-    _check_erpnext_first(connection, erpnext, now)
+    check_erpnext_first(connection, erpnext, now)
+
+
+def reread_order(
+    connection: sqlite3.Connection,
+    shopify: ShopifyClient,
+    config: Config,
+    settings: OrderSettings,
+    order_id: str,
+    now: datetime,
+) -> Reread:
+    """Read the order by its ID and record it as a poll does, whether or not
+    its `updatedAt` moved; the poll's watermark stays.
+
+    An order that cannot be read whole gets its problem, as in a poll, which
+    a later read that succeeds resolves. Raises CustomerDataWithheld, and
+    ShopifyError on a Shopify failure.
+    """
+    orders = config.orders
+    cutover = settings.effective_cutover
+    if orders is None or cutover is None:
+        raise ValueError("order intake needs an [orders] section and a cutover")
+    gid = f"{ORDER_GID_PREFIX}{order_id}"
+    outcome = _take(
+        connection,
+        shopify,
+        gid,
+        orders.erpnext_first_tag_prefix,
+        cutover,
+        settings.mode is OrderMode.DRY_RUN,
+        now,
+        None,
+    )
+    if outcome is not Reread.UNREADABLE:
+        record_check(connection, ProblemKind.ORDER_UNREADABLE, [], now, checked={gid})
+    return outcome
+
+
+def _take(
+    connection: sqlite3.Connection,
+    shopify: ShopifyClient,
+    gid: str,
+    tag_prefix: str,
+    cutover: datetime,
+    dry: bool,
+    now: datetime,
+    watermark: datetime | None,
+) -> Reread:
+    """Read the order and record it, its problem and the watermark at once."""
+    read, problem = _read_or_problem(shopify, gid)
+    with transaction(connection):
+        if read is not None:
+            _record_order(connection, read, tag_prefix, cutover, dry, now)
+        if problem is not None:
+            record_found(connection, [problem], now)
+        connection.execute(
+            "UPDATE orders SET read_at = ? WHERE order_id = ?",
+            (utc_timestamp(now), gid.removeprefix(ORDER_GID_PREFIX)),
+        )
+        if watermark is not None:
+            _advance_watermark(connection, watermark)
+    if problem is not None:
+        return Reread.UNREADABLE
+    return Reread.GONE if read is None else Reread.RECORDED
 
 
 def stored_order(connection: sqlite3.Connection, order_id: str) -> StoredOrder | None:
@@ -405,6 +475,19 @@ def stored_order(connection: sqlite3.Connection, order_id: str) -> StoredOrder |
         sales_order=sales_order,
         dry_run=bool(dry_run),
     )
+
+
+def held_order_ids(connection: sqlite3.Connection) -> set[str]:
+    """The orders whose Sales Orders are the connector's concern: those it
+    books and the ERPNext-first ones it checks, outside dry-run. A blocked
+    order is reported by its own problem, not as unmirrored; pre-cutover and
+    dry-run orders keep the unmirrored check, since ecommerce-integrations
+    makes their Sales Orders."""
+    rows = connection.execute(
+        "SELECT order_id FROM orders WHERE dry_run = 0 AND classification IN (?, ?)",
+        (Classification.CONNECTOR_OWNED.value, Classification.ERPNEXT_FIRST.value),
+    )
+    return {order_id for (order_id,) in rows}
 
 
 def order_events(connection: sqlite3.Connection, order_id: str) -> list[StoredEvent]:
@@ -485,7 +568,7 @@ def _list_changes(shopify: ShopifyClient, since: datetime) -> Iterator[_Change]:
             )
         except ShopifyGraphQLError as error:
             if ACCESS_DENIED in error.codes:
-                raise _AccessDenied from None
+                raise CustomerDataWithheld from None
             raise
         page = _dict(data.get("orders"))
         for node in _list(page.get("nodes")):
@@ -523,7 +606,7 @@ def _read_order(shopify: ShopifyClient, gid: str) -> _OrderRead | None:
         },
     )
     if result.access_denied:
-        raise _AccessDenied
+        raise CustomerDataWithheld
     node = result.data.get("order")
     if node is None:
         return None
@@ -831,17 +914,17 @@ def _initial_status(
         changes_order = event.source in (
             Source.FULFILLMENT,
             Source.CANCELLATION,
-        ) or _is_later_agreement(event)
+        ) or is_later_agreement(event)
         if event.occurred_at >= cutover and changes_order:
             return EventStatus.MANUAL
         return EventStatus.SKIPPED
     refund = event.source is Source.TRANSACTION and event.kind == REFUND_KIND
-    if _is_later_agreement(event) or refund or event.source is Source.CANCELLATION:
+    if is_later_agreement(event) or refund or event.source is Source.CANCELLATION:
         return EventStatus.MANUAL
     return EventStatus.PENDING
 
 
-def _is_later_agreement(event: Event) -> bool:
+def is_later_agreement(event: Event) -> bool:
     return event.source is Source.AGREEMENT and event.kind != ORDER_REASON
 
 
@@ -882,15 +965,24 @@ def append_record(
     now: datetime,
     action: str,
     detail: Mapping[str, object],
+    *,
+    operator: str | None = None,
 ) -> None:
+    """Append an entry; `operator` names who ran the CLI action behind it."""
     connection.execute(
-        "INSERT INTO order_records (order_id, recorded_at, action, detail)"
-        " VALUES (?, ?, ?, ?)",
-        (order_id, utc_timestamp(now), action, json.dumps(detail, sort_keys=True)),
+        "INSERT INTO order_records (order_id, recorded_at, operator, action, detail)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (
+            order_id,
+            utc_timestamp(now),
+            operator,
+            action,
+            json.dumps(detail, sort_keys=True),
+        ),
     )
 
 
-def _check_erpnext_first(
+def check_erpnext_first(
     connection: sqlite3.Connection, erpnext: ErpNextClient, now: datetime
 ) -> None:
     """Flag ERPNext-first orders whose tag's Sales Order is not theirs.

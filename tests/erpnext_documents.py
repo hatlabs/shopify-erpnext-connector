@@ -46,7 +46,9 @@ class FakeDocuments:
     `shortages` is refused on submit for too little stock.
     `submit_refusals` answers the next submits of a doctype with a plain 417
     ValidationError; `lost_submits` answers them 500 and holds them until
-    `commit_late`, as a submit ERPNext commits after the client gave up."""
+    `commit_late`, as a submit ERPNext commits after the client gave up.
+    With `down` every request answers 503. `requests` lists each request's
+    method and doctype."""
 
     docs: dict[str, list[Document]] = field(default_factory=dict)
     items: dict[str, Document] = field(default_factory=dict)
@@ -70,6 +72,8 @@ class FakeDocuments:
     held_submits: list[tuple[str, Document]] = field(default_factory=list)
     set_values: list[Document] = field(default_factory=list)
     writes: list[tuple[str, str]] = field(default_factory=list)
+    down: bool = False
+    requests: list[tuple[str, str]] = field(default_factory=list)
 
     def add_item(self, code: str, *, is_sales_item: int = 1) -> None:
         self.items[code] = {
@@ -98,6 +102,9 @@ class FakeDocuments:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        self.requests.append((request.method, _doctype(path)))
+        if self.down:
+            return httpx.Response(503, json={})
         if path.endswith("get_time_zone"):
             return _ok("message", {"time_zone": TIME_ZONE})
         if path.endswith("set_value"):
@@ -292,8 +299,11 @@ def _matches(row: Mapping[str, object], condition: list[object]) -> bool:
         return actual == value
     if operator == "!=":
         return actual != value
-    assert operator == "in" and isinstance(value, list)
-    return actual in value
+    if operator == "is":
+        assert value in ("set", "not set")
+        return (actual not in (None, "")) == (value == "set")
+    assert operator in ("in", "not in") and isinstance(value, list)
+    return (actual in value) == (operator == "in")
 
 
 def _parent(row: Mapping[str, object]) -> Document:
