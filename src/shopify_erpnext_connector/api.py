@@ -143,7 +143,11 @@ class WorkerState(Protocol):
     def writer_lock(self) -> threading.Lock: ...
 
     def request_pass(
-        self, *, full: bool = False, items: Collection[str] = ()
+        self,
+        *,
+        full: bool = False,
+        items: Collection[str] = (),
+        orders: Collection[str] = (),
     ) -> int: ...
 
     def wait_for_pass(self, ticket: int, timeout: float) -> PassResult: ...

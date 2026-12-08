@@ -33,7 +33,8 @@ An operator command can ask for a pass with `request_pass` and wait for it
 with `wait_for_pass`. The request wakes the loop from its sleep, and the items
 it names, and a requested full pass, skip their retry waits: the operator
 asked for this attempt. Their failure counts stay, so requests made during an
-outage do not shorten the waits after it.
+outage do not shorten the waits after it. The orders it names lose their
+backoff altogether: the operator changed what made them fail.
 
 With an `[orders]` section and orders not turned off, each pass first reads
 Shopify's changed orders into the event ledger, at most once per the order
@@ -321,12 +322,20 @@ class Worker:
         """When the newest store backup was taken; None if there is none."""
         return self._last_backup_at
 
-    def request_pass(self, *, full: bool = False, items: Collection[str] = ()) -> int:
+    def request_pass(
+        self,
+        *,
+        full: bool = False,
+        items: Collection[str] = (),
+        orders: Collection[str] = (),
+    ) -> int:
         """Ask for a pass to start now; return its ticket for `wait_for_pass`.
 
         Call with `writer_lock` held. `full` makes it a full pass; `items` are
         computed in it even while they wait to be retried. Their failure
         counts stay, so a requested attempt that fails waits longer still.
+        `orders` are booked in it with their backoff forgotten: an operator
+        asks for them after changing what made them fail.
         """
         if full:
             self._full_pass_requested = True
@@ -338,6 +347,8 @@ class Worker:
             backoff = self._backoff.get(code)
             if backoff is not None:
                 self._backoff[code] = replace(backoff, retry_at=_DUE_AT_ANY_TIME)
+        for order_id in orders:
+            self._order_backoff.pop(order_id, None)
         with self._passes:
             self._wake = True
             self._passes.notify_all()

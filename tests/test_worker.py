@@ -1539,9 +1539,15 @@ LONG_SLEEP = timedelta(seconds=10 * WAIT_SECONDS)
 NO_PASS_WINDOW_SECONDS = 0.5
 
 
-def request(worker: Worker, *, full: bool = False, items: Collection[str] = ()) -> int:
+def request(
+    worker: Worker,
+    *,
+    full: bool = False,
+    items: Collection[str] = (),
+    orders: Collection[str] = (),
+) -> int:
     with worker.writer_lock:
-        return worker.request_pass(full=full, items=items)
+        return worker.request_pass(full=full, items=items, orders=orders)
 
 
 def sleep_long(world: World) -> Worker:
@@ -2388,6 +2394,47 @@ def test_a_failed_order_is_retried_after_its_backoff(tmp_path: Path) -> None:
     world.worker.run_pass(NOW + SETTLE + POLL)
     assert len(world.erpnext.documents.submitted("Sales Order")) == 1
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    world.store.close()
+
+
+def test_a_requested_order_is_booked_before_its_backoff_ends(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(2, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
+    world.bind(1, actual=3)
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + SECOND)
+    assert world.erpnext.documents.of("Sales Order") == []
+
+    request(world.worker, orders=[order_id(1)])
+    world.worker.run_pass(NOW + SETTLE + 2 * SECOND)
+
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
+    world.store.close()
+
+
+def test_a_requested_order_starts_its_failure_count_again(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(2, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    # Two failures in a row: the next wait would be twice the poll interval.
+    world.worker.run_pass(NOW + SETTLE)
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    again = NOW + SETTLE + POLL + SECOND
+
+    request(world.worker, orders=[order_id(1)])
+    world.worker.run_pass(again)
+    world.bind(1, actual=3)
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(again + POLL - SECOND)
+    assert world.erpnext.documents.of("Sales Order") == []
+
+    world.worker.run_pass(again + POLL)
+    assert len(world.erpnext.documents.submitted("Sales Order")) == 1
     world.store.close()
 
 
