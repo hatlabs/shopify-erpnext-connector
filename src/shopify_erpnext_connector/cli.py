@@ -36,6 +36,7 @@ from shopify_erpnext_connector.config import (
 )
 from shopify_erpnext_connector.problems import CLI_NAME
 from shopify_erpnext_connector.service import serve
+from shopify_erpnext_connector.store import OrderMode
 from shopify_erpnext_connector.worker import PassResult
 
 ENV_VARIABLE = "CONNECTOR_ENV"
@@ -47,6 +48,10 @@ MUTATION_TIMEOUT_SECONDS = WRITER_LOCK_TIMEOUT_SECONDS + REQUEST_TIMEOUT_SECONDS
 # `push` and `rerun` then wait for the pass they asked for.
 WAITING_MUTATION_TIMEOUT_SECONDS = MUTATION_TIMEOUT_SECONDS + PASS_WAIT_TIMEOUT_SECONDS
 EXIT_FAILURE = 1
+_ORDER_HELP = (
+    "the order's numeric Shopify ID, or its name such as '#1001'"
+    " (quoted: the shell reads an unquoted # as a comment)"
+)
 # Visible ASCII: what an HTTP header value can carry unchanged.
 _BEARER_TOKEN = re.compile(r"[!-~]+")
 
@@ -287,6 +292,7 @@ def _render_status(document: JsonObject) -> str:
         [
             _environment_line(document),
             f"Dry run: {_on_off(_field(document, 'dry_run', bool))}",
+            f"Order mode: {_field(document, 'order_mode', str)}",
             f"Last pass: {last_pass}",
             f"Last full pass: {last_full_pass}",
             f"Push lag: {_number(document, 'push_lag_seconds'):g} s",
@@ -551,6 +557,146 @@ def _render_rerun(document: JsonObject) -> str:
     return "\n".join(lines)
 
 
+def _order_line(document: JsonObject) -> str:
+    order = _object(document, "order")
+    return f"Order: {order.get('name')} ({order.get('order_id')})"
+
+
+_EVENT_COLUMNS = (
+    ("Event", "key"),
+    ("Source", "source"),
+    ("Kind", "kind"),
+    ("Stream", "stream"),
+    ("Occurred", "occurred_at"),
+    ("Status", "status"),
+)
+
+
+def _events_lines(document: JsonObject) -> list[str]:
+    events = _objects(document, "events")
+    if not events:
+        return ["Events: none"]
+    headers = [title for title, _ in _EVENT_COLUMNS]
+    rows = [
+        [str(event.get(key)) for _, key in _EVENT_COLUMNS[:-1]]
+        + [f"{event.get('status')}{', halted' if event.get('halted') else ''}"]
+        for event in events
+    ]
+    return ["Events:", *(f"  {line}" for line in _table(headers, rows))]
+
+
+def _section(title: str, lines: Sequence[str]) -> list[str]:
+    if not lines:
+        return [f"{title}: none"]
+    return [f"{title}:", *(f"  {line}" for line in lines)]
+
+
+def _detail_text(value: object) -> str:
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def _record_line(entry: JsonObject) -> str:
+    detail = _object(entry, "detail")
+    summary = "; ".join(f"{k}: {_detail_text(v)}" for k, v in detail.items())
+    who = entry.get("operator") or "connector"
+    return f"{entry.get('recorded_at')}  {who}  {entry.get('action')}  {summary}"
+
+
+def _problem_line(problem: JsonObject) -> str:
+    resolved_at = problem.get("resolved_at")
+    state = "open" if resolved_at is None else f"resolved {resolved_at}"
+    return f"{problem.get('key')}  opened {problem.get('opened_at')}  {state}"
+
+
+def _open_problem_line(problem: JsonObject) -> str:
+    return f"{problem.get('key')}  opened {problem.get('opened_at')}"
+
+
+def _render_order(document: JsonObject) -> str:
+    order = _object(document, "order")
+    lines = [
+        _environment_line(document),
+        _order_line(document),
+        f"Created: {order.get('created_at')}",
+        f"Classification: {order.get('classification')}",
+    ]
+    if _field(order, "dry_run", bool):
+        lines.append("Recorded in order dry-run: yes")
+    lines += [
+        f"Sales Order: {order.get('sales_order') or 'none'}",
+        f"Sales Invoice: {order.get('sales_invoice') or 'none'}",
+        *_events_lines(document),
+    ]
+    documents = [
+        f"{d.get('doctype')} {d.get('name')}"
+        + (f" (for {d.get('event')})" if d.get("event") else "")
+        for d in _objects(document, "documents")
+    ]
+    lines += _section("Documents", documents)
+    lines += _section("Record", [_record_line(e) for e in _objects(document, "record")])
+    problems = _objects(document, "problems")
+    lines += _section("Problems", [_problem_line(p) for p in problems])
+    return "\n".join(lines)
+
+
+def _render_order_rerun(document: JsonObject) -> str:
+    lines = [_environment_line(document), _order_line(document)]
+    unhalted = _field(document, "unhalted", list)
+    if unhalted:
+        lines.append(f"Halt cleared: {', '.join(map(str, unhalted))}")
+    reset = _field(document, "reset", list)
+    if reset:
+        lines.append(f"Set back to pending: {', '.join(map(str, reset))}")
+    order_id = _object(document, "order").get("order_id")
+    unfinished = _unfinished(
+        document,
+        "The pass ended early; the order may not have been booked.",
+        f"Check `order {order_id}` later.",
+    )
+    if unfinished:
+        return "\n".join([*lines, *unfinished])
+    lines += _events_lines(document)
+    problems = _objects(document, "problems")
+    if _field(document, "cleared", bool):
+        lines.append("After the pass: cleared")
+        # Only notices are left, which close once emailed.
+        if problems:
+            lines.append("Notices still to be emailed:")
+    else:
+        lines.append("After the pass: still open")
+    lines += [f"  {_open_problem_line(p)}" for p in problems]
+    return "\n".join(lines)
+
+
+def _render_order_skip(document: JsonObject) -> str:
+    skipped = _field(document, "skipped", list)
+    problems = _objects(document, "problems")
+    return "\n".join(
+        [
+            _environment_line(document),
+            _order_line(document),
+            f"Skipped: {', '.join(map(str, skipped))}",
+            *_events_lines(document),
+            *_section("Open problems", [_open_problem_line(p) for p in problems]),
+        ]
+    )
+
+
+def _render_order_mode(document: JsonObject) -> str:
+    mode = _field(document, "order_mode", str)
+    if not _field(document, "changed", bool):
+        state = f"Order mode: already {mode}; nothing changed"
+        return "\n".join([_environment_line(document), state])
+    lines = [_environment_line(document), f"Order mode: {mode}"]
+    started = _optional(document, "dry_run_started_at", str)
+    if started is not None:
+        lines.append(f"Dry run started: {started}")
+    cutover = _optional(document, "cutover_at", str)
+    if cutover is not None:
+        lines.append(f"Cutover: {cutover}")
+    return "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class _Read:
     """A read command: the API path, its parameters and the text rendering."""
@@ -687,6 +833,61 @@ def _parser() -> argparse.ArgumentParser:
             _render_rerun,
             lambda v: {"key": str(v["key"])},
             WAITING_MUTATION_TIMEOUT_SECONDS,
+        )
+    )
+    order = commands.add_parser(
+        "order",
+        parents=[common],
+        help="an order's events, ERPNext documents, record and problems",
+    )
+    order.add_argument("order", help=_ORDER_HELP)
+    order.set_defaults(
+        call=_Read("/order", _render_order, lambda v: {"order": str(v["order"])})
+    )
+    order_rerun = commands.add_parser(
+        "order-rerun",
+        parents=[common],
+        help="clear an order's halt and book it now, then report its problems",
+    )
+    order_rerun.add_argument("order", help=_ORDER_HELP)
+    order_rerun.set_defaults(
+        call=_Write(
+            "/order/rerun",
+            _render_order_rerun,
+            lambda v: {"order": str(v["order"])},
+            WAITING_MUTATION_TIMEOUT_SECONDS,
+        )
+    )
+    order_skip = commands.add_parser(
+        "order-skip",
+        parents=[common],
+        help="mark an order's failed event handled, so booking moves past it",
+    )
+    order_skip.add_argument("order", help=_ORDER_HELP)
+    order_skip.add_argument("event", help="the event's key, as `order` shows it")
+    order_skip.add_argument(
+        "--reason", required=True, help="why the event is skipped, for the record"
+    )
+    order_skip.set_defaults(
+        call=_Write(
+            "/order/skip",
+            _render_order_skip,
+            lambda v: {
+                "order": str(v["order"]),
+                "event": str(v["event"]),
+                "reason": str(v["reason"]),
+            },
+        )
+    )
+    order_mode = commands.add_parser(
+        "order-mode",
+        parents=[common],
+        help="turn order intake and booking off, to dry-run or on",
+    )
+    order_mode.add_argument("mode", choices=list(OrderMode))
+    order_mode.set_defaults(
+        call=_Write(
+            "/order-mode", _render_order_mode, lambda v: {"mode": str(v["mode"])}
         )
     )
     return parser
