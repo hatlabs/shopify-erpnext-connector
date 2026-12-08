@@ -9,7 +9,7 @@ Ecommerce Item rows, which can name another Item than the SKU binding.
 
 import math
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -167,12 +167,20 @@ def match_orders(
 
 
 def unmirrored_problems(
-    match: OrderMatch, now: datetime, grace: timedelta
+    match: OrderMatch,
+    now: datetime,
+    grace: timedelta,
+    *,
+    held: Collection[str] = (),
 ) -> list[Problem]:
-    """One problem per order still unmirrored `grace` after it was created."""
+    """One problem per order still unmirrored `grace` after it was created.
+
+    Orders in `held`, whose Sales Orders the connector makes or checks, are
+    reported by their own problems instead.
+    """
     by_order: dict[str, list[MatchedLine]] = {}
     for line in match.unmirrored_lines:
-        if now - line.created_at >= grace:
+        if now - line.created_at >= grace and line.order_id not in held:
             by_order.setdefault(line.order_id, []).append(line)
     problems: list[Problem] = []
     for order_id, lines in by_order.items():

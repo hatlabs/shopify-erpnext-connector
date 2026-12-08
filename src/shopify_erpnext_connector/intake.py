@@ -407,6 +407,19 @@ def stored_order(connection: sqlite3.Connection, order_id: str) -> StoredOrder |
     )
 
 
+def held_order_ids(connection: sqlite3.Connection) -> set[str]:
+    """The orders whose Sales Orders are the connector's concern: those it
+    books and the ERPNext-first ones it checks, outside dry-run. A blocked
+    order is reported by its own problem, not as unmirrored; pre-cutover and
+    dry-run orders keep the unmirrored check, since ecommerce-integrations
+    makes their Sales Orders."""
+    rows = connection.execute(
+        "SELECT order_id FROM orders WHERE dry_run = 0 AND classification IN (?, ?)",
+        (Classification.CONNECTOR_OWNED.value, Classification.ERPNEXT_FIRST.value),
+    )
+    return {order_id for (order_id,) in rows}
+
+
 def order_events(connection: sqlite3.Connection, order_id: str) -> list[StoredEvent]:
     """The order's events by stream, each stream in order of occurrence.
 

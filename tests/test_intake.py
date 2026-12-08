@@ -30,6 +30,7 @@ from shopify_erpnext_connector.intake import (
     Classification,
     EventStatus,
     Stream,
+    held_order_ids,
     order_events,
     order_record,
     poll_orders,
@@ -994,3 +995,31 @@ def test_get_problem_by_event_key(world: World) -> None:
         )
         is not None
     )
+
+
+def test_held_orders_are_those_the_connector_books_or_leaves_to_erpnext(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(placed(1001, at))
+    world.shop.add(placed(1002, at, tags=(TAG,)))
+    world.shop.add(placed(1003, CUTOVER - MINUTE, updated_at=at))
+    world.erpnext.sales_orders[SALES_ORDER] = None
+
+    world.poll()
+
+    assert held_order_ids(world.store) == {"1001", "1002"}
+
+
+def test_dry_run_holds_no_order(tmp_path: Path) -> None:
+    world = World(tmp_path / "dry.sqlite3")
+    world.store.execute(
+        "UPDATE settings SET order_mode = 'dry-run', order_cutover_at = NULL,"
+        " order_dry_run_started_at = ?",
+        ("2026-12-07T10:00:00.000000Z",),
+    )
+    world.shop.add(placed(1001, CUTOVER + MINUTE))
+    world.poll()
+
+    assert held_order_ids(world.store) == set()
+    world.store.close()
