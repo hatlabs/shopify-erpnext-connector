@@ -29,7 +29,7 @@ from shopify_erpnext_connector.booking import book_orders
 from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD
 from shopify_erpnext_connector.intake import EventStatus, order_events
 from shopify_erpnext_connector.order_actions import skip_event
-from shopify_erpnext_connector.problems import ProblemKind
+from shopify_erpnext_connector.problems import Problem, ProblemKind, record_found
 from shopify_erpnext_connector.reconcile import RECENT_ORDERS, reconcile_orders
 from shopify_erpnext_connector.store import (
     OrderMode,
@@ -153,6 +153,20 @@ def test_an_old_order_with_only_an_open_problem_is_read_and_cleared(
 
     assert world.shop.order_reads == [order_gid(1001)]
     assert diverged(world) is None
+
+
+def test_an_old_order_left_unreadable_is_read_and_cleared(world: World) -> None:
+    booked_order(world)
+    world.erpnext.doc("Sales Order", "SO-0001")["status"] = "Completed"
+    unreadable = Problem(ProblemKind.ORDER_UNREADABLE, order_gid(1001), {})
+    with store_transaction(world.store):
+        record_found(world.store, [unreadable], LATER)
+    world.shop.order_reads.clear()
+
+    reconcile(world, CREATED + RECENT_ORDERS + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1001)]
+    assert world.open_of(ProblemKind.ORDER_UNREADABLE) == []
 
 
 def test_an_old_order_with_a_failed_event_is_read_again(world: World) -> None:

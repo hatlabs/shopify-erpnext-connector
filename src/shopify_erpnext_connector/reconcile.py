@@ -47,6 +47,7 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.intake import (
     CANCELLED_STATE,
+    ORDER_GID_PREFIX,
     ORDER_READ_LIMIT,
     Classification,
     CustomerDataWithheld,
@@ -195,12 +196,14 @@ def _candidates(
     """The ledger's orders to re-read, those read longest ago first."""
     rows = connection.execute(
         "SELECT order_id FROM orders o WHERE dry_run = ? AND (created_at >= ?"
-        " OR order_id IN (SELECT subject FROM problems WHERE resolved_at IS NULL)"
+        " OR EXISTS (SELECT 1 FROM problems WHERE resolved_at IS NULL"
+        "  AND subject IN (o.order_id, ? || o.order_id))"
         " OR (classification = ? AND EXISTS (SELECT 1 FROM order_events e"
         "  WHERE e.order_id = o.order_id AND e.status IN (?, ?))))",
         (
             int(dry),
             utc_timestamp(now - RECENT_ORDERS),
+            ORDER_GID_PREFIX,
             Classification.CONNECTOR_OWNED.value,
             EventStatus.PENDING.value,
             EventStatus.FAILED.value,
