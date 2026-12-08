@@ -89,7 +89,7 @@ from shopify_erpnext_connector.decisions import (
     save_decisions,
 )
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
-from shopify_erpnext_connector.intake import poll_orders
+from shopify_erpnext_connector.intake import held_order_ids, poll_orders
 from shopify_erpnext_connector.notify import send_pending
 from shopify_erpnext_connector.orders import (
     UNMIRRORED_GRACE,
@@ -118,6 +118,7 @@ from shopify_erpnext_connector.push import (
     push,
     stale_pushes,
 )
+from shopify_erpnext_connector.reconcile import reconcile_orders
 from shopify_erpnext_connector.shopify import ShopifyClient, ShopifyError
 from shopify_erpnext_connector.store import (
     OrderMode,
@@ -445,7 +446,7 @@ class Worker:
         ) and (
             self._full_pass_backoff is None or self._full_pass_backoff.retry_at <= now
         )
-        self._orders(now)
+        self._orders(now, full=full)
         try:
             self._sync(now, full=full, dry=dry)
         except (ShopifyError, ErpNextError) as error:
@@ -521,7 +522,9 @@ class Worker:
         record_check(
             connection,
             ProblemKind.UNMIRRORED_ORDER,
-            unmirrored_problems(match, now, UNMIRRORED_GRACE),
+            unmirrored_problems(
+                match, now, UNMIRRORED_GRACE, held=held_order_ids(connection)
+            ),
             now,
         )
         record_check(
@@ -539,7 +542,7 @@ class Worker:
             return
         self._push(computed, bindings, now)
 
-    def _orders(self, now: datetime) -> None:
+    def _orders(self, now: datetime, *, full: bool) -> None:
         orders = self._config.orders
         if orders is None:
             return
@@ -561,6 +564,15 @@ class Worker:
                 )
             except (ShopifyError, ErpNextError) as error:
                 _log.warning("order intake ended early: %s", error)
+        if full:
+            reconcile_orders(
+                self._connection,
+                self._shopify,
+                self._erpnext,
+                self._config,
+                settings,
+                now,
+            )
         # Bindings stored before a restart may predate SKU changes.
         if self._last_full_pass_at is not None:
             self._book_orders(settings, now)

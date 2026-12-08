@@ -2566,6 +2566,42 @@ def test_no_order_is_booked_before_a_full_pass_refreshed_the_bindings(
     world.store.close()
 
 
+def test_only_a_full_pass_reconciles_orders_with_erpnext(tmp_path: Path) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=3)
+    world.shopify.order_shop.add(placed_order(1))
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    (invoice,) = world.erpnext.documents.submitted("Sales Invoice")
+    invoice["grand_total"] = 99.0
+
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    assert world.open_of(ProblemKind.ORDER_DIVERGED) == []
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + 2 * POLL)
+    assert world.open_of(ProblemKind.ORDER_DIVERGED) == [order_id(1)]
+    world.store.close()
+
+
+def test_an_order_the_connector_fails_to_book_is_not_also_unmirrored(
+    tmp_path: Path,
+) -> None:
+    world = orders_world(tmp_path)
+    world.bind(1, actual=5)
+    world.shopify.add_order(1, [(1, 1)], created_at=NOW - SECOND)
+    world.shopify.order_shop.add(placed_order(1))
+    world.erpnext.documents.refusals["Sales Order"] = 100
+    world.worker.run_pass(NOW)
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + UNMIRRORED_GRACE)
+
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
+    assert world.open_of(ProblemKind.UNMIRRORED_ORDER) == []
+    world.store.close()
+
+
 def test_erpnexts_time_zone_is_read_once(tmp_path: Path) -> None:
     world = orders_world(tmp_path)
     world.bind(1, actual=3)
