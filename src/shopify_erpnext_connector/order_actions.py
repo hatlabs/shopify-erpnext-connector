@@ -18,6 +18,7 @@ from shopify_erpnext_connector.booking import (
     STREAM_FAILURES,
 )
 from shopify_erpnext_connector.intake import (
+    ORDER_GID_PREFIX,
     ORDER_REASON,
     EventStatus,
     Source,
@@ -126,12 +127,20 @@ def order_documents(
 def order_problems(
     connection: sqlite3.Connection, order_id: str
 ) -> list[StoredProblem]:
-    """Every problem, open or resolved, whose subject is the order."""
+    """Every problem, open or resolved, of the order: those whose subject is
+    its ID, its GID (an unreadable order) or one of its events' keys (a
+    notice)."""
+    subjects = [order_id, f"{ORDER_GID_PREFIX}{order_id}"]
+    subjects += [event.key for event in order_events(connection, order_id)]
+    placeholders = ", ".join("?" * len(subjects))
     rows = connection.execute(
-        "SELECT kind FROM problems WHERE subject = ? ORDER BY opened_at, kind",
-        (order_id,),
+        f"SELECT kind, subject FROM problems WHERE subject IN ({placeholders})"
+        " ORDER BY opened_at, kind, subject",
+        subjects,
     ).fetchall()
-    found = (get_problem(connection, ProblemKind(kind), order_id) for (kind,) in rows)
+    found = (
+        get_problem(connection, ProblemKind(kind), subject) for kind, subject in rows
+    )
     return [problem for problem in found if problem is not None]
 
 

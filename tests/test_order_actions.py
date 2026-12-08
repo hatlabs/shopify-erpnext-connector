@@ -12,6 +12,7 @@ from order_ledger import (
     OTHER_ORDER_ID,
     PAYMENT,
     PLACEMENT,
+    SECOND,
     add_event,
     add_order,
     add_placement,
@@ -19,6 +20,7 @@ from order_ledger import (
 )
 
 from shopify_erpnext_connector.intake import (
+    ORDER_GID_PREFIX,
     EventStatus,
     append_record,
     order_events,
@@ -162,6 +164,27 @@ def test_order_problems_are_those_of_the_order_open_or_resolved(
     assert [(p.kind, p.resolved_at is None) for p in found] == [
         (ProblemKind.ORDER_EVENT_FAILED, False),
         (ProblemKind.ORDER_EVENT_HALTED, True),
+    ]
+
+
+def test_order_problems_include_those_under_its_gid_and_event_keys(
+    store: sqlite3.Connection,
+) -> None:
+    add_order(store)
+    add_event(store, PAYMENT)
+    add_event(store, LATER_PAYMENT, order_id=OTHER_ORDER_ID)
+    open_problem(store, ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{ORDER_ID}")
+    open_problem(store, ProblemKind.MANUAL_ORDER_EVENT, PAYMENT, NOW + SECOND)
+    open_problem(store, ProblemKind.ORDER_PAYMENT_FAILED, LATER_PAYMENT)
+    open_problem(
+        store, ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{OTHER_ORDER_ID}"
+    )
+
+    found = order_problems(store, ORDER_ID)
+
+    assert [(p.kind, p.subject) for p in found] == [
+        (ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{ORDER_ID}"),
+        (ProblemKind.MANUAL_ORDER_EVENT, PAYMENT),
     ]
 
 

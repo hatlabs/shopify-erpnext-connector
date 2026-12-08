@@ -45,7 +45,12 @@ from shopify_erpnext_connector.config import (
     Secret,
 )
 from shopify_erpnext_connector.decisions import Decision, save_decisions
-from shopify_erpnext_connector.intake import EventStatus, append_record, order_record
+from shopify_erpnext_connector.intake import (
+    ORDER_GID_PREFIX,
+    EventStatus,
+    append_record,
+    order_record,
+)
 from shopify_erpnext_connector.poller import clear_dirty, dirty_items, mark_dirty
 from shopify_erpnext_connector.problems import Problem, ProblemKind, record_check
 from shopify_erpnext_connector.push import PushOutcome
@@ -1942,6 +1947,22 @@ def test_order_shows_the_order_its_events_documents_record_and_problems(
     assert problem["resolved_at"] is None
 
 
+def test_order_shows_the_problems_under_its_gid_and_event_keys(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    failed_payment(store)
+    open_problem(store, ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{ORDER_ID}")
+    open_problem(store, ProblemKind.ORDER_PAYMENT_FAILED, PAYMENT)
+
+    problems = get_order(client, ORDER_ID).json()["problems"]
+
+    assert sorted(p["key"] for p in problems) == [
+        f"order_event_failed:{ORDER_ID}",
+        f"order_payment_failed:{PAYMENT}",
+        f"order_unreadable:{ORDER_GID_PREFIX}{ORDER_ID}",
+    ]
+
+
 def test_order_is_found_by_its_name(
     client: httpx.Client, store: sqlite3.Connection
 ) -> None:
@@ -2084,6 +2105,22 @@ def test_an_open_notice_does_not_keep_a_rerun_from_clearing(
 
     assert [p["kind"] for p in body["problems"]] == ["order_vat_id"]
     assert body["cleared"] is True
+
+
+def test_an_unreadable_order_keeps_a_rerun_from_clearing(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    during_pass: Callable[[PassEffect], None],
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    failed_payment(store, halted=True)
+    open_problem(store, ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{ORDER_ID}")
+    during_pass(apply_payment)
+
+    body = rerun_order(client, ORDER_ID).json()
+
+    assert [p["kind"] for p in body["problems"]] == ["order_unreadable"]
+    assert body["cleared"] is False
 
 
 def test_order_rerun_in_dry_run_sets_failed_events_pending(
