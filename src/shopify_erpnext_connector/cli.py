@@ -602,14 +602,23 @@ def _record_line(entry: JsonObject) -> str:
     return f"{entry.get('recorded_at')}  {who}  {entry.get('action')}  {summary}"
 
 
-def _problem_line(problem: JsonObject) -> str:
+def _problem_lines(problem: JsonObject) -> list[str]:
+    """The problem, and an open one's details under it."""
     resolved_at = problem.get("resolved_at")
-    state = "open" if resolved_at is None else f"resolved {resolved_at}"
-    return f"{problem.get('key')}  opened {problem.get('opened_at')}  {state}"
+    if resolved_at is not None:
+        return [f"{_open_problem_line(problem)}  resolved {resolved_at}"]
+    head, *details = _open_problem_lines(problem)
+    return [f"{head}  open", *details]
 
 
 def _open_problem_line(problem: JsonObject) -> str:
     return f"{problem.get('key')}  opened {problem.get('opened_at')}"
+
+
+def _open_problem_lines(problem: JsonObject) -> list[str]:
+    """The open problem, with its details under it."""
+    details = [f"  {name}: {value}" for name, value in _details(problem).items()]
+    return [_open_problem_line(problem), *details]
 
 
 def _render_order(document: JsonObject) -> str:
@@ -634,8 +643,10 @@ def _render_order(document: JsonObject) -> str:
     ]
     lines += _section("Documents", documents)
     lines += _section("Record", [_record_line(e) for e in _objects(document, "record")])
-    problems = _objects(document, "problems")
-    lines += _section("Problems", [_problem_line(p) for p in problems])
+    problems = [
+        line for p in _objects(document, "problems") for line in _problem_lines(p)
+    ]
+    lines += _section("Problems", problems)
     return "\n".join(lines)
 
 
@@ -664,7 +675,7 @@ def _render_order_rerun(document: JsonObject) -> str:
             lines.append("Notices still to be emailed:")
     else:
         lines.append("After the pass: still open")
-    lines += [f"  {_open_problem_line(p)}" for p in problems]
+    lines += [f"  {line}" for p in problems for line in _open_problem_lines(p)]
     return "\n".join(lines)
 
 

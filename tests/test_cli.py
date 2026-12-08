@@ -1728,9 +1728,22 @@ def test_order_shows_its_events_documents_record_and_problems(
     (booked,) = [line for line in lines if "booked" in line]
     assert booked.startswith(f"  {utc_timestamp(NOW)}  connector  booked  ")
     assert "sales order: SO-0001" in booked
-    assert f"  order_event_halted:{ORDER_ID}  opened {utc_timestamp(NOW)}  open" in (
-        lines
-    )
+    problem = f"  order_event_halted:{ORDER_ID}  opened {utc_timestamp(NOW)}  open"
+    at = lines.index(problem)
+    assert lines[at + 1] == f"    Order: {ORDER_NAME}"
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_shows_no_details_of_a_resolved_problem(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failed_payment(store)
+    store.execute("UPDATE problems SET resolved_at = ?", (utc_timestamp(NOW),))
+
+    code, out, err = run(capsys, "order", ORDER_ID)
+
+    assert code == 0, err
+    assert out.splitlines()[-1].endswith(f"resolved {utc_timestamp(NOW)}")
 
 
 @pytest.mark.usefixtures("connected")
@@ -1825,9 +1838,10 @@ def test_order_rerun_reports_problems_still_open(
     code, out, err = run(capsys, "order-rerun", ORDER_NAME)
 
     assert code == 0, err
-    assert out.splitlines()[-2:] == [
+    assert out.splitlines()[-3:] == [
         "After the pass: still open",
         f"  order_event_failed:{ORDER_ID}  opened {utc_timestamp(NOW)}",
+        f"    Order: {ORDER_NAME}",
     ]
 
 
