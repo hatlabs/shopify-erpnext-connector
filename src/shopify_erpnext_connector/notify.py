@@ -233,7 +233,10 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "below: the connector books the event from where it stopped. "
             "Otherwise finish booking the event by hand in ERPNext, then run "
             "the skip command below for the halted event, giving the reason; "
-            "the connector then goes on with the order's later events. After "
+            "the connector then books the order's later events. If the halted "
+            "event is the order's placement, the skip command skips the "
+            "order's other events too, now and later: book its payments and "
+            "deliveries by hand as well. After "
             "booking the event by hand, use the skip command, never the "
             "re-run command."
         ),

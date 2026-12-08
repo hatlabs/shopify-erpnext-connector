@@ -554,6 +554,17 @@ def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
     assert "books the order itself" not in text.what_to_do
 
 
+def test_halted_order_email_says_skipping_the_placement_skips_the_rest() -> None:
+    text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
+
+    assert (
+        "If the halted event is the order's placement, the skip command skips"
+        " the order's other events too, now and later: book its payments and"
+        " deliveries by hand as well."
+    ) in text.what_to_do
+    assert "goes on with the order's later events" not in text.what_to_do
+
+
 def stored(kind: ProblemKind, subject: str, details: dict[str, str]) -> StoredProblem:
     return StoredProblem(
         kind=kind,
