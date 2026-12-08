@@ -42,7 +42,7 @@ from shopify_erpnext_connector.decisions import (
     comparison_report,
     load_decision,
 )
-from shopify_erpnext_connector.erpnext import ErpNextClient
+from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import (
     EventStatus,
     order_events,
@@ -58,7 +58,11 @@ from shopify_erpnext_connector.problems import (
     get_problem,
     open_problems,
 )
-from shopify_erpnext_connector.shopify import CHANGE_FROM_QUANTITY_STALE, ShopifyClient
+from shopify_erpnext_connector.shopify import (
+    CHANGE_FROM_QUANTITY_STALE,
+    ShopifyClient,
+    ShopifyError,
+)
 from shopify_erpnext_connector.store import (
     ORDER_PAYLOAD_RETENTION,
     PUSH_HISTORY_RETENTION,
@@ -2581,6 +2585,31 @@ def test_only_a_full_pass_reconciles_orders_with_erpnext(tmp_path: Path) -> None
     world.worker.request_pass(full=True)
     world.worker.run_pass(NOW + SETTLE + 2 * POLL)
     assert world.open_of(ProblemKind.ORDER_DIVERGED) == [order_id(1)]
+    world.store.close()
+
+
+@pytest.mark.parametrize(
+    "error", [ShopifyError("Shopify is down"), ErpNextError("ERPNext is down")]
+)
+def test_a_full_pass_whose_order_poll_failed_does_not_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    world = orders_world(tmp_path)
+    reconciled: list[datetime] = []
+
+    def failing_poll(*args: object) -> None:
+        raise error
+
+    def reconcile(*args: object) -> None:
+        reconciled.append(NOW)
+
+    monkeypatch.setattr(worker_module, "poll_orders", failing_poll)
+    monkeypatch.setattr(worker_module, "reconcile_orders", reconcile)
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW)
+
+    assert reconciled == []
     world.store.close()
 
 

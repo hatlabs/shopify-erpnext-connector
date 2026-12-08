@@ -551,6 +551,7 @@ class Worker:
             return
         last = self._last_order_poll_at
         interval = orders.poll_interval
+        poll_failed = False
         if interval is None or last is None or now - last >= interval:
             self._last_order_poll_at = now
             try:
@@ -564,7 +565,9 @@ class Worker:
                 )
             except (ShopifyError, ErpNextError) as error:
                 _log.warning("order intake ended early: %s", error)
-        if full:
+                poll_failed = True
+        # Reconciliation would wait out the same outage under the writer lock.
+        if full and not poll_failed:
             reconcile_orders(
                 self._connection,
                 self._shopify,
