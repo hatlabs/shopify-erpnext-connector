@@ -6,6 +6,9 @@ or failed event or an open Sales Order, orders with an open problem, and
 every order created in the last `RECENT_ORDERS`. A state change Shopify did
 not signal through `updatedAt` so lands in the ledger, and booking applies
 it. ERPNext-first orders re-read are checked against their tag's Sales Order.
+It re-reads at most `ORDER_READ_LIMIT` orders per pass, those read by ID
+longest ago first, so the rest are read by the next passes; the checks below
+cover every one, read or not.
 
 Outside dry-run, which writes no documents, it then checks that every event
 the ledger has as applied still has its documents in ERPNext, submitted, and
@@ -44,6 +47,7 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.intake import (
     CANCELLED_STATE,
+    ORDER_READ_LIMIT,
     Classification,
     CustomerDataWithheld,
     EventStatus,
@@ -58,7 +62,12 @@ from shopify_erpnext_connector.intake import (
     reread_order,
     stored_order,
 )
-from shopify_erpnext_connector.problems import Problem, ProblemKind, record_check
+from shopify_erpnext_connector.problems import (
+    Problem,
+    ProblemKind,
+    open_problems,
+    record_check,
+)
 from shopify_erpnext_connector.shopify import ShopifyClient, ShopifyError
 from shopify_erpnext_connector.store import OrderMode, OrderSettings, utc_timestamp
 
@@ -122,8 +131,9 @@ def _reconcile(
     dry = settings.mode is OrderMode.DRY_RUN
     open_sales_orders = {} if dry else _open_sales_orders(erpnext)
     candidates = _candidates(connection, now, dry, open_sales_orders.values())
+    reread = candidates[:ORDER_READ_LIMIT]
     gone: set[str] = set()
-    for order_id in candidates:
+    for order_id in reread:
         if (
             reread_order(connection, shopify, config, settings, order_id, now)
             is Reread.GONE
@@ -131,7 +141,11 @@ def _reconcile(
             gone.add(order_id)
     check_erpnext_first(connection, erpnext, now)
     if dry:
-        _log.info("order reconciliation re-read %d orders", len(candidates))
+        _log.info(
+            "order reconciliation re-read %d of %d orders",
+            len(reread),
+            len(candidates),
+        )
         return
     owned = [
         order
@@ -139,10 +153,11 @@ def _reconcile(
         if order is not None and order.classification is Classification.CONNECTOR_OWNED
     ]
     _check_documents(connection, erpnext, owned, now)
-    _check_sales_orders(connection, open_sales_orders, gone, now)
+    _check_sales_orders(connection, open_sales_orders, set(reread), gone, now)
     _log.info(
-        "order reconciliation re-read %d orders, checked %d orders' documents"
-        " and %d open Sales Orders",
+        "order reconciliation re-read %d of %d orders, checked %d orders'"
+        " documents and %d open Sales Orders",
+        len(reread),
         len(candidates),
         len(owned),
         len(open_sales_orders),
@@ -177,13 +192,12 @@ def _candidates(
     dry: bool,
     open_orders: Collection[str | None],
 ) -> list[str]:
-    """The ledger's orders to re-read, oldest first."""
+    """The ledger's orders to re-read, those read longest ago first."""
     rows = connection.execute(
         "SELECT order_id FROM orders o WHERE dry_run = ? AND (created_at >= ?"
         " OR order_id IN (SELECT subject FROM problems WHERE resolved_at IS NULL)"
         " OR (classification = ? AND EXISTS (SELECT 1 FROM order_events e"
-        "  WHERE e.order_id = o.order_id AND e.status IN (?, ?))))"
-        " ORDER BY created_at, order_id",
+        "  WHERE e.order_id = o.order_id AND e.status IN (?, ?))))",
         (
             int(dry),
             utc_timestamp(now - RECENT_ORDERS),
@@ -192,16 +206,24 @@ def _candidates(
             EventStatus.FAILED.value,
         ),
     ).fetchall()
-    chosen = dict.fromkeys(order_id for (order_id,) in rows)
-    for order_id in sorted({o for o in open_orders if o is not None}):
+    chosen = {order_id for (order_id,) in rows}
+    for order_id in {o for o in open_orders if o is not None}:
         order = stored_order(connection, order_id)
         if (
             order is not None
             and order.dry_run == dry
             and order.classification is Classification.CONNECTOR_OWNED
         ):
-            chosen[order_id] = None
-    return list(chosen)
+            chosen.add(order_id)
+    # Never read by ID sorts first; ties go by creation.
+    rank = {
+        order_id: (read_at or "", created_at, order_id)
+        for order_id, read_at, created_at in connection.execute(
+            "SELECT order_id, read_at, created_at FROM orders WHERE dry_run = ?",
+            (int(dry),),
+        )
+    }
+    return sorted(chosen, key=rank.__getitem__)
 
 
 def _check_documents(
@@ -347,12 +369,15 @@ def _divergence(doc: _Booked, rows: Sequence[Document]) -> str | None:
 def _check_sales_orders(
     connection: sqlite3.Connection,
     open_sales_orders: Mapping[str, str | None],
+    reread: Collection[str],
     gone: Collection[str],
     now: datetime,
 ) -> None:
     """Flag the open Sales Orders whose Shopify order is not the ledger's or
-    no longer in Shopify. Every open one was examined, so the rest resolve."""
+    no longer in Shopify. One whose order was not re-read this pass keeps
+    its problem as it was; the problems of the rest resolve."""
     found: list[Problem] = []
+    unexamined: set[str] = set()
     for name, order_id in sorted(open_sales_orders.items()):
         order = None if order_id is None else stored_order(connection, order_id)
         details = {"Shopify order ID": order_id or "(none)"}
@@ -362,7 +387,20 @@ def _check_sales_orders(
             details["Order"] = order.name
             reason = "The Shopify order no longer exists"
         else:
+            if order.order_id not in reread:
+                unexamined.add(name)
             continue
         details["Reason"] = reason
         found.append(Problem(ProblemKind.ORPHANED_SALES_ORDER, name, details))
-    record_check(connection, ProblemKind.ORPHANED_SALES_ORDER, found, now)
+    flagged = {
+        p.subject
+        for p in open_problems(connection)
+        if p.kind == ProblemKind.ORPHANED_SALES_ORDER
+    }
+    record_check(
+        connection,
+        ProblemKind.ORPHANED_SALES_ORDER,
+        found,
+        now,
+        checked=flagged - unexamined,
+    )

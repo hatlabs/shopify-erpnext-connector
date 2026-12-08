@@ -24,6 +24,7 @@ from test_booking import (
     shipped,
 )
 
+from shopify_erpnext_connector import reconcile as reconcile_module
 from shopify_erpnext_connector.booking import book_orders
 from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD
 from shopify_erpnext_connector.intake import EventStatus, order_events
@@ -161,6 +162,53 @@ def test_an_old_order_whose_placement_was_skipped_is_not_read_again(
     reconcile(world, CREATED + RECENT_ORDERS + HOUR)
 
     assert world.shop.order_reads == []
+
+
+@pytest.fixture
+def read_limit_of_two(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reconcile_module, "ORDER_READ_LIMIT", 2)
+
+
+def booked_orders(world: World, count: int) -> None:
+    world.bind(1)
+    for n in range(1001, 1001 + count):
+        world.place(n, DOMESTIC)
+    world.run()
+
+
+@pytest.mark.usefixtures("read_limit_of_two")
+def test_rereads_are_capped_and_the_rest_are_read_next(world: World) -> None:
+    booked_orders(world, 3)
+    world.erpnext.doc("Sales Invoice", "SI-0003")["grand_total"] = 50.0
+    world.shop.order_reads.clear()
+
+    reconcile(world)
+
+    assert world.shop.order_reads == [order_gid(1001), order_gid(1002)]
+    # Documents are checked for every candidate, read or not.
+    assert diverged(world, "1003") is not None
+
+    world.shop.order_reads.clear()
+    reconcile(world, LATER + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1003), order_gid(1001)]
+
+
+@pytest.mark.usefixtures("read_limit_of_two")
+def test_an_orphan_whose_order_was_not_read_again_stays_flagged(
+    world: World,
+) -> None:
+    booked_orders(world, 3)
+    del world.shop.orders[order_gid(1002)]
+    reconcile(world)
+    assert set(orphans(world)) == {"SO-0002"}
+    world.shop.order_reads.clear()
+
+    # Reads 1003 and 1001, which were read longest ago, not 1002.
+    reconcile(world, LATER + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1003), order_gid(1001)]
+    assert set(orphans(world)) == {"SO-0002"}
 
 
 # Documents checked against what was booked

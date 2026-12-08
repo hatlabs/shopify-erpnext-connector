@@ -447,6 +447,10 @@ def _take(
             _record_order(connection, read, tag_prefix, cutover, dry, now)
         if problem is not None:
             record_found(connection, [problem], now)
+        connection.execute(
+            "UPDATE orders SET read_at = ? WHERE order_id = ?",
+            (utc_timestamp(now), gid.removeprefix(ORDER_GID_PREFIX)),
+        )
         if watermark is not None:
             _advance_watermark(connection, watermark)
     if problem is not None:

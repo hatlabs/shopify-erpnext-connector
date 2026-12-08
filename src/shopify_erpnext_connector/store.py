@@ -233,6 +233,11 @@ MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE order_events ADD COLUMN halted INTEGER NOT NULL DEFAULT 0
         CHECK (halted IN (0, 1));
     """,
+    """
+    -- When the order was last read from Shopify by ID, whatever the read
+    -- found; NULL until then. Reconciliation re-reads the oldest first.
+    ALTER TABLE orders ADD COLUMN read_at TEXT;
+    """,
 )
 
 # Every table holding rows of one order, keyed by `order_id`.
