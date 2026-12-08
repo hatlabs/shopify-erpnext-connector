@@ -75,6 +75,7 @@ from shopify_erpnext_connector.intake import (
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
+    EVENT_KEY_DETAIL,
     Problem,
     ProblemKind,
     record_check,
@@ -1980,12 +1981,13 @@ def _problem(
     if documents:
         details["In ERPNext so far"] = ", ".join(documents)
     if halt:
-        kind = ProblemKind.ORDER_EVENT_HALTED
-    elif short:
-        kind = ProblemKind.ORDER_STOCK_SHORTFALL
-    else:
-        kind = _STREAM_FAILURES[event.stream][0]
-    return Problem(kind, order.order_id, details)
+        # Shown for the skip command, not fingerprinted: adding it emails no
+        # problem again.
+        context = {EVENT_KEY_DETAIL: event.key}
+        return Problem(ProblemKind.ORDER_EVENT_HALTED, order.order_id, details, context)
+    if short:
+        return Problem(ProblemKind.ORDER_STOCK_SHORTFALL, order.order_id, details)
+    return Problem(_STREAM_FAILURES[event.stream][0], order.order_id, details)
 
 
 def _worse(first: _Outcome, second: _Outcome) -> _Outcome:

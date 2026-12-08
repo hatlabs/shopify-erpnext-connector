@@ -54,6 +54,7 @@ from shopify_erpnext_connector.intake import (
     poll_orders,
 )
 from shopify_erpnext_connector.problems import (
+    Problem,
     ProblemKind,
     StoredProblem,
     count_unsent_emails,
@@ -1027,6 +1028,21 @@ def test_an_insert_stored_without_its_key_halts_the_order(world: World) -> None:
     (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
     assert "will not retry" in problem.details["Reason"]
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+
+
+def test_a_halted_problem_names_its_event_without_fingerprinting_it(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.drops_key.add("Sales Order")
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
+    assert problem.details["Event key"] == "gid://shopify/OrderAgreement/1001"
+    unkeyed = {k: v for k, v in problem.details.items() if k != "Event key"}
+    assert problem.fingerprint == Problem(problem.kind, ORDER_ID, unkeyed).fingerprint
 
 
 def test_a_repeated_failure_is_recorded_and_reported_once(world: World) -> None:

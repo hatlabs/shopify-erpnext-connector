@@ -28,10 +28,12 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.problems import (
     CLI_NAME,
+    EVENT_KEY_DETAIL,
     ProblemKind,
     StoredProblem,
     email_waits,
     forget_communication,
+    order_command,
     problem_key,
     record_communication,
     record_delivered,
@@ -53,12 +55,27 @@ EMAIL_RETRY_INTERVAL = timedelta(hours=1)
 _log = logging.getLogger(__name__)
 
 
+_CLOSES_BY_ITSELF = (
+    "The problem closes by itself once the connector's check passes; "
+    "no email is sent when it closes."
+)
+_EVENT_KEY_PLACEHOLDER = "EVENT-KEY"
+_REASON_PLACEHOLDER = "TEXT"
+
+
 @dataclass(frozen=True)
 class KindText:
+    """A kind's email texts. `rerun` and `skip` add the order commands that
+    retry the order and skip its halted event; the problem's subject is then
+    the order ID."""
+
     title: str
     subject_label: str
     what_is_wrong: str
     what_to_do: str
+    closing: str = _CLOSES_BY_ITSELF
+    rerun: bool = False
+    skip: bool = False
 
 
 KIND_TEXTS: dict[ProblemKind, KindText] = {
@@ -195,23 +212,37 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "correct the draft or master data in ERPNext. The connector books "
             "the order itself once the cause is gone. Do not book it by hand "
             "while this problem is open: the connector would book it twice. "
-            "The connector's record of the order shows what it wrote so far."
+            "The connector's record of the order shows what it wrote so far. "
+            "Once the cause is fixed, the re-run command below retries the "
+            "order at once instead of at its next retry."
         ),
+        rerun=True,
     ),
     ProblemKind.ORDER_EVENT_HALTED: KindText(
         title="Shopify order the connector stopped booking",
         subject_label="Shopify order",
         what_is_wrong=(
             "The connector stopped booking the listed event of this order in "
-            "ERPNext and will not retry it, since a retry could write a second "
-            "document. None of the order's later events is booked."
+            "ERPNext and will not retry it by itself, since a retry could write a "
+            "second document. None of the order's later events is booked."
         ),
         what_to_do=(
             "Compare the order's documents in ERPNext with the connector's "
-            "record of the order, which shows what it wrote so far, and "
-            "finish booking the order there by hand. The connector does not "
-            "book this order again."
+            "record of the order, which shows what it wrote so far. If the "
+            "cause can be fixed in ERPNext, fix it and run the re-run command "
+            "below: the connector books the event from where it stopped. "
+            "Otherwise finish booking the event by hand in ERPNext, then run "
+            "the skip command below for the halted event, giving the reason; "
+            "the connector then goes on with the order's later events. After "
+            "booking the event by hand, use the skip command, never the "
+            "re-run command."
         ),
+        closing=(
+            "The problem closes once the re-run command books the event or the "
+            "skip command marks it skipped; no email is sent when it closes."
+        ),
+        rerun=True,
+        skip=True,
     ),
     ProblemKind.ORDER_DELIVERY_FAILED: KindText(
         title="Shopify fulfillment without a Delivery Note",
@@ -227,8 +258,11 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "Fix what the reason names, or submit the Delivery Note by hand "
             "with the fulfillment's ID in its Shopify fulfillment ID field: "
             "the connector then makes none. Never leave two live Delivery "
-            "Notes for one fulfillment."
+            "Notes for one fulfillment. Once the cause is fixed, the re-run "
+            "command below retries the order at once instead of at its next "
+            "retry."
         ),
+        rerun=True,
     ),
     ProblemKind.ORDER_STOCK_SHORTFALL: KindText(
         title="Shopify fulfillment waits for stock in ERPNext",
@@ -358,16 +392,33 @@ def render_body(problem: StoredProblem, environment: Environment) -> str:
         f"<td>{html.escape(value)}</td></tr>"
         for label, value in rows
     )
-    command = html.escape(show_command(problem.kind, problem.subject, environment))
+    commands = [("Details", show_command(problem.kind, problem.subject, environment))]
+    if text.rerun:
+        rerun = order_command("order-rerun", problem.subject, environment)
+        commands.append(("Re-run", rerun))
+    if text.skip:
+        event = problem.details.get(EVENT_KEY_DETAIL, _EVENT_KEY_PLACEHOLDER)
+        skip = order_command(
+            "order-skip",
+            problem.subject,
+            environment,
+            event,
+            "--reason",
+            _REASON_PLACEHOLDER,
+        )
+        commands.append(("Skip the halted event", skip))
+    lines = "".join(
+        f"<p>{label}: <code>{html.escape(command)}</code></p>\n"
+        for label, command in commands
+    )
     return (
         f"<p>{CLI_NAME} ({environment}) found a problem: "
         f"<strong>{text.title}</strong>.</p>\n"
         f"<table>\n{table}\n</table>\n"
         f"<p><strong>What is wrong:</strong> {text.what_is_wrong}</p>\n"
         f"<p><strong>What to do:</strong> {text.what_to_do}</p>\n"
-        f"<p>Details: <code>{command}</code></p>\n"
-        "<p>The problem closes by itself once the connector's check passes; "
-        "no email is sent when it closes.</p>"
+        f"{lines}"
+        f"<p>{text.closing}</p>"
     )
 
 
