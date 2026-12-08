@@ -67,6 +67,7 @@ from shopify_erpnext_connector.intake import (
     StoredOrder,
     order_events,
     order_record,
+    stored_order,
 )
 from shopify_erpnext_connector.order_actions import (
     LedgerEvent,
@@ -754,11 +755,14 @@ class ApiServer:
         ticket = self._worker.request_pass(orders=[order_id])
 
         def answer(result: PassResult) -> _Response:
+            booked = stored_order(connection, order_id)
+            # Orders are never deleted.
+            assert booked is not None
             problems = self._open_order_problems(connection, order_id)
             return self.json(
                 HTTPStatus.OK,
                 {
-                    "order": _order_json(connection, order),
+                    "order": _order_json(connection, booked),
                     "unhalted": detail["unhalted"],
                     "reset": detail["reset"],
                     "pass": result,

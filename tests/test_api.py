@@ -2043,6 +2043,30 @@ def test_order_rerun_reports_what_the_pass_left_open(
     assert body["cleared"] is False
 
 
+def test_order_rerun_shows_the_documents_its_pass_booked(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    during_pass: Callable[[PassEffect], None],
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    add_order(store)
+    add_placement(store, EventStatus.FAILED)
+    open_problem(store, ProblemKind.ORDER_EVENT_FAILED, now=NOW)
+
+    def book_placement(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "UPDATE orders SET sales_order = ?, sales_invoice = ? WHERE order_id = ?",
+            ("SO-0001", "SI-0001", ORDER_ID),
+        )
+
+    during_pass(book_placement)
+
+    body = rerun_order(client, ORDER_ID).json()
+
+    assert body["order"]["sales_order"] == "SO-0001"
+    assert body["order"]["sales_invoice"] == "SI-0001"
+
+
 def test_an_open_notice_does_not_keep_a_rerun_from_clearing(
     client: httpx.Client, store: sqlite3.Connection
 ) -> None:
