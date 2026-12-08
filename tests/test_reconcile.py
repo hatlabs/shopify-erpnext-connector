@@ -137,6 +137,24 @@ def test_an_old_order_with_an_open_sales_order_is_read_again(world: World) -> No
     assert world.shop.order_reads == [order_gid(1001)]
 
 
+def test_an_old_order_with_only_an_open_problem_is_read_and_cleared(
+    world: World,
+) -> None:
+    booked_order(world)
+    world.erpnext.doc("Sales Order", "SO-0001")["status"] = "Completed"
+    invoice = world.erpnext.doc("Sales Invoice", "SI-0001")
+    invoice["grand_total"] = 50.0
+    reconcile(world)
+    assert diverged(world) is not None
+    invoice["grand_total"] = 46.0
+    world.shop.order_reads.clear()
+
+    reconcile(world, CREATED + RECENT_ORDERS + HOUR)
+
+    assert world.shop.order_reads == [order_gid(1001)]
+    assert diverged(world) is None
+
+
 def test_an_old_order_with_a_failed_event_is_read_again(world: World) -> None:
     world.place(1001, DOMESTIC)
     world.run()
