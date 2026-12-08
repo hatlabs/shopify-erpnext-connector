@@ -759,6 +759,7 @@ class ApiServer:
             # Orders are never deleted.
             assert booked is not None
             problems = self._open_order_problems(connection, order_id)
+            events = ledger(connection, order_id)
             return self.json(
                 HTTPStatus.OK,
                 {
@@ -766,10 +767,14 @@ class ApiServer:
                     "unhalted": detail["unhalted"],
                     "reset": detail["reset"],
                     "pass": result,
-                    "events": _events_json(ledger(connection, order_id)),
+                    "events": _events_json(events),
                     "problems": [self.problem_json(p) for p in problems],
-                    # A notice closes once emailed, whatever the pass did.
-                    "cleared": all(p.kind in NOTICE_KINDS for p in problems),
+                    # A notice closes once emailed, whatever the pass did;
+                    # dry run opens no problem for an event it fails.
+                    "cleared": all(p.kind in NOTICE_KINDS for p in problems)
+                    and not any(
+                        e.halted or e.event.status is EventStatus.FAILED for e in events
+                    ),
                 },
             )
 

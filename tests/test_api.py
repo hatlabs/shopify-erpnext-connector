@@ -1989,11 +1989,21 @@ def halted_events(store: sqlite3.Connection) -> list[str]:
     return [source_id for (source_id,) in rows]
 
 
+def apply_payment(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "UPDATE order_events SET status = 'applied' WHERE source_id = ?", (PAYMENT,)
+    )
+
+
 def test_order_rerun_clears_the_halt_and_asks_for_the_order(
-    client: httpx.Client, store: sqlite3.Connection, worker: FakeWorker
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    worker: FakeWorker,
+    during_pass: Callable[[PassEffect], None],
 ) -> None:
     orders_mode(store, OrderMode.ON)
     failed_payment(store, halted=True)
+    during_pass(apply_payment)
 
     response = rerun_order(client, ORDER_NAME)
 
@@ -2026,13 +2036,6 @@ def test_order_rerun_reports_what_the_pass_left_open(
 ) -> None:
     orders_mode(store, OrderMode.ON)
     failed_payment(store)
-
-    def apply_payment(connection: sqlite3.Connection) -> None:
-        connection.execute(
-            "UPDATE order_events SET status = 'applied' WHERE source_id = ?",
-            (PAYMENT,),
-        )
-
     during_pass(apply_payment)
 
     body = rerun_order(client, ORDER_ID).json()
@@ -2068,10 +2071,13 @@ def test_order_rerun_shows_the_documents_its_pass_booked(
 
 
 def test_an_open_notice_does_not_keep_a_rerun_from_clearing(
-    client: httpx.Client, store: sqlite3.Connection
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    during_pass: Callable[[PassEffect], None],
 ) -> None:
     orders_mode(store, OrderMode.ON)
     failed_payment(store, halted=True)
+    during_pass(apply_payment)
     open_problem(store, ProblemKind.ORDER_VAT_ID, now=NOW)
 
     body = rerun_order(client, ORDER_ID).json()
@@ -2090,6 +2096,32 @@ def test_order_rerun_in_dry_run_sets_failed_events_pending(
 
     assert body["reset"] == [PAYMENT]
     assert body["events"][1]["status"] == "pending"
+
+
+@pytest.mark.parametrize("halted", [False, True])
+def test_an_order_rerun_whose_event_still_fails_is_not_cleared(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    during_pass: Callable[[PassEffect], None],
+    halted: bool,
+) -> None:
+    # Booking in dry run opens no problem for an event it fails.
+    orders_mode(store, OrderMode.DRY_RUN)
+    failed_payment(store)
+
+    def fail_again(connection: sqlite3.Connection) -> None:
+        record_check(connection, ProblemKind.ORDER_EVENT_FAILED, [], NOW)
+        connection.execute(
+            "UPDATE order_events SET status = 'failed', halted = ? WHERE source_id = ?",
+            (int(halted), PAYMENT),
+        )
+
+    during_pass(fail_again)
+
+    body = rerun_order(client, ORDER_ID).json()
+
+    assert body["problems"] == []
+    assert body["cleared"] is False
 
 
 def test_an_order_rerun_whose_pass_does_not_end_in_time_is_accepted(

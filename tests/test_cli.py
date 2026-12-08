@@ -5,6 +5,7 @@ import socket
 import sqlite3
 import threading
 from collections.abc import Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -172,7 +173,14 @@ def orders_config() -> OrdersConfig | None:
 
 
 @pytest.fixture
-def api(store_path: Path, orders_config: OrdersConfig | None) -> Iterator[ApiServer]:
+def worker() -> FakeWorker:
+    return FakeWorker()
+
+
+@pytest.fixture
+def api(
+    store_path: Path, orders_config: OrdersConfig | None, worker: FakeWorker
+) -> Iterator[ApiServer]:
     config = make_config()
     config = replace(
         config,
@@ -183,7 +191,7 @@ def api(store_path: Path, orders_config: OrdersConfig | None) -> Iterator[ApiSer
             config.secrets, operator_tokens={"alice": Secret(OPERATOR_TOKEN)}
         ),
     )
-    server = ApiServer(config, FakeWorker())
+    server = ApiServer(config, worker)
     server.start()
     yield server
     server.close()
@@ -1824,10 +1832,22 @@ def test_order_of_an_unknown_order_is_reported(
 @pytest.mark.parametrize("orders_config", [make_orders_config()])
 @pytest.mark.usefixtures("connected")
 def test_order_rerun_reports_the_halt_cleared(
-    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+    store: sqlite3.Connection,
+    store_path: Path,
+    worker: FakeWorker,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     orders_on(store)
     failed_payment(store, halted=True)
+
+    def apply_payment() -> None:
+        with closing(open_store(store_path)) as connection:
+            connection.execute(
+                "UPDATE order_events SET status = 'applied' WHERE source_id = ?",
+                (PAYMENT,),
+            )
+
+    worker.during_pass = apply_payment
 
     code, out, err = run(
         capsys, *email_command(f"{CLI_NAME} --env staging order-rerun {ORDER_ID}")
