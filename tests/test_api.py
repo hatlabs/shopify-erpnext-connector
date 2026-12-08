@@ -13,6 +13,19 @@ from pathlib import Path
 import httpx
 import pytest
 from helpers import FakeWorker, PassRequest, make_config, make_orders_config
+from order_ledger import (
+    LATER_PAYMENT,
+    ORDER_ID,
+    ORDER_NAME,
+    OTHER_ORDER_ID,
+    PAYMENT,
+    PLACEMENT,
+    add_event,
+    add_order,
+    add_placement,
+    open_problem,
+)
+from order_ledger import NOW as LEDGER_TIME
 
 from shopify_erpnext_connector import api
 from shopify_erpnext_connector.api import (
@@ -25,16 +38,25 @@ from shopify_erpnext_connector.api import (
     audit,
 )
 from shopify_erpnext_connector.bindings import load_accepted
-from shopify_erpnext_connector.config import ApiConfig, Environment, Secret
+from shopify_erpnext_connector.config import (
+    ApiConfig,
+    Environment,
+    OrdersConfig,
+    Secret,
+)
 from shopify_erpnext_connector.decisions import Decision, save_decisions
+from shopify_erpnext_connector.intake import EventStatus, append_record, order_record
 from shopify_erpnext_connector.poller import clear_dirty, dirty_items, mark_dirty
 from shopify_erpnext_connector.problems import Problem, ProblemKind, record_check
 from shopify_erpnext_connector.push import PushOutcome
 from shopify_erpnext_connector.retry import READ_TIMEOUT_SECONDS
 from shopify_erpnext_connector.store import (
+    OrderMode,
     dry_run,
     open_store,
     set_dry_run,
+    set_order_mode,
+    transaction,
     utc_timestamp,
 )
 from shopify_erpnext_connector.worker import NO_SKU, PassResult
@@ -85,13 +107,23 @@ def clock() -> Clock:
 
 
 @pytest.fixture
-def server(store_path: Path, worker: FakeWorker, clock: Clock) -> Iterator[ApiServer]:
+def orders_config() -> OrdersConfig | None:
+    return make_orders_config()
+
+
+@pytest.fixture
+def server(
+    store_path: Path,
+    worker: FakeWorker,
+    clock: Clock,
+    orders_config: OrdersConfig | None,
+) -> Iterator[ApiServer]:
     config = make_config()
     config = replace(
         config,
         store_path=store_path,
         api=ApiConfig(port=0),
-        orders=make_orders_config(),
+        orders=orders_config,
         secrets=replace(
             config.secrets,
             metrics_token=Secret(METRICS_TOKEN),
@@ -259,6 +291,7 @@ def test_status_before_the_first_pass(client: httpx.Client) -> None:
         "last_pass_full": False,
         "last_full_pass_at": None,
         "push_lag_seconds": 0,
+        "order_mode": "off",
         "open_problems": 0,
         "unsent_emails": 0,
     }
@@ -1824,3 +1857,462 @@ def test_rerun_needs_a_key(
     assert response.status_code == 400
     assert "key" in response.json()["error"]
     assert worker.requests == []
+
+
+# Orders
+
+
+def orders_mode(store: sqlite3.Connection, mode: OrderMode) -> None:
+    with transaction(store):
+        set_order_mode(store, mode, NOW - timedelta(hours=1))
+
+
+def failed_payment(store: sqlite3.Connection, *, halted: bool = False) -> None:
+    """Order #1001, booked, its payment failed and the next one waiting."""
+    add_order(store, sales_order="SO-0001", sales_invoice="SI-0001")
+    add_placement(store)
+    add_event(store, PAYMENT, status=EventStatus.FAILED, halted=halted, at=1)
+    add_event(store, LATER_PAYMENT, at=2)
+    kind = ProblemKind.ORDER_EVENT_HALTED if halted else ProblemKind.ORDER_EVENT_FAILED
+    open_problem(store, kind, now=NOW)
+
+
+def get_order(client: httpx.Client, reference: str) -> httpx.Response:
+    return client.get("/order", params={"order": reference}, headers=operator())
+
+
+def test_order_shows_the_order_its_events_documents_record_and_problems(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    failed_payment(store, halted=True)
+    append_record(
+        store,
+        ORDER_ID,
+        NOW,
+        "booked",
+        {"event": PLACEMENT, "sales order": "SO-0001", "sales invoice": "SI-0001"},
+    )
+
+    response = get_order(client, ORDER_ID)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["order"] == {
+        "order_id": ORDER_ID,
+        "name": ORDER_NAME,
+        "created_at": utc_timestamp(LEDGER_TIME - 10 * timedelta(seconds=1)),
+        "classification": "connector-owned",
+        "dry_run": False,
+        "sales_order": "SO-0001",
+        "sales_invoice": "SI-0001",
+    }
+    assert [(e["key"], e["status"], e["halted"]) for e in body["events"]] == [
+        (PLACEMENT, "applied", False),
+        (PAYMENT, "failed", True),
+        (LATER_PAYMENT, "pending", False),
+    ]
+    assert body["events"][1] | {"occurred_at": None} == {
+        "key": PAYMENT,
+        "source": "transaction",
+        "kind": "SALE",
+        "stream": "accounting",
+        "state": "",
+        "occurred_at": None,
+        "status": "failed",
+        "halted": True,
+    }
+    assert body["documents"] == [
+        {"doctype": "Sales Order", "name": "SO-0001", "event": PLACEMENT},
+        {"doctype": "Sales Invoice", "name": "SI-0001", "event": PLACEMENT},
+    ]
+    assert body["record"] == [
+        {
+            "recorded_at": utc_timestamp(NOW),
+            "operator": None,
+            "action": "booked",
+            "detail": {
+                "event": PLACEMENT,
+                "sales order": "SO-0001",
+                "sales invoice": "SI-0001",
+            },
+        }
+    ]
+    (problem,) = body["problems"]
+    assert problem["key"] == f"order_event_halted:{ORDER_ID}"
+    assert problem["resolved_at"] is None
+
+
+def test_order_is_found_by_its_name(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    failed_payment(store)
+
+    response = get_order(client, ORDER_NAME)
+
+    assert response.status_code == 200
+    assert response.json()["order"]["order_id"] == ORDER_ID
+
+
+def test_order_shows_resolved_problems_too(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    failed_payment(store)
+    record_check(store, ProblemKind.ORDER_EVENT_FAILED, [], NOW)
+
+    (problem,) = get_order(client, ORDER_ID).json()["problems"]
+
+    assert problem["resolved_at"] == utc_timestamp(NOW)
+
+
+def test_an_unknown_order_is_not_found(client: httpx.Client) -> None:
+    response = get_order(client, "#9999")
+
+    assert response.status_code == 404
+    assert "#9999" in response.json()["error"]
+
+
+def test_order_needs_the_order_parameter(client: httpx.Client) -> None:
+    response = client.get("/order", headers=operator())
+
+    assert response.status_code == 400
+    assert "order" in response.json()["error"]
+
+
+def rerun_order(client: httpx.Client, reference: object) -> httpx.Response:
+    return client.post(
+        "/order/rerun", json={"order": reference}, headers=operator(BOB_TOKEN)
+    )
+
+
+def halted_events(store: sqlite3.Connection) -> list[str]:
+    rows = store.execute("SELECT source_id FROM order_events WHERE halted = 1")
+    return [source_id for (source_id,) in rows]
+
+
+def test_order_rerun_clears_the_halt_and_asks_for_the_order(
+    client: httpx.Client, store: sqlite3.Connection, worker: FakeWorker
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    failed_payment(store, halted=True)
+
+    response = rerun_order(client, ORDER_NAME)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["pass"] == "completed"
+    assert body["order"]["order_id"] == ORDER_ID
+    assert body["unhalted"] == [PAYMENT]
+    assert body["reset"] == []
+    assert [e["halted"] for e in body["events"]] == [False, False, False]
+    assert body["problems"] == []
+    assert body["cleared"] is True
+    assert worker.requests == [PassRequest(False, (), (ORDER_ID,))]
+    assert worker.waits == [(1, PASS_WAIT_TIMEOUT_SECONDS)]
+    assert audit_rows(store) == [
+        (
+            "bob",
+            "order_rerun",
+            {"order_id": ORDER_ID, "unhalted": [PAYMENT], "reset": []},
+        )
+    ]
+    entry = order_record(store, ORDER_ID)[-1]
+    assert (entry.operator, entry.action) == ("bob", "rerun")
+
+
+def test_order_rerun_reports_what_the_pass_left_open(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    during_pass: Callable[[PassEffect], None],
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    failed_payment(store)
+
+    def apply_payment(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "UPDATE order_events SET status = 'applied' WHERE source_id = ?",
+            (PAYMENT,),
+        )
+
+    during_pass(apply_payment)
+
+    body = rerun_order(client, ORDER_ID).json()
+
+    assert body["events"][1]["status"] == "applied"
+    (problem,) = body["problems"]
+    assert problem["key"] == f"order_event_failed:{ORDER_ID}"
+    assert body["cleared"] is False
+
+
+def test_an_open_notice_does_not_keep_a_rerun_from_clearing(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    failed_payment(store, halted=True)
+    open_problem(store, ProblemKind.ORDER_VAT_ID, now=NOW)
+
+    body = rerun_order(client, ORDER_ID).json()
+
+    assert [p["kind"] for p in body["problems"]] == ["order_vat_id"]
+    assert body["cleared"] is True
+
+
+def test_order_rerun_in_dry_run_sets_failed_events_pending(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    orders_mode(store, OrderMode.DRY_RUN)
+    failed_payment(store)
+
+    body = rerun_order(client, ORDER_ID).json()
+
+    assert body["reset"] == [PAYMENT]
+    assert body["events"][1]["status"] == "pending"
+
+
+def test_an_order_rerun_whose_pass_does_not_end_in_time_is_accepted(
+    client: httpx.Client, store: sqlite3.Connection, worker: FakeWorker
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    failed_payment(store)
+    worker.pass_result = PassResult.NOT_FINISHED
+
+    response = rerun_order(client, ORDER_ID)
+
+    assert response.status_code == 200
+    assert response.json()["pass"] == "not finished"
+
+
+def test_order_rerun_of_an_order_the_connector_does_not_own_is_a_conflict(
+    client: httpx.Client, store: sqlite3.Connection, worker: FakeWorker
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    add_order(store, classification="pre-cutover")
+    add_event(store, PAYMENT, status=EventStatus.FAILED, halted=True)
+
+    response = rerun_order(client, ORDER_ID)
+
+    assert response.status_code == 409
+    assert "pre-cutover" in response.json()["error"]
+    assert halted_events(store) == [PAYMENT]
+    assert audit_rows(store) == []
+    assert worker.requests == []
+
+
+def test_order_rerun_with_orders_off_is_a_conflict(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    failed_payment(store, halted=True)
+
+    response = rerun_order(client, ORDER_ID)
+
+    assert response.status_code == 409
+    assert "off" in response.json()["error"]
+    assert halted_events(store) == [PAYMENT]
+
+
+@pytest.mark.parametrize("orders_config", [None])
+def test_order_rerun_without_an_orders_section_is_a_conflict(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    failed_payment(store, halted=True)
+
+    response = rerun_order(client, ORDER_ID)
+
+    assert response.status_code == 409
+    assert "[orders]" in response.json()["error"]
+
+
+@pytest.mark.parametrize(
+    ("reference", "status"), [("#9999", 404), ("", 400), (None, 400), (1001, 400)]
+)
+def test_order_rerun_needs_a_known_order(
+    client: httpx.Client, store: sqlite3.Connection, reference: object, status: int
+) -> None:
+    orders_mode(store, OrderMode.ON)
+
+    assert rerun_order(client, reference).status_code == status
+    assert audit_rows(store) == []
+
+
+def skip_event(
+    client: httpx.Client, event: object, reason: object = "Paid by bank transfer"
+) -> httpx.Response:
+    return client.post(
+        "/order/skip",
+        json={"order": ORDER_NAME, "event": event, "reason": reason},
+        headers=operator(),
+    )
+
+
+def test_order_skip_marks_the_event_skipped_and_asks_for_the_order(
+    client: httpx.Client, store: sqlite3.Connection, worker: FakeWorker
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    failed_payment(store)
+
+    response = skip_event(client, PAYMENT)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["skipped"] == [PAYMENT]
+    assert [e["status"] for e in body["events"]] == ["applied", "skipped", "pending"]
+    assert body["problems"] == []
+    assert worker.requests == [PassRequest(False, (), (ORDER_ID,))]
+    assert worker.waits == []
+    assert audit_rows(store) == [
+        (
+            "alice",
+            "order_skip",
+            {
+                "order_id": ORDER_ID,
+                "event": PAYMENT,
+                "reason": "Paid by bank transfer",
+                "skipped": [PAYMENT],
+            },
+        )
+    ]
+    entry = order_record(store, ORDER_ID)[-1]
+    assert (entry.operator, entry.action) == ("alice", "skipped")
+    assert entry.detail["reason"] == "Paid by bank transfer"
+
+
+def test_order_skip_of_an_event_that_has_not_failed_is_a_conflict(
+    client: httpx.Client, store: sqlite3.Connection, worker: FakeWorker
+) -> None:
+    failed_payment(store)
+
+    response = skip_event(client, LATER_PAYMENT)
+
+    assert response.status_code == 409
+    assert "pending" in response.json()["error"]
+    assert audit_rows(store) == []
+    assert worker.requests == []
+
+
+def test_order_skip_of_another_orders_event_is_not_found(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    failed_payment(store)
+    add_order(store, OTHER_ORDER_ID, "#1002")
+    other = "gid://shopify/OrderTransaction/99"
+    add_event(store, other, order_id=OTHER_ORDER_ID, status=EventStatus.FAILED)
+
+    response = skip_event(client, other)
+
+    assert response.status_code == 404
+    assert other in response.json()["error"]
+
+
+@pytest.mark.parametrize("reason", ["", "  ", None])
+def test_order_skip_needs_a_reason(
+    client: httpx.Client, store: sqlite3.Connection, reason: object
+) -> None:
+    failed_payment(store)
+
+    response = skip_event(client, PAYMENT, reason)
+
+    assert response.status_code == 400
+    assert "reason" in response.json()["error"]
+    assert audit_rows(store) == []
+
+
+def test_order_skip_needs_an_event(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    failed_payment(store)
+
+    response = skip_event(client, None)
+
+    assert response.status_code == 400
+    assert "event" in response.json()["error"]
+
+
+def post_order_mode(
+    client: httpx.Client, mode: object, token: str = ALICE_TOKEN
+) -> httpx.Response:
+    return client.post("/order-mode", json={"mode": mode}, headers=operator(token))
+
+
+def test_order_mode_goes_from_off_through_dry_run_to_on_audited(
+    client: httpx.Client, store: sqlite3.Connection, clock: Clock
+) -> None:
+    dry = post_order_mode(client, "dry-run")
+    clock.now = NOW + timedelta(days=1)
+    on = post_order_mode(client, "on", BOB_TOKEN)
+
+    assert dry.status_code == on.status_code == 200
+    assert dry.json() == {
+        "environment": "staging",
+        "order_mode": "dry-run",
+        "changed": True,
+        "cutover_at": None,
+        "dry_run_started_at": utc_timestamp(NOW),
+    }
+    assert on.json() == {
+        "environment": "staging",
+        "order_mode": "on",
+        "changed": True,
+        "cutover_at": utc_timestamp(NOW + timedelta(days=1)),
+        "dry_run_started_at": None,
+    }
+    assert audit_rows(store) == [
+        ("alice", "order_mode", {"old": "off", "new": "dry-run"}),
+        ("bob", "order_mode", {"old": "dry-run", "new": "on"}),
+    ]
+    assert client.get("/status", headers=operator()).json()["order_mode"] == "on"
+
+
+def test_order_mode_set_to_its_state_changes_and_audits_nothing(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    response = post_order_mode(client, "off")
+
+    assert response.status_code == 200
+    assert response.json()["changed"] is False
+    assert audit_rows(store) == []
+
+
+def test_order_dry_run_after_the_cutover_is_a_conflict(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    orders_mode(store, OrderMode.ON)
+
+    response = post_order_mode(client, "dry-run")
+
+    assert response.status_code == 409
+    assert "cutover" in response.json()["error"]
+    assert audit_rows(store) == []
+
+
+@pytest.mark.parametrize("orders_config", [None])
+@pytest.mark.parametrize("mode", ["dry-run", "on"])
+def test_orders_without_an_orders_section_cannot_be_turned_on(
+    client: httpx.Client, store: sqlite3.Connection, mode: str
+) -> None:
+    response = post_order_mode(client, mode)
+
+    assert response.status_code == 409
+    assert "[orders]" in response.json()["error"]
+    assert audit_rows(store) == []
+
+
+@pytest.mark.parametrize("orders_config", [None])
+def test_orders_without_an_orders_section_can_be_turned_off(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    orders_mode(store, OrderMode.ON)
+
+    response = post_order_mode(client, "off")
+
+    assert response.status_code == 200
+    assert response.json()["order_mode"] == "off"
+
+
+@pytest.mark.parametrize("mode", [None, "maybe", True])
+def test_order_mode_needs_a_mode(
+    client: httpx.Client, store: sqlite3.Connection, mode: object
+) -> None:
+    response = post_order_mode(client, mode)
+
+    assert response.status_code == 400
+    assert "mode" in response.json()["error"]
