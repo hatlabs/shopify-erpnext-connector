@@ -2011,7 +2011,7 @@ def test_order_rerun_clears_the_halt_and_asks_for_the_order(
     assert audit_rows(store) == [
         (
             "bob",
-            "order_rerun",
+            "order-rerun",
             {"order_id": ORDER_ID, "unhalted": [PAYMENT], "reset": []},
         )
     ]
@@ -2162,7 +2162,7 @@ def test_order_skip_marks_the_event_skipped_and_asks_for_the_order(
     assert audit_rows(store) == [
         (
             "alice",
-            "order_skip",
+            "order-skip",
             {
                 "order_id": ORDER_ID,
                 "event": PAYMENT,
@@ -2256,8 +2256,8 @@ def test_order_mode_goes_from_off_through_dry_run_to_on_audited(
         "dry_run_started_at": None,
     }
     assert audit_rows(store) == [
-        ("alice", "order_mode", {"old": "off", "new": "dry-run"}),
-        ("bob", "order_mode", {"old": "dry-run", "new": "on"}),
+        ("alice", "order-mode", {"old": "off", "new": "dry-run"}),
+        ("bob", "order-mode", {"old": "dry-run", "new": "on"}),
     ]
     assert client.get("/status", headers=operator()).json()["order_mode"] == "on"
 

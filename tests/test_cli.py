@@ -1811,7 +1811,7 @@ def test_order_rerun_reports_the_halt_cleared(
         f"Halt cleared: {PAYMENT}",
     ]
     assert lines[-1] == "After the pass: cleared"
-    assert audit_rows(store) == [("alice", "order_rerun")]
+    assert audit_rows(store) == [("alice", "order-rerun")]
 
 
 @pytest.mark.parametrize("orders_config", [make_orders_config()])
@@ -1911,7 +1911,7 @@ def test_order_skip_reports_the_skipped_events_and_open_problems(
         f"Skipped: {PAYMENT}",
     ]
     assert lines[-1] == "Open problems: none"
-    assert audit_rows(store) == [("alice", "order_skip")]
+    assert audit_rows(store) == [("alice", "order-skip")]
 
 
 @pytest.mark.usefixtures("connected")
@@ -1976,7 +1976,7 @@ def test_order_mode_dry_run_names_its_start(
     lines = out.splitlines()
     assert lines[:2] == ["Environment: staging", "Order mode: dry-run"]
     assert lines[2].startswith("Dry run started: ")
-    assert audit_rows(store) == [("alice", "order_mode")]
+    assert audit_rows(store) == [("alice", "order-mode")]
 
 
 def test_order_mode_on_names_the_cutover(

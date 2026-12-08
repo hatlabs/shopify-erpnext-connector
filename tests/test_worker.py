@@ -2858,7 +2858,7 @@ def test_a_skipped_payment_lets_the_later_payment_be_booked(
     assert statuses[f"{paid['id']}#SUCCESS"] is EventStatus.APPLIED
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
     audit = world.store.execute("SELECT operator, action FROM audit_log").fetchall()
-    assert audit == [("alice", "order_skip")]
+    assert audit == [("alice", "order-skip")]
     (skipped,) = [
         e for e in order_record(world.store, order_id(1)) if e.action == "skipped"
     ]

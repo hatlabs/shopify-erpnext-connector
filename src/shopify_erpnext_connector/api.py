@@ -141,9 +141,9 @@ DRY_RUN_ACTION = "dry-run"
 ACCEPT_SKU_CHANGE_ACTION = "accept-sku-change"
 PUSH_ACTION = "push"
 RERUN_ACTION = "rerun"
-ORDER_RERUN_ACTION = "order_rerun"
-ORDER_SKIP_ACTION = "order_skip"
-ORDER_MODE_ACTION = "order_mode"
+ORDER_RERUN_ACTION = "order-rerun"
+ORDER_SKIP_ACTION = "order-skip"
+ORDER_MODE_ACTION = "order-mode"
 
 _BEARER_SCHEME = "bearer"
 
