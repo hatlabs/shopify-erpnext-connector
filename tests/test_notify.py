@@ -621,6 +621,30 @@ def test_failed_order_email_names_the_rerun_command(kind: ProblemKind) -> None:
     assert "closes by itself" in body
 
 
+def test_reconciliation_emails_name_their_documents_and_commands() -> None:
+    diverged = stored(
+        ProblemKind.ORDER_DIVERGED,
+        "1001",
+        {"Order": "#1001", "Sales Invoice SI-0001": "cancelled in ERPNext"},
+    )
+    orphaned = stored(
+        ProblemKind.ORPHANED_SALES_ORDER,
+        "SO-0001",
+        {"Shopify order ID": "1001", "Reason": "The Shopify order no longer exists"},
+    )
+
+    diverged_body = render_body(diverged, Environment.PRODUCTION)
+    orphaned_body = render_body(orphaned, Environment.PRODUCTION)
+
+    assert "Sales Invoice SI-0001" in diverged_body
+    assert f"<code>{CLI} order 1001</code>" in diverged_body
+    assert "order-rerun" not in diverged_body
+    assert (
+        f"<code>{CLI} problems show orphaned_sales_order:SO-0001</code>"
+        in orphaned_body
+    )
+
+
 def test_an_inventory_email_names_no_order_command() -> None:
     problem = stored(ProblemKind.UNBOUND_SKU, VARIANT, {"SKU": "TEST-SKU-001"})
 

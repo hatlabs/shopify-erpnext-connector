@@ -392,7 +392,7 @@ def poll_orders(
         )
         if read_ids:
             _log.info("order intake read %d changed orders", len(read_ids))
-    _check_erpnext_first(connection, erpnext, now)
+    check_erpnext_first(connection, erpnext, now)
 
 
 def reread_order(
@@ -969,7 +969,7 @@ def append_record(
     )
 
 
-def _check_erpnext_first(
+def check_erpnext_first(
     connection: sqlite3.Connection, erpnext: ErpNextClient, now: datetime
 ) -> None:
     """Flag ERPNext-first orders whose tag's Sales Order is not theirs.

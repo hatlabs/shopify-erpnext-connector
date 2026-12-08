@@ -53,6 +53,13 @@ class ProblemKind(StrEnum):
     # A Delivery Note ERPNext refused for too little stock; emailed only once
     # it has been open for the configured delay.
     ORDER_STOCK_SHORTFALL = "order_stock_shortfall"
+    # An order whose documents in ERPNext no longer match what the connector
+    # booked, found by reconciliation.
+    ORDER_DIVERGED = "order_diverged"
+    # An open Sales Order with the connector's key whose Shopify order the
+    # ledger does not hold or Shopify no longer has; its subject is the
+    # Sales Order's name.
+    ORPHANED_SALES_ORDER = "orphaned_sales_order"
     # Notices: opened once for new order events, resolved once emailed.
     PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
     MANUAL_ORDER_EVENT = "manual_order_event"
@@ -130,6 +137,7 @@ ORDER_SUBJECT_KINDS = frozenset(
         ProblemKind.ORDER_DELIVERY_FAILED,
         ProblemKind.ORDER_STOCK_SHORTFALL,
         ProblemKind.ORDER_VAT_ID,
+        ProblemKind.ORDER_DIVERGED,
     }
 )
 

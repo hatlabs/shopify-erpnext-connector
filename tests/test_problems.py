@@ -389,6 +389,7 @@ ORDER_SUBJECT_KINDS = [
     ProblemKind.ORDER_DELIVERY_FAILED,
     ProblemKind.ORDER_STOCK_SHORTFALL,
     ProblemKind.ORDER_VAT_ID,
+    ProblemKind.ORDER_DIVERGED,
 ]
 
 

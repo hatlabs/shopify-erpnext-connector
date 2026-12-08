@@ -282,6 +282,37 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "its draft."
         ),
     ),
+    ProblemKind.ORDER_DIVERGED: KindText(
+        title="Shopify order's ERPNext documents changed",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "Reconciliation found that documents the connector booked for this "
+            "order are missing, cancelled or not submitted in ERPNext, or that "
+            "their totals no longer equal what the connector booked from "
+            "Shopify. The listed documents say what differs. The connector "
+            "does not book an event again once it is booked."
+        ),
+        what_to_do=(
+            "Compare the listed documents with the Shopify order and the "
+            "connector's record of the order, and restore what was changed "
+            "by mistake. A deliberate change, such as a corrected invoice, "
+            "shows here too: the connector cannot tell it apart."
+        ),
+    ),
+    ProblemKind.ORPHANED_SALES_ORDER: KindText(
+        title="Sales Order whose Shopify order is gone",
+        subject_label="Sales Order",
+        what_is_wrong=(
+            "This open Sales Order carries the connector's key, but its "
+            "Shopify order is not one the connector booked, or no longer "
+            "exists in Shopify. Its undelivered lines still reserve stock."
+        ),
+        what_to_do=(
+            "Check the Sales Order against Shopify. If its order is gone, "
+            "close the Sales Order in ERPNext and settle its invoice and "
+            "payments by hand."
+        ),
+    ),
     ProblemKind.ORDER_VAT_ID: KindText(
         title="Zero-VAT EU order without a valid VAT ID",
         subject_label="Shopify order",
