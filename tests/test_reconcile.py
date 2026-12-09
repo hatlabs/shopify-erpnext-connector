@@ -603,6 +603,6 @@ def test_reconciliation_needs_orders_on(world: World) -> None:
             world.shopify_client,
             world.erpnext_client,
             world.config,
-            OrderSettings(OrderMode.OFF, None, None),
+            OrderSettings(OrderMode.OFF, (), None),
             LATER,
         )

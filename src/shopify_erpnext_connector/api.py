@@ -79,6 +79,7 @@ from shopify_erpnext_connector.order_actions import (
     sales_invoice,
     skip_event,
 )
+from shopify_erpnext_connector.order_report import order_report
 from shopify_erpnext_connector.poller import dirty_items, insert_dirty
 from shopify_erpnext_connector.problems import (
     NOTICE_KINDS,
@@ -517,6 +518,9 @@ class ApiServer:
         rows = comparison_report(request.connection)
         return self.json(HTTPStatus.OK, {"rows": [asdict(row) for row in rows]})
 
+    def order_report(self, request: _Request) -> _Response:
+        return self.json(HTTPStatus.OK, asdict(order_report(request.connection)))
+
     def set_dry_run(self, request: _Request) -> _Response:
         on = request.body.get("on")
         if not isinstance(on, bool):
@@ -853,14 +857,25 @@ class ApiServer:
                 HTTPStatus.CONFLICT,
                 "the configuration has no [orders] section; orders can only be off",
             )
+        given = request.body.get("cutover")
+        try:
+            cutover = None if given is None else _aware_moment(given)
+        except ValueError:
+            return self.error(
+                HTTPStatus.BAD_REQUEST,
+                "'cutover' must be an ISO 8601 time with a UTC offset",
+            )
         connection = request.connection
         was = order_settings(connection).mode
-        if mode is not was:
+        if mode is not was or cutover is not None:
             try:
-                set_order_mode(connection, mode, self._clock())
+                set_order_mode(connection, mode, self._clock(), cutover)
             except ValueError as error:
                 return self.error(HTTPStatus.CONFLICT, str(error))
-            self.audit_mutation(request, ORDER_MODE_ACTION, {"old": was, "new": mode})
+            detail: dict[str, object] = {"old": was, "new": mode}
+            if cutover is not None:
+                detail["cutover"] = utc_timestamp(cutover)
+            self.audit_mutation(request, ORDER_MODE_ACTION, detail)
         settings = order_settings(connection)
         return self.json(
             HTTPStatus.OK,
@@ -1030,6 +1045,7 @@ _ROUTES: Mapping[str, _Route | _WaitingRoute] = {
     "/push": _WaitingRoute("POST", _Access.OPERATOR, ApiServer.push),
     "/rerun": _WaitingRoute("POST", _Access.OPERATOR, ApiServer.rerun),
     "/order": _Route("GET", _Access.OPERATOR, ApiServer.order),
+    "/order-report": _Route("GET", _Access.OPERATOR, ApiServer.order_report),
     "/order/rerun": _WaitingRoute("POST", _Access.OPERATOR, ApiServer.order_rerun),
     "/order/skip": _Route("POST", _Access.OPERATOR, ApiServer.order_skip),
     "/order-mode": _Route("POST", _Access.OPERATOR, ApiServer.change_order_mode),
@@ -1079,6 +1095,16 @@ def _events_json(events: Sequence[LedgerEvent]) -> list[dict[str, object]]:
         }
         for e in events
     ]
+
+
+def _aware_moment(value: object) -> datetime:
+    """The time an ISO 8601 string with a UTC offset names; ValueError if not."""
+    if not isinstance(value, str):
+        raise ValueError("not a string")
+    moment = datetime.fromisoformat(value)
+    if moment.utcoffset() is None:
+        raise ValueError("no UTC offset")
+    return moment
 
 
 def _optional_timestamp(moment: datetime | None) -> str | None:

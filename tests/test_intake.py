@@ -62,6 +62,7 @@ CUTOVER = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
 NOW = CUTOVER + timedelta(hours=1)
 SECOND = timedelta(seconds=1)
 MINUTE = timedelta(minutes=1)
+HOUR = timedelta(hours=1)
 TAG = "erpnext:SAL-ORD-2026-00001"
 # The sale `agreement` gives an agreement made without sales.
 ONE_SALE = product_sale(3, 1, "10.00")
@@ -972,8 +973,7 @@ def test_personal_data_stays_in_the_raw_payload_only(world: World) -> None:
 def test_dry_run_marks_its_rows_and_emails_nothing(tmp_path: Path) -> None:
     world = World(tmp_path / "dry.sqlite3")
     world.store.execute(
-        "UPDATE settings SET order_mode = 'dry-run', order_cutover_at = NULL,"
-        " order_dry_run_started_at = ?",
+        "UPDATE settings SET order_mode = 'dry-run', order_dry_run_started_at = ?",
         ("2026-12-07T10:00:00.000000Z",),
     )
     at = CUTOVER + MINUTE
@@ -1018,8 +1018,7 @@ def test_held_orders_are_those_the_connector_books_or_leaves_to_erpnext(
 def test_dry_run_holds_no_order(tmp_path: Path) -> None:
     world = World(tmp_path / "dry.sqlite3")
     world.store.execute(
-        "UPDATE settings SET order_mode = 'dry-run', order_cutover_at = NULL,"
-        " order_dry_run_started_at = ?",
+        "UPDATE settings SET order_mode = 'dry-run', order_dry_run_started_at = ?",
         ("2026-12-07T10:00:00.000000Z",),
     )
     world.shop.add(placed(1001, CUTOVER + MINUTE))
@@ -1027,6 +1026,145 @@ def test_dry_run_holds_no_order(tmp_path: Path) -> None:
 
     assert held_order_ids(world.store) == set()
     world.store.close()
+
+
+# Cutover time given by the operator
+
+
+def classifications(world: World) -> dict[str, Classification]:
+    rows = world.store.execute("SELECT order_id, classification FROM orders")
+    return {order_id: Classification(c) for order_id, c in rows}
+
+
+def test_orders_created_after_a_given_cutover_are_the_connectors(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "given.sqlite3")
+    world.store.execute(
+        "UPDATE settings SET order_mode = 'off', order_dry_run_started_at = NULL"
+    )
+    turned_on = CUTOVER + 10 * MINUTE
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.ON, turned_on, cutover=CUTOVER)
+    world.shop.add(placed(1001, CUTOVER - MINUTE, updated_at=CUTOVER + MINUTE))
+    world.shop.add(placed(1002, CUTOVER + 5 * MINUTE))
+    world.shop.add(placed(1003, turned_on + MINUTE))
+
+    world.poll()
+
+    assert world.shop.searches[0] == f"updated_at:>='{shopify_time(CUTOVER)}'"
+    assert classifications(world) == {
+        "1001": Classification.PRE_CUTOVER,
+        "1002": Classification.CONNECTOR_OWNED,
+        "1003": Classification.CONNECTOR_OWNED,
+    }
+    world.store.close()
+
+
+def test_a_re_cutover_leaves_orders_of_the_off_window_to_the_old_sync(
+    world: World,
+) -> None:
+    world.shop.add(placed(1001, CUTOVER + MINUTE))
+    world.poll(CUTOVER + 2 * MINUTE)
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.OFF, CUTOVER + HOUR)
+    world.shop.add(placed(1002, CUTOVER + 90 * MINUTE))
+    recutover = CUTOVER + 2 * HOUR
+    world.shop.add(placed(1003, recutover + 30 * MINUTE))
+    turned_on = recutover + HOUR
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.ON, turned_on, cutover=recutover)
+    world.shop.add(placed(1004, turned_on + MINUTE))
+
+    world.poll(turned_on + 2 * MINUTE)
+
+    assert classifications(world) == {
+        "1001": Classification.CONNECTOR_OWNED,
+        "1002": Classification.PRE_CUTOVER,
+        "1003": Classification.CONNECTOR_OWNED,
+        "1004": Classification.CONNECTOR_OWNED,
+    }
+
+
+def roll_back_and_re_cut(world: World, off: datetime, on: datetime) -> None:
+    """Orders off at `off`; on again with a new cutover `on`, ten minutes on."""
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.OFF, off)
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.ON, on + 10 * MINUTE, cutover=on)
+
+
+def test_a_change_made_while_orders_were_on_stays_manual_after_a_re_cutover(
+    world: World,
+) -> None:
+    before = CUTOVER - timedelta(days=1)
+    world.shop.add(placed(1001, before, updated_at=CUTOVER + MINUTE))
+    world.poll(CUTOVER + 2 * MINUTE)
+    shipped = CUTOVER + 30 * MINUTE
+    world.shop.update(1001, shipped, fulfillments=[fulfillment(5, "SUCCESS", shipped)])
+    roll_back_and_re_cut(world, CUTOVER + 31 * MINUTE, CUTOVER + HOUR)
+
+    world.poll(CUTOVER + 71 * MINUTE)
+
+    assert dict(world.statuses("1001"))["gid://shopify/Fulfillment/5#SUCCESS"] is (
+        EventStatus.MANUAL
+    )
+    assert len(world.open_of(ProblemKind.PRE_CUTOVER_ORDER_EVENT)) == 1
+
+
+def test_a_change_made_while_orders_were_off_is_left_to_the_old_sync(
+    world: World,
+) -> None:
+    before = CUTOVER - timedelta(days=1)
+    world.shop.add(placed(1001, before, updated_at=CUTOVER + MINUTE))
+    world.poll(CUTOVER + 2 * MINUTE)
+    shipped = CUTOVER + 45 * MINUTE
+    world.shop.update(1001, shipped, fulfillments=[fulfillment(5, "SUCCESS", shipped)])
+    roll_back_and_re_cut(world, CUTOVER + 31 * MINUTE, CUTOVER + HOUR)
+
+    world.poll(CUTOVER + 71 * MINUTE)
+
+    assert dict(world.statuses("1001"))["gid://shopify/Fulfillment/5#SUCCESS"] is (
+        EventStatus.SKIPPED
+    )
+    assert world.open_of(ProblemKind.PRE_CUTOVER_ORDER_EVENT) == []
+
+
+def test_orders_are_owned_by_when_they_were_created_not_when_read(
+    world: World,
+) -> None:
+    world.shop.add(placed(1001, CUTOVER + 20 * MINUTE))
+    world.shop.add(placed(1002, CUTOVER + 45 * MINUTE))
+    roll_back_and_re_cut(world, CUTOVER + 31 * MINUTE, CUTOVER + HOUR)
+
+    world.poll(CUTOVER + 71 * MINUTE)
+
+    assert classifications(world) == {
+        "1001": Classification.CONNECTOR_OWNED,
+        "1002": Classification.PRE_CUTOVER,
+    }
+
+
+def test_turning_orders_on_again_without_a_cutover_owns_the_off_window(
+    world: World,
+) -> None:
+    before = CUTOVER - timedelta(days=1)
+    world.shop.add(placed(1001, before, updated_at=CUTOVER + MINUTE))
+    world.poll(CUTOVER + 2 * MINUTE)
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.OFF, CUTOVER + 31 * MINUTE)
+    world.shop.add(placed(1002, CUTOVER + 45 * MINUTE))
+    shipped = CUTOVER + 50 * MINUTE
+    world.shop.update(1001, shipped, fulfillments=[fulfillment(5, "SUCCESS", shipped)])
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.ON, CUTOVER + 70 * MINUTE)
+
+    world.poll(CUTOVER + 71 * MINUTE)
+
+    assert classifications(world)["1002"] is Classification.CONNECTOR_OWNED
+    assert dict(world.statuses("1001"))["gid://shopify/Fulfillment/5#SUCCESS"] is (
+        EventStatus.MANUAL
+    )
 
 
 # Re-reading one order

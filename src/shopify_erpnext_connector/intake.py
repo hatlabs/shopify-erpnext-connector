@@ -1,9 +1,10 @@
 """Order intake: Shopify's changed orders into the event ledger.
 
 Each poll lists the orders whose `updatedAt` is at or after the watermark
-less `ORDER_POLL_OVERLAP`, or at or after the cutover without a watermark,
-and reads each one whose `updatedAt` moved since it was last read in full:
-its agreements with all their sales, its transactions and fulfillments. It
+less `ORDER_POLL_OVERLAP`, or at or after the first cutover without a
+watermark, and reads each one whose `updatedAt` moved since it was last read
+in full: its agreements with all their sales, its transactions and
+fulfillments. It
 reads at most `ORDER_READ_LIMIT` orders; the next poll goes on. An
 order, its payload, its new events and the watermark are written in one
 transaction, so a pass that fails midway resumes from the order it was on.
@@ -17,10 +18,13 @@ new event, and a cancellation by the order's ID. A paid order cancelled
 without a refund leaves only `cancelledAt`, so the cancellation is derived
 from it. An event is inserted once; reading it again changes nothing.
 
-An order is classified when first read. Pre-cutover orders, created before
-the cutover, are not booked: their events after the cutover that change the
-order (edits, refunds, cancellations, fulfillments) are recorded as manual
-and emailed once; the rest are skipped. ERPNext-first orders, tagged with
+An order is classified when first read, by the periods in which the
+connector owned new orders: from a cutover to when orders were turned off.
+Pre-cutover orders, created outside every period (before the first cutover
+or while orders were off), are not booked: their events inside a period that
+change the order (edits, refunds, cancellations, fulfillments) are recorded
+as manual and emailed once; the rest are skipped. Orders and events keep
+this treatment whenever intake reads them. ERPNext-first orders, tagged with
 the configured prefix and a Sales Order name, are skipped entirely; the tag's
 Sales Order is checked after each read of the order, by a later poll if this
 one fails first, and while the order is flagged.
@@ -67,6 +71,7 @@ from shopify_erpnext_connector.shopify import (
 )
 from shopify_erpnext_connector.store import (
     OrderMode,
+    OrderPeriod,
     OrderSettings,
     parse_utc_timestamp,
     transaction,
@@ -138,6 +143,8 @@ query IntakeOrder($id: ID!, $agreementsFirst: Int!, $salesFirst: Int!) {{
   order(id: $id) {{
     id legacyResourceId name createdAt updatedAt cancelledAt cancelReason tags
     email
+    originalTotalPriceSet {{ {_MONEY} }}
+    totalTaxSet {{ {_MONEY} }}
     customer {{ id firstName lastName email taxSettings {{ taxId }} }}
     billingAddress {{ {_ADDRESS} }}
     shippingAddress {{ {_ADDRESS} }}
@@ -329,8 +336,8 @@ def poll_orders(
     ERPNext errors raise, leaving what was recorded so far.
     """
     orders = config.orders
-    cutover = settings.effective_cutover
-    if orders is None or cutover is None:
+    periods = settings.intake_periods
+    if orders is None or not periods:
         raise ValueError("order intake needs an [orders] section and a cutover")
     dry = settings.mode is OrderMode.DRY_RUN
     resolve_delivered_notices(connection, now)
@@ -345,7 +352,7 @@ def poll_orders(
             shopify,
             gid,
             orders.erpnext_first_tag_prefix,
-            cutover,
+            periods,
             dry,
             now,
             watermark,
@@ -364,7 +371,7 @@ def poll_orders(
         if p.kind == ProblemKind.ORDER_UNREADABLE
     }
     try:
-        changes = _list_changes(shopify, _poll_start(connection, cutover))
+        changes = _list_changes(shopify, _poll_start(connection, periods[0].start))
         for change in changes:
             last_read = _last_read(connection, change.order_id)
             fresh = last_read is None or last_read < change.updated_at
@@ -411,8 +418,8 @@ def reread_order(
     ShopifyError on a Shopify failure.
     """
     orders = config.orders
-    cutover = settings.effective_cutover
-    if orders is None or cutover is None:
+    periods = settings.intake_periods
+    if orders is None or not periods:
         raise ValueError("order intake needs an [orders] section and a cutover")
     gid = f"{ORDER_GID_PREFIX}{order_id}"
     outcome = _take(
@@ -420,7 +427,7 @@ def reread_order(
         shopify,
         gid,
         orders.erpnext_first_tag_prefix,
-        cutover,
+        periods,
         settings.mode is OrderMode.DRY_RUN,
         now,
         None,
@@ -435,7 +442,7 @@ def _take(
     shopify: ShopifyClient,
     gid: str,
     tag_prefix: str,
-    cutover: datetime,
+    periods: Sequence[OrderPeriod],
     dry: bool,
     now: datetime,
     watermark: datetime | None,
@@ -444,7 +451,7 @@ def _take(
     read, problem = _read_or_problem(shopify, gid)
     with transaction(connection):
         if read is not None:
-            _record_order(connection, read, tag_prefix, cutover, dry, now)
+            _record_order(connection, read, tag_prefix, periods, dry, now)
         if problem is not None:
             record_found(connection, [problem], now)
         connection.execute(
@@ -481,8 +488,8 @@ def held_order_ids(connection: sqlite3.Connection) -> set[str]:
     """The orders whose Sales Orders are the connector's concern: those it
     books and the ERPNext-first ones it checks, outside dry-run. A blocked
     order is reported by its own problem, not as unmirrored; pre-cutover and
-    dry-run orders keep the unmirrored check, since ecommerce-integrations
-    makes their Sales Orders."""
+    dry-run orders keep the unmirrored check, since ecommerce-integrations or
+    the operator makes their Sales Orders."""
     rows = connection.execute(
         "SELECT order_id FROM orders WHERE dry_run = 0 AND classification IN (?, ?)",
         (Classification.CONNECTOR_OWNED.value, Classification.ERPNEXT_FIRST.value),
@@ -769,7 +776,7 @@ def _record_order(
     connection: sqlite3.Connection,
     read: _OrderRead,
     tag_prefix: str,
-    cutover: datetime,
+    periods: Sequence[OrderPeriod],
     dry: bool,
     now: datetime,
 ) -> None:
@@ -779,7 +786,7 @@ def _record_order(
     tag_sales_order = tagged[0] if len(tagged) == 1 else None
     existing = stored_order(connection, read.order_id)
     if existing is None:
-        classification, reason = _classify(read, tagged, cutover)
+        classification, reason = _classify(read, tagged, periods)
         connection.execute(
             "INSERT INTO orders (order_id, name, created_at, updated_at,"
             " classification, classified_at, dry_run, sales_order,"
@@ -851,7 +858,7 @@ def _record_order(
     _store_payload(connection, read, stamp)
     manual: list[Event] = []
     for event in read.events:
-        status = _initial_status(classification, event, cutover)
+        status = _initial_status(classification, event, periods)
         inserted = connection.execute(
             "INSERT INTO order_events (source_id, state, order_id, source, kind,"
             " stream, occurred_at, recorded_at, status, data)"
@@ -890,21 +897,24 @@ def _record_order(
 
 
 def _classify(
-    read: _OrderRead, tagged: Sequence[str], cutover: datetime
+    read: _OrderRead, tagged: Sequence[str], periods: Sequence[OrderPeriod]
 ) -> tuple[Classification, str]:
     if tagged:
         names = ", ".join(tagged)
         return Classification.ERPNEXT_FIRST, f"tagged with Sales Order {names}"
-    if read.created_at < cutover:
+    first = periods[0].start
+    if read.created_at < first:
         return (
             Classification.PRE_CUTOVER,
-            f"created before the cutover at {cutover.isoformat()}",
+            f"created before the cutover at {first.isoformat()}",
         )
+    if not _owned(periods, read.created_at):
+        return Classification.PRE_CUTOVER, "created while orders were off"
     return Classification.CONNECTOR_OWNED, "created after the cutover"
 
 
 def _initial_status(
-    classification: Classification, event: Event, cutover: datetime
+    classification: Classification, event: Event, periods: Sequence[OrderPeriod]
 ) -> EventStatus:
     if classification is Classification.ERPNEXT_FIRST:
         return EventStatus.SKIPPED
@@ -915,13 +925,17 @@ def _initial_status(
             Source.FULFILLMENT,
             Source.CANCELLATION,
         ) or is_later_agreement(event)
-        if event.occurred_at >= cutover and changes_order:
+        if changes_order and _owned(periods, event.occurred_at):
             return EventStatus.MANUAL
         return EventStatus.SKIPPED
     refund = event.source is Source.TRANSACTION and event.kind == REFUND_KIND
     if is_later_agreement(event) or refund or event.source is Source.CANCELLATION:
         return EventStatus.MANUAL
     return EventStatus.PENDING
+
+
+def _owned(periods: Sequence[OrderPeriod], moment: datetime) -> bool:
+    return any(period.holds(moment) for period in periods)
 
 
 def is_later_agreement(event: Event) -> bool:

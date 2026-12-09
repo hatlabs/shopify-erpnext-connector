@@ -16,6 +16,7 @@ from order_fixtures import (
     Node,
     agreement,
     fulfillment,
+    order_gid,
     order_node,
     other_sale,
     product_sale,
@@ -54,6 +55,11 @@ from shopify_erpnext_connector.intake import (
     poll_orders,
 )
 from shopify_erpnext_connector.order_actions import skip_event
+from shopify_erpnext_connector.order_report import (
+    Difference,
+    OrderReport,
+    order_report,
+)
 from shopify_erpnext_connector.problems import (
     Problem,
     ProblemKind,
@@ -1012,6 +1018,7 @@ def test_a_sales_order_already_made_for_the_order_blocks_it(world: World) -> Non
     assert problem.details["Reason"] == (
         "Sales Order SAL-ORD-OLD already carries this Shopify order"
     )
+    assert [d["name"] for d in world.erpnext.docs["Sales Order"]] == ["SAL-ORD-OLD"]
     assert world.erpnext.of("Customer") == []
 
 
@@ -1240,6 +1247,96 @@ def test_dry_run_books_nothing_and_records_what_it_would(tmp_path: Path) -> None
     }
     assert record[2].detail["amount"] == "46.00"
     assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    world.store.close()
+
+
+def test_dry_run_records_shopifys_totals_beside_the_built_ones(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+
+    world.run()
+
+    entry = order_record(world.store, ORDER_ID)[1]
+    assert entry.action == "would book"
+    assert entry.detail["tax"] == "9.34"
+    assert entry.detail["shopify totals"] == {"grand_total": "46.00", "tax": "9.34"}
+    world.store.close()
+
+
+def test_the_order_report_compares_a_dry_run_with_shopify(tmp_path: Path) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.place(1002, DOMESTIC)
+    world.shop.orders[order_gid(1002)]["originalTotalPriceSet"] = {
+        "shopMoney": {"amount": "46.10", "currencyCode": "EUR"}
+    }
+    world.place(1003, [taxed_sale(2, 1, "10.00", "2.03")])
+
+    world.run()
+
+    assert order_report(world.store) == OrderReport(
+        compared=2,
+        matching=1,
+        differing=(Difference("#1002", "46.00", "46.10", "9.34", "9.34"),),
+        not_comparable=0,
+        blocked=1,
+    )
+    world.store.close()
+
+
+def test_booking_records_shopifys_totals(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+
+    world.run()
+
+    entry = order_record(world.store, ORDER_ID)[1]
+    assert entry.action == "booked"
+    assert entry.detail["tax"] == "9.34"
+    assert entry.detail["shopify totals"] == {"grand_total": "46.00", "tax": "9.34"}
+
+
+def test_an_order_read_without_shopifys_totals_records_none(tmp_path: Path) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    node = world.shop.orders[order_gid(1001)]
+    del node["originalTotalPriceSet"], node["totalTaxSet"]
+
+    world.run()
+
+    entry = order_record(world.store, ORDER_ID)[1]
+    assert entry.action == "would book"
+    assert "shopify totals" not in entry.detail
+    world.store.close()
+
+
+def test_shopifys_tax_is_not_recorded_once_the_order_was_edited(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=CREATED,
+            agreements=[
+                agreement(1001, "ORDER", CREATED, DOMESTIC),
+                agreement(1002, "ORDER_EDIT", CREATED + MINUTE, []),
+            ],
+        )
+    )
+
+    world.run()
+
+    (entry,) = [
+        e for e in order_record(world.store, ORDER_ID) if e.action == "would book"
+    ]
+    assert entry.detail["shopify totals"] == {"grand_total": "46.00"}
     world.store.close()
 
 
