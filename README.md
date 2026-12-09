@@ -49,25 +49,15 @@ Inventory sync reads `shopify_order_id` on Sales Order. Order booking needs all 
 | `shopify_fulfillment_id` | Delivery Note | Small Text | |
 | `shopify_customer_id` | Customer | Data | |
 
-The four `shopify_*` fields have the names that Frappe's ecommerce-integrations app gives its own. A site that ran that app already has them, with values, and keeps them when the app is uninstalled: Frappe's uninstall deletes only the custom fields assigned to one of the app's modules, and these have none. The connector fills them on what it books and reads the values the old app wrote too. It finds a returning buyer's Customer by `shopify_customer_id` and the Delivery Notes of a fulfillment cancelled in Shopify by `shopify_fulfillment_id`. By `shopify_order_id` inventory sync tells which open Shopify orders already have a Sales Order reserving their stock, and booking refuses to make a second Sales Order for an order that already has one. A site without the fields needs them created, in the desk with Customize Form or in `bench --site <site> console`:
+The four `shopify_*` fields have the names that Frappe's ecommerce-integrations app gives its own. A site that ran that app already has them, with values, and keeps them when the app is uninstalled: Frappe's uninstall deletes only the custom fields assigned to one of the app's modules, and these have none. The connector fills them on what it books and reads the values the old app wrote too. It finds a returning buyer's Customer by `shopify_customer_id` and the Delivery Notes of a fulfillment cancelled in Shopify by `shopify_fulfillment_id`. By `shopify_order_id` inventory sync tells which open Shopify orders already have a Sales Order reserving their stock, and booking refuses to make a second Sales Order for an order that already has one. A site without the fields creates them with `create-fields`.
 
-```python
-from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+`create-fields` talks to ERPNext directly, not to a connector, and needs an ERPNext administrator's API key and secret, each in a file:
 
-key = {"fieldname": "connector_key", "label": "Connector Key", "fieldtype": "Data", "unique": 1, "no_copy": 1, "read_only": 1}
-def ref(fieldname, label, fieldtype="Small Text"):
-    return {"fieldname": fieldname, "label": label, "fieldtype": fieldtype, "read_only": 1}
-order = [ref("shopify_order_id", "Shopify Order Id"), ref("shopify_order_number", "Shopify Order Number")]
-create_custom_fields({
-    ("Sales Order", "Sales Invoice"): [key, *order],
-    "Delivery Note": [key, *order, ref("shopify_fulfillment_id", "Shopify Fulfillment Id")],
-    ("Payment Entry", "Journal Entry", "Address"): [key],
-    "Customer": [key, ref("shopify_customer_id", "Shopify Customer Id", "Data")],
-}, update=False)
-frappe.db.commit()
+```sh
+shopify-erpnext-connector create-fields --erpnext-url https://erpnext.example.com --api-key-file <file> --api-secret-file <file>
 ```
 
-`update=False` leaves a field the site already has as it is. The start-up checks report a field that is missing or unreadable and a `connector_key` that is not unique, not No Copy or above permission level 0; check the other properties of a field the site already had yourself. Marking `connector_key` unique fails while two documents share a value.
+Run it from an address the administrator account accepts, if the account has Restrict IP set. It creates the fields the site lacks, leaves existing ones as they are and names any property of theirs that differs from the table. It is safe to run again. It exits non-zero when ERPNext refused a create, when a create's outcome is unknown, which a timeout or a server error leaves, or when a field's column cannot be read yet; running it again shows whether the field is in place. It checks the columns only of doctypes the key may read. An `http://` URL to a host other than localhost needs `--allow-http`, since the key and secret would be sent unencrypted. Marking `connector_key` unique fails while two documents share a value.
 
 Order booking also needs the records the `[orders]` section names: the company, cost center, customer group, default customer, the shipping and adjustment items as non-stock items, a naming series for each document type, and the accounts. The table under [Orders](#orders) lists them; the start-up checks below it test each but the naming series.
 
@@ -136,7 +126,7 @@ To roll back, run `order-mode off` and turn the previous sync back on. The docum
 
 ## Operator CLI
 
-The other `shopify-erpnext-connector` commands are the operator CLI, which reads and changes a connector through its API. Install it with `uv tool install git+https://github.com/hatlabs/shopify-erpnext-connector`.
+The `shopify-erpnext-connector` commands other than `serve` and `create-fields` are the operator CLI, which reads and changes a connector through its API. Install it with `uv tool install git+https://github.com/hatlabs/shopify-erpnext-connector`.
 
 Each environment is set by two variables, for example in the ops workspace's `.env`. The token is the operator token the connector has as `operator_token_<name>`, kept in a file the variable names; the CLI never takes a token from a variable or an argument.
 
