@@ -305,9 +305,11 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_to_do=(
             "Compare the listed documents with the Shopify order and the "
             "connector's record of the order, and restore what was changed "
-            "by mistake. If the change was deliberate, such as an invoice "
-            "cancelled and amended to add the buyer's VAT ID, accept the "
-            "documents as they now stand with the order-accept command below: "
+            "by mistake. Correct an invoice with a credit note and a new "
+            "invoice rather than by cancelling it: that leaves the booked "
+            "documents as they were. If a booked document was changed on "
+            "purpose, accept the documents as they now stand with the "
+            "order-accept command below: "
             "reconciliation then compares with them, and later payments and "
             "deliveries are booked against the accepted Sales Order and Sales "
             "Invoice."
@@ -342,9 +344,10 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "charge. The connector booked it as Shopify charged it."
         ),
         what_to_do=(
-            "Check the buyer's VAT ID and correct the invoice in ERPNext if "
-            "VAT should have been charged. This notice closes once it has "
-            "been emailed."
+            "Check the buyer's VAT ID. If VAT should have been charged, "
+            "correct it in ERPNext with a credit note and a new invoice, "
+            "without cancelling the connector's invoice. This notice closes "
+            "once it has been emailed."
         ),
     ),
     ProblemKind.ORDER_PAYMENT_FAILED: KindText(
