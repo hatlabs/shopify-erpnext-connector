@@ -176,7 +176,12 @@ def _reconcile(
 ) -> None:
     dry = settings.mode is OrderMode.DRY_RUN
     open_sales_orders = {} if dry else _open_sales_orders(erpnext)
-    candidates = _candidates(connection, now, dry, open_sales_orders.values())
+    accepted = (
+        [] if dry else _accepted_unfinished(connection, erpnext, open_sales_orders)
+    )
+    candidates = _candidates(
+        connection, now, dry, [*open_sales_orders.values(), *accepted]
+    )
     reread = candidates[:ORDER_READ_LIMIT]
     gone: set[str] = set()
     for order_id in reread:
@@ -230,6 +235,35 @@ def _open_sales_orders(erpnext: ErpNextClient) -> dict[str, str | None]:
             raise ErpNextError("Sales Order list: unexpected row")
         found[name] = order_id or None
     return found
+
+
+def _accepted_unfinished(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    keyed: Collection[str],
+) -> list[str]:
+    """The orders with an acceptance whose ledger Sales Order, not among the
+    `keyed` open ones, is not found submitted and finished in ERPNext. An
+    accepted amendment need not carry the key, so the list of keyed open
+    Sales Orders misses it; one cancelled or gone stays a candidate."""
+    ledger = dict(
+        connection.execute(
+            "SELECT sales_order, order_id FROM orders o WHERE dry_run = 0"
+            " AND classification = ? AND sales_order IS NOT NULL"
+            " AND EXISTS (SELECT 1 FROM order_records r"
+            "  WHERE r.order_id = o.order_id AND r.action = ?)",
+            (Classification.CONNECTOR_OWNED.value, ACCEPTED_RECORD_ACTION),
+        ).fetchall()
+    )
+    names = [name for name in ledger if name not in keyed]
+    rows = _rows(erpnext, "Sales Order", ["name", "docstatus", "status"], "name", names)
+    finished = {
+        row.get("name")
+        for row in rows
+        if row.get("docstatus") == _SUBMITTED
+        and row.get("status") in FINISHED_SALES_ORDER
+    }
+    return [ledger[name] for name in names if name not in finished]
 
 
 def _candidates(

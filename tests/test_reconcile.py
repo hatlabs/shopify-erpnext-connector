@@ -946,6 +946,65 @@ def test_the_acceptance_is_recorded_with_the_operator(world: World) -> None:
     ]
 
 
+OLD = CREATED + RECENT_ORDERS + HOUR
+
+
+def accepted_amended_sales_order(world: World) -> Document:
+    """An order whose Sales Order was amended without the key and accepted."""
+    booked_order(world)
+    amendment = amend(world, "Sales Order", "SO-0001")
+    reconcile(world)
+    accept(world)
+    assert world.booked() == ("SO-0001-1", "SI-0001")
+    world.shop.order_reads.clear()
+    return amendment
+
+
+@pytest.mark.parametrize(
+    ("doctype", "name"), [("Sales Order", "SO-0001-1"), ("Sales Invoice", "SI-0001")]
+)
+def test_an_old_order_with_an_open_accepted_sales_order_is_still_checked(
+    world: World, doctype: str, name: str
+) -> None:
+    accepted_amended_sales_order(world)
+
+    reconcile(world, OLD)
+
+    assert world.shop.order_reads == [order_gid(1001)]
+    assert diverged(world) is None
+    assert orphans(world) == {}
+
+    world.erpnext.cancel(doctype, name)
+    reconcile(world, OLD + HOUR)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        f"{doctype} {name}": "cancelled in ERPNext",
+    }
+
+
+@pytest.mark.parametrize("status", ["Completed", "Closed"])
+def test_an_old_order_with_a_finished_accepted_sales_order_is_not_read_again(
+    world: World, status: str
+) -> None:
+    accepted_amended_sales_order(world)["status"] = status
+
+    reconcile(world, OLD)
+
+    assert world.shop.order_reads == []
+
+
+def test_without_an_acceptance_no_ledger_sales_order_is_read(world: World) -> None:
+    booked_order(world)
+    world.erpnext.doc("Sales Order", "SO-0001")["status"] = "Completed"
+    world.erpnext.requests.clear()
+
+    reconcile(world, OLD)
+
+    # Only the list of open Sales Orders carrying the key.
+    assert world.erpnext.requests.count(("GET", "Sales Order")) == 1
+
+
 # Dry-run and failures
 
 
