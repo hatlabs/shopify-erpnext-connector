@@ -10,6 +10,7 @@ from shopify_erpnext_connector.store import (
     ORDER_PAYLOAD_RETENTION,
     PUSH_HISTORY_RETENTION,
     OrderMode,
+    OrderPeriod,
     StoreError,
     dry_run,
     migrate,
@@ -364,7 +365,8 @@ def test_a_fresh_store_reads_no_orders(store: sqlite3.Connection) -> None:
     assert settings.mode is OrderMode.OFF
     assert settings.cutover_at is None
     assert settings.dry_run_started_at is None
-    assert settings.effective_cutover is None
+    assert settings.periods == ()
+    assert settings.intake_periods == ()
 
 
 def test_dry_run_takes_its_start_as_a_provisional_cutover(
@@ -380,7 +382,7 @@ def test_dry_run_takes_its_start_as_a_provisional_cutover(
     settings = order_settings(store)
     assert settings.mode is OrderMode.DRY_RUN
     assert settings.dry_run_started_at == NOW
-    assert settings.effective_cutover == NOW
+    assert settings.intake_periods == (OrderPeriod(NOW, None),)
     assert settings.cutover_at is None
 
 
@@ -403,7 +405,7 @@ def test_turning_orders_on_records_the_cutover_and_drops_dry_run_rows(
     settings = order_settings(store)
     assert settings.mode is OrderMode.ON
     assert settings.cutover_at == cutover
-    assert settings.effective_cutover == cutover
+    assert settings.intake_periods == (OrderPeriod(cutover, None),)
     assert settings.dry_run_started_at is None
     for table in ORDER_TABLES:
         assert order_ids(store, table) == [OTHER_ORDER_ID]
@@ -519,6 +521,152 @@ def test_a_cutover_is_refused_unless_orders_are_turned_on(
     settings = order_settings(store)
     assert settings.mode is OrderMode.OFF
     assert settings.dry_run_started_at is None
+
+
+def test_turning_orders_off_closes_their_period(store: sqlite3.Connection) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+    with transaction(store):
+        set_order_mode(store, OrderMode.OFF, NOW + timedelta(hours=1))
+
+    settings = order_settings(store)
+    assert settings.periods == (OrderPeriod(NOW, NOW + timedelta(hours=1)),)
+    assert settings.cutover_at == NOW
+    assert settings.intake_periods == ()
+
+
+def test_turning_orders_on_again_reopens_their_last_period(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+    with transaction(store):
+        set_order_mode(store, OrderMode.OFF, NOW + timedelta(hours=1))
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW + timedelta(hours=2))
+
+    settings = order_settings(store)
+    assert settings.periods == (OrderPeriod(NOW, None),)
+    assert settings.intake_periods == settings.periods
+
+
+def test_a_re_cutover_opens_a_new_period(store: sqlite3.Connection) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+    with transaction(store):
+        set_order_mode(store, OrderMode.OFF, NOW + timedelta(hours=1))
+    with transaction(store):
+        set_order_mode(
+            store,
+            OrderMode.ON,
+            NOW + timedelta(hours=3),
+            cutover=NOW + timedelta(hours=2),
+        )
+
+    settings = order_settings(store)
+    assert settings.periods == (
+        OrderPeriod(NOW, NOW + timedelta(hours=1)),
+        OrderPeriod(NOW + timedelta(hours=2), None),
+    )
+    assert settings.cutover_at == NOW + timedelta(hours=2)
+
+
+def test_a_re_cutover_earlier_than_the_latest_period_is_refused(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+    with transaction(store):
+        set_order_mode(store, OrderMode.OFF, NOW + timedelta(hours=1))
+    with transaction(store):
+        set_order_mode(
+            store,
+            OrderMode.ON,
+            NOW + timedelta(hours=3),
+            cutover=NOW + timedelta(hours=2),
+        )
+    with transaction(store):
+        set_order_mode(store, OrderMode.OFF, NOW + timedelta(hours=4))
+
+    with pytest.raises(ValueError, match="earlier"), transaction(store):
+        set_order_mode(
+            store,
+            OrderMode.ON,
+            NOW + timedelta(hours=5),
+            cutover=NOW + timedelta(hours=2) - timedelta(seconds=1),
+        )
+
+    assert len(order_settings(store).periods) == 2
+
+
+def test_a_dry_run_is_one_open_period_from_its_start(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.DRY_RUN, NOW)
+
+    settings = order_settings(store)
+    assert settings.periods == ()
+    assert settings.intake_periods == (OrderPeriod(NOW, None),)
+
+
+def test_a_period_holds_its_start_but_not_its_end() -> None:
+    period = OrderPeriod(NOW, NOW + timedelta(hours=1))
+
+    assert period.holds(NOW)
+    assert not period.holds(NOW - timedelta(microseconds=1))
+    assert not period.holds(NOW + timedelta(hours=1))
+    assert OrderPeriod(NOW, None).holds(NOW + timedelta(days=365))
+
+
+def store_before_periods(db_path: Path, mode: str, cutover: str | None) -> None:
+    connection = sqlite3.connect(db_path, isolation_level=None)
+    migrate(connection, MIGRATIONS[:STORES_BEFORE_PERIODS])
+    connection.execute(
+        "UPDATE settings SET order_mode = ?, order_cutover_at = ?", (mode, cutover)
+    )
+    connection.close()
+
+
+STORES_BEFORE_PERIODS = 8
+
+
+def test_a_store_with_orders_on_gets_one_open_period(db_path: Path) -> None:
+    store_before_periods(db_path, "on", utc_timestamp(NOW))
+
+    connection = open_store(db_path)
+
+    settings = order_settings(connection)
+    assert settings.mode is OrderMode.ON
+    assert settings.periods == (OrderPeriod(NOW, None),)
+    connection.close()
+
+
+def test_a_store_with_orders_turned_off_gets_a_period_closed_at_migration(
+    db_path: Path,
+) -> None:
+    """When orders were turned off is not recorded: the period runs to the
+    migration, so nothing created while orders were on is left unowned."""
+    store_before_periods(db_path, "off", utc_timestamp(NOW))
+    before = datetime.now(UTC)
+
+    connection = open_store(db_path)
+
+    ((start, end),) = order_settings(connection).periods
+    assert start == NOW
+    assert end is not None
+    assert before - timedelta(seconds=1) <= end <= datetime.now(UTC)
+    connection.close()
+
+
+def test_a_store_before_the_cutover_gets_no_period(db_path: Path) -> None:
+    store_before_periods(db_path, "dry-run", None)
+
+    connection = open_store(db_path)
+
+    assert order_settings(connection).periods == ()
+    assert order_settings(connection).mode is OrderMode.DRY_RUN
+    connection.close()
 
 
 def test_dry_run_is_refused_after_the_cutover(store: sqlite3.Connection) -> None:

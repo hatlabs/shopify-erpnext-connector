@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+from typing import NamedTuple
 
 PUSH_HISTORY_RETENTION = timedelta(days=90)
 # Raw Shopify order payloads and ERPNext validation messages hold personal
@@ -238,6 +239,24 @@ MIGRATIONS: tuple[str, ...] = (
     -- found; NULL until then. Reconciliation re-reads the oldest first.
     ALTER TABLE orders ADD COLUMN read_at TEXT;
     """,
+    """
+    -- The periods in which the connector owned new orders, from a cutover to
+    -- when orders were turned off; `ended_at` is NULL while they are on.
+    -- When orders were turned off before this table was not recorded, so such
+    -- a period runs to the migration: nothing created while they were on is
+    -- left unowned.
+    CREATE TABLE order_periods (
+        id INTEGER PRIMARY KEY,
+        started_at TEXT NOT NULL,
+        ended_at TEXT
+    );
+    INSERT INTO order_periods (started_at, ended_at)
+        SELECT order_cutover_at,
+            CASE WHEN order_mode = 'on' THEN NULL
+                ELSE strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z' END
+        FROM settings WHERE order_cutover_at IS NOT NULL;
+    ALTER TABLE settings DROP COLUMN order_cutover_at;
+    """,
 )
 
 # Every table holding rows of one order, keyed by `order_id`.
@@ -353,29 +372,55 @@ class OrderMode(StrEnum):
     ON = "on"
 
 
+class OrderPeriod(NamedTuple):
+    """A period in which the connector owned new orders; `end` is None while
+    it lasts. It holds its start but not its end."""
+
+    start: datetime
+    end: datetime | None
+
+    def holds(self, moment: datetime) -> bool:
+        return self.start <= moment and (self.end is None or moment < self.end)
+
+
 @dataclass(frozen=True)
 class OrderSettings:
     mode: OrderMode
-    cutover_at: datetime | None
+    periods: tuple[OrderPeriod, ...]
     dry_run_started_at: datetime | None
 
     @property
-    def effective_cutover(self) -> datetime | None:
-        """The cutover order intake works from: a dry run's start in dry-run."""
+    def cutover_at(self) -> datetime | None:
+        """The latest cutover: the start of the latest period."""
+        return self.periods[-1].start if self.periods else None
+
+    @property
+    def intake_periods(self) -> tuple[OrderPeriod, ...]:
+        """The periods order intake works from: in dry-run, one from the dry
+        run's start; with orders off, none."""
         if self.mode is OrderMode.ON:
-            return self.cutover_at
-        if self.mode is OrderMode.DRY_RUN:
-            return self.dry_run_started_at
-        return None
+            return self.periods
+        if self.mode is OrderMode.DRY_RUN and self.dry_run_started_at is not None:
+            return (OrderPeriod(self.dry_run_started_at, None),)
+        return ()
 
 
 def order_settings(connection: sqlite3.Connection) -> OrderSettings:
-    mode, cutover_at, started_at = connection.execute(
-        "SELECT order_mode, order_cutover_at, order_dry_run_started_at FROM settings"
+    mode, started_at = connection.execute(
+        "SELECT order_mode, order_dry_run_started_at FROM settings"
     ).fetchone()
+    rows = connection.execute(
+        "SELECT started_at, ended_at FROM order_periods ORDER BY id"
+    )
     return OrderSettings(
         mode=OrderMode(mode),
-        cutover_at=None if cutover_at is None else parse_utc_timestamp(cutover_at),
+        periods=tuple(
+            OrderPeriod(
+                parse_utc_timestamp(start),
+                None if end is None else parse_utc_timestamp(end),
+            )
+            for start, end in rows
+        ),
         dry_run_started_at=(
             None if started_at is None else parse_utc_timestamp(started_at)
         ),
@@ -391,19 +436,22 @@ def set_order_mode(
     """Set the order mode; call inside the caller's transaction.
 
     Entering dry-run records its start unless an earlier dry run's is kept.
-    Turning orders on for the first time records the cutover, `cutover` or
-    else `now`, and deletes everything order intake wrote in dry-run, its
-    watermark included, so the poll starts again at the cutover. Turning them
-    on again keeps the cutover unless `cutover` gives a new one, as a
-    re-cutover after a rollback does; orders already read keep their
-    classification and the poll its watermark.
+    Turning orders on for the first time opens the first period at the
+    cutover, `cutover` or else `now`, and deletes everything order intake
+    wrote in dry-run, its watermark included, so the poll starts again at
+    the cutover. Turning them off closes the open period at `now`. Turning
+    them on again opens a new period at `cutover`, as a re-cutover after a
+    rollback does, or without one reopens the last period, as if orders had
+    never been off; orders already read keep their classification and the
+    poll its watermark.
 
     Raises ValueError for dry-run after the cutover, which would re-read
     orders the connector already owns, and for a `cutover` in the future,
-    earlier than the current one, given while orders are on, or given with
+    earlier than the latest one, given while orders are on, or given with
     another mode than on.
     """
     current = order_settings(connection)
+    latest = current.cutover_at
     stamp = utc_timestamp(now)
     if cutover is not None:
         if mode is not OrderMode.ON:
@@ -414,35 +462,47 @@ def set_order_mode(
             )
         if cutover > now:
             raise ValueError("the cutover time is in the future")
-        if current.cutover_at is not None and cutover < current.cutover_at:
+        if latest is not None and cutover < latest:
             raise ValueError(
                 "the cutover time is earlier than the current cutover at"
-                f" {current.cutover_at.isoformat()}"
+                f" {latest.isoformat()}"
             )
     if mode is OrderMode.DRY_RUN:
-        if current.cutover_at is not None:
+        if latest is not None:
             raise ValueError("order dry-run is not possible after the cutover")
         connection.execute(
             "UPDATE settings SET order_dry_run_started_at ="
             " coalesce(order_dry_run_started_at, ?)",
             (stamp,),
         )
-    if mode is OrderMode.ON and current.cutover_at is None:
+    if mode is OrderMode.ON and latest is None:
         for table in _ORDER_TABLES:
             connection.execute(
                 f"DELETE FROM {table} WHERE order_id IN"
                 " (SELECT order_id FROM orders WHERE dry_run = 1)"
             )
         connection.execute("DELETE FROM order_watermark")
+        connection.execute("UPDATE settings SET order_dry_run_started_at = NULL")
+        _open_period(connection, cutover or now)
+    elif mode is OrderMode.ON and current.mode is not OrderMode.ON:
+        if cutover is not None:
+            _open_period(connection, cutover)
+        else:
+            connection.execute(
+                "UPDATE order_periods SET ended_at = NULL"
+                " WHERE id = (SELECT max(id) FROM order_periods)"
+            )
+    elif mode is not OrderMode.ON and current.mode is OrderMode.ON:
         connection.execute(
-            "UPDATE settings SET order_cutover_at = ?, order_dry_run_started_at = NULL",
-            (utc_timestamp(cutover or now),),
-        )
-    elif cutover is not None:
-        connection.execute(
-            "UPDATE settings SET order_cutover_at = ?", (utc_timestamp(cutover),)
+            "UPDATE order_periods SET ended_at = ? WHERE ended_at IS NULL", (stamp,)
         )
     connection.execute("UPDATE settings SET order_mode = ?", (mode.value,))
+
+
+def _open_period(connection: sqlite3.Connection, start: datetime) -> None:
+    connection.execute(
+        "INSERT INTO order_periods (started_at) VALUES (?)", (utc_timestamp(start),)
+    )
 
 
 def utc_timestamp(moment: datetime) -> str:
