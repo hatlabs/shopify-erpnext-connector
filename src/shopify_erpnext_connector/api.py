@@ -927,6 +927,9 @@ class ApiServer:
         accept_order(
             connection, order, documents, self._clock(), self._operator(request)
         )
+        accepted = stored_order(connection, order.order_id)
+        # Orders are never deleted.
+        assert accepted is not None
         detail = acceptance_detail(documents)["documents"]
         self.audit_mutation(
             request,
@@ -936,7 +939,7 @@ class ApiServer:
         return self.json(
             HTTPStatus.OK,
             {
-                "order": _order_json(connection, order),
+                "order": _order_json(connection, accepted),
                 "documents": detail,
                 "problems": [
                     self.problem_json(p)

@@ -2419,6 +2419,32 @@ def test_order_shows_the_accepted_invoice_after_accepting(
     assert (shown["sales_order"], shown["sales_invoice"]) == ("SO-0001", "SI-0001-1")
 
 
+def test_order_accept_answers_with_the_accepted_sales_order(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+    (sales_order,) = documents.docs["Sales Order"]
+    sales_order["docstatus"] = 2
+    documents.docs["Sales Order"].append(
+        {
+            "name": "SO-0001-1",
+            "docstatus": 1,
+            "amended_from": "SO-0001",
+            "grand_total": 46.0,
+        }
+    )
+
+    response = accept_order(client)
+
+    assert response.status_code == 200
+    answered = response.json()["order"]
+    assert (answered["sales_order"], answered["sales_invoice"]) == (
+        "SO-0001-1",
+        "SI-0001-1",
+    )
+
+
 def test_order_accept_without_a_divergence_is_a_conflict(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:
