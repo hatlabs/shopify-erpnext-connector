@@ -2111,6 +2111,37 @@ def test_order_mode_on_passes_a_given_cutover(
     canned: tuple[Canned, str],
 ) -> None:
     state, url = canned
+    applied = "2026-11-12T10:00:00.000000Z"
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "order_mode": "on",
+            "changed": True,
+            "cutover_at": applied,
+            "dry_run_started_at": None,
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+    given = "2026-11-12T12:00:00+02:00"
+
+    code, out, err = run(capsys, "order-mode", "on", "--cutover", given)
+
+    assert code == 0, err
+    assert out.splitlines()[-1] == f"Cutover: {applied}"
+    assert state.posted == [("/order-mode", {"mode": "on", "cutover": given})]
+
+
+@pytest.mark.parametrize("output", [(), ("--json",)])
+def test_order_mode_on_fails_when_the_given_cutover_is_not_applied(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+    output: tuple[str, ...],
+) -> None:
+    """A connector older than the CLI ignores the cutover and records now."""
+    state, url = canned
     state.answer(
         200,
         {
@@ -2122,13 +2153,16 @@ def test_order_mode_on_passes_a_given_cutover(
         },
     )
     configure(monkeypatch, tmp_path, url)
-    given = "2026-11-12T12:00:00+02:00"
 
-    code, out, err = run(capsys, "order-mode", "on", "--cutover", given)
+    code, out, err = run(
+        capsys, "order-mode", "on", "--cutover", "2026-11-12T12:00:00+02:00", *output
+    )
 
-    assert code == 0, err
-    assert out.splitlines()[-1] == f"Cutover: {utc_timestamp(NOW)}"
-    assert state.posted == [("/order-mode", {"mode": "on", "cutover": given})]
+    assert code != 0
+    assert out == ""
+    assert "did not apply the given cutover" in err
+    assert utc_timestamp(NOW) in err
+    assert "older than this CLI" in err
 
 
 @pytest.mark.parametrize("orders_config", [make_orders_config()])

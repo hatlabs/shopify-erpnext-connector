@@ -17,6 +17,7 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import ClassVar, TypeVar
@@ -747,6 +748,30 @@ def _order_mode(values: Mapping[str, object]) -> JsonObject:
     return body if cutover is None else body | {"cutover": str(cutover)}
 
 
+def _check_cutover(values: Mapping[str, object], document: JsonObject) -> None:
+    """A connector older than the CLI ignores a given cutover and records the
+    moment the command ran: refuse to report that as success."""
+    given = values.get("cutover")
+    if given is None:
+        return
+    applied = _optional(document, "cutover_at", str)
+    moment = None if applied is None else _moment(applied)
+    if moment is None or moment != _moment(str(given)):
+        raise CliError(
+            f"the connector did not apply the given cutover {given}; it recorded"
+            f" {applied}. The connector may be older than this CLI"
+        )
+
+
+def _moment(value: str) -> datetime | None:
+    """`value` as an aware instant, or None if it is not one."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.utcoffset() is not None else None
+
+
 @dataclass(frozen=True)
 class _Read:
     """A read command: the API path, its parameters and the text rendering."""
@@ -770,9 +795,15 @@ class _Write:
     render: Callable[[JsonObject], str]
     body: Callable[[Mapping[str, object]], JsonObject]
     timeout: float = MUTATION_TIMEOUT_SECONDS
+    # Raises CliError when the answer shows the request was not carried out.
+    check: Callable[[Mapping[str, object], JsonObject], None] = lambda _v, _d: None
 
     def send(self, target: Target, values: Mapping[str, object]) -> JsonObject:
-        return request(target, self.path, body=self.body(values), timeout=self.timeout)
+        document = request(
+            target, self.path, body=self.body(values), timeout=self.timeout
+        )
+        self.check(values, document)
+        return document
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -947,7 +978,11 @@ def _parser() -> argparse.ArgumentParser:
         " when orders were on before); not in the future and not earlier"
         " than the current cutover",
     )
-    order_mode.set_defaults(call=_Write("/order-mode", _render_order_mode, _order_mode))
+    order_mode.set_defaults(
+        call=_Write(
+            "/order-mode", _render_order_mode, _order_mode, check=_check_cutover
+        )
+    )
     return parser
 
 
