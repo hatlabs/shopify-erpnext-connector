@@ -1112,6 +1112,24 @@ def test_a_change_made_while_orders_were_on_stays_manual_after_a_re_cutover(
     assert len(world.open_of(ProblemKind.PRE_CUTOVER_ORDER_EVENT)) == 1
 
 
+def test_a_change_made_while_orders_were_off_is_left_to_the_old_sync(
+    world: World,
+) -> None:
+    before = CUTOVER - timedelta(days=1)
+    world.shop.add(placed(1001, before, updated_at=CUTOVER + MINUTE))
+    world.poll(CUTOVER + 2 * MINUTE)
+    shipped = CUTOVER + 45 * MINUTE
+    world.shop.update(1001, shipped, fulfillments=[fulfillment(5, "SUCCESS", shipped)])
+    roll_back_and_re_cut(world, CUTOVER + 31 * MINUTE, CUTOVER + HOUR)
+
+    world.poll(CUTOVER + 71 * MINUTE)
+
+    assert dict(world.statuses("1001"))["gid://shopify/Fulfillment/5#SUCCESS"] is (
+        EventStatus.SKIPPED
+    )
+    assert world.open_of(ProblemKind.PRE_CUTOVER_ORDER_EVENT) == []
+
+
 def test_orders_are_owned_by_when_they_were_created_not_when_read(
     world: World,
 ) -> None:
