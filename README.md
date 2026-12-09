@@ -67,7 +67,7 @@ create_custom_fields({
 frappe.db.commit()
 ```
 
-`update=False` leaves a field the site already has as it is; the start-up checks report one that lacks a property the connector needs. Marking `connector_key` unique fails while two documents share a value.
+`update=False` leaves a field the site already has as it is. The start-up checks report a field that is missing or unreadable and a `connector_key` that is not unique, not No Copy or above permission level 0; check the other properties of a field the site already had yourself. Marking `connector_key` unique fails while two documents share a value.
 
 Order booking also needs the records the `[orders]` section names: the company, cost center, customer group, default customer, the shipping and adjustment items as non-stock items, a naming series for each document type, and the accounts. The table under [Orders](#orders) lists them; the start-up checks below it test each but the naming series.
 
@@ -86,7 +86,7 @@ The connector uses the Admin API of a Shopify app installed on the store, with t
 
 The connector checks at start for `read_locations`, and with `[orders]` for `read_orders` and `read_customers`; a missing `read_products`, `read_inventory` or `read_orders` without `[orders]` shows up as a failed pass, and a missing `write_inventory` as a failed push.
 
-With `[orders]` the app also needs access to protected customer data: the customer's name, email and address. A custom app made in the store's own Shopify organization has it without a request; other apps request it from Shopify for the app. The start-up check on the newest order confirms the access.
+With `[orders]` the app also needs access to protected customer data: the customer's name, email and address. A custom app made in the store's own Shopify organization has it without a request; other apps request it from Shopify for the app. The start-up check reads the newest order to confirm the access; a shop with no orders yet passes it untested.
 
 ### Orders
 
