@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from http import HTTPStatus
 
 import httpx
@@ -7,8 +8,10 @@ from custom_field_site import ALL_FIELDS, DUPLICATE_BODY, FakeSite, stored_row
 from helpers import ERPNEXT_URL, make_config
 
 from shopify_erpnext_connector.custom_fields import (
+    COLUMN_NOTE,
     CUSTOM_FIELDS,
     FIELD_DEFINITIONS,
+    UNKNOWN_NOTE,
     FieldOutcome,
     FieldStatus,
     create_fields,
@@ -91,6 +94,57 @@ def test_a_site_with_every_field_gets_nothing_new() -> None:
         for doctype, field in ALL_FIELDS
     ]
     assert site.inserts == []
+    assert [
+        (read.url.path.removeprefix("/api/resource/"), read.url.params["fields"])
+        for read in site.reads
+    ] == [(doctype, json.dumps([field])) for doctype, field in ALL_FIELDS]
+
+
+def test_an_existing_field_whose_column_cannot_be_read_is_unknown() -> None:
+    field = ("Customer", CONNECTOR_KEY_FIELD)
+    site = FakeSite(
+        [stored_row(doctype, name) for doctype, name in ALL_FIELDS],
+        without_column=frozenset({field}),
+    )
+
+    outcomes = run(site)
+
+    assert (
+        FieldOutcome(*field, FieldStatus.UNKNOWN, ("Unknown column", COLUMN_NOTE))
+        in outcomes
+    )
+    assert site.inserts == []
+
+
+def test_an_existing_field_on_a_doctype_the_key_cannot_read_still_exists() -> None:
+    site = FakeSite(
+        [
+            stored_row(doctype, field, permlevel=int(doctype == "Sales Order"))
+            for doctype, field in ALL_FIELDS
+        ]
+    )
+
+    def refuse_sales_orders(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/resource/Sales Order":
+            return httpx.Response(HTTPStatus.FORBIDDEN, json={})
+        return site(request)
+
+    http = httpx.Client(
+        base_url=ERPNEXT_URL, transport=httpx.MockTransport(refuse_sales_orders)
+    )
+    erpnext = ErpNextClient.from_config(make_config(), http, sleep=lambda _: None)
+
+    outcomes = create_fields(erpnext)
+
+    assert outcomes == [
+        FieldOutcome(
+            doctype,
+            field,
+            FieldStatus.EXISTS,
+            ("permlevel is 1, not 0",) if doctype == "Sales Order" else (),
+        )
+        for doctype, field in ALL_FIELDS
+    ]
 
 
 def test_an_existing_field_that_differs_is_left_and_its_differences_named() -> None:
@@ -150,14 +204,142 @@ def test_a_refused_create_is_reported_and_the_rest_still_tried(
 
 
 def test_a_refusal_without_frappe_messages_names_the_status() -> None:
-    refusal = httpx.Response(HTTPStatus.INTERNAL_SERVER_ERROR, text="Bad Gateway")
+    refusal = httpx.Response(HTTPStatus.EXPECTATION_FAILED, text="Bad Request")
     site = FakeSite(refuse={("Address", CONNECTOR_KEY_FIELD): refusal})
 
     outcomes = run(site)
 
     (failed,) = [o for o in outcomes if o.status is FieldStatus.FAILED]
     assert failed.doctype == "Address"
-    assert failed.notes == ("POST erpnext.example.com /api/resource/Custom Field 500",)
+    assert failed.notes == ("POST erpnext.example.com /api/resource/Custom Field 417",)
+
+
+def timeout() -> httpx.TransportError:
+    return httpx.ReadTimeout("timed out")
+
+
+def server_error() -> httpx.Response:
+    return httpx.Response(HTTPStatus.BAD_GATEWAY, text="Bad Gateway")
+
+
+@pytest.mark.parametrize("failure", [timeout, server_error])
+def test_a_create_that_committed_before_failing_is_reported_created(
+    failure: Callable[[], httpx.Response | httpx.TransportError],
+) -> None:
+    field = ("Customer", CONNECTOR_KEY_FIELD)
+    site = FakeSite(refuse={field: failure()}, commit_refused=frozenset({field}))
+
+    outcomes = run(site)
+
+    assert FieldOutcome(*field, FieldStatus.CREATED) in outcomes
+    assert len(site.inserts) == len(ALL_FIELDS)
+    (read,) = site.reads
+    assert read.url.path == "/api/resource/Customer"
+    assert json.loads(read.url.params["fields"]) == [CONNECTOR_KEY_FIELD]
+    assert read.url.params["limit_page_length"] == "1"
+
+
+@pytest.mark.parametrize("failure", [timeout, server_error])
+def test_a_create_that_committed_its_row_but_not_its_column_is_unknown(
+    failure: Callable[[], httpx.Response | httpx.TransportError],
+) -> None:
+    field = ("Customer", CONNECTOR_KEY_FIELD)
+    site = FakeSite(
+        refuse={field: failure()},
+        commit_refused=frozenset({field}),
+        without_column=frozenset({field}),
+    )
+
+    outcomes = run(site)
+
+    (unknown,) = [o for o in outcomes if o.status is FieldStatus.UNKNOWN]
+    assert (unknown.doctype, unknown.fieldname) == field
+    assert unknown.notes[-2:] == ("Unknown column", UNKNOWN_NOTE)
+
+
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        (
+            timeout,
+            "POST erpnext.example.com /api/resource/Custom Field failed: ReadTimeout",
+        ),
+        (server_error, "POST erpnext.example.com /api/resource/Custom Field 502"),
+    ],
+)
+def test_a_create_that_did_not_commit_before_failing_has_an_unknown_outcome(
+    failure: Callable[[], httpx.Response | httpx.TransportError], error: str
+) -> None:
+    field = ("Customer", CONNECTOR_KEY_FIELD)
+    site = FakeSite(refuse={field: failure()})
+
+    outcomes = run(site)
+
+    assert FieldOutcome(*field, FieldStatus.UNKNOWN, (error, UNKNOWN_NOTE)) in outcomes
+    assert len(site.inserts) == len(ALL_FIELDS)
+    assert len(site.lists) == 2
+
+
+def test_an_unknown_create_keeps_frappes_messages() -> None:
+    field = ("Customer", CONNECTOR_KEY_FIELD)
+    body = {"_server_messages": json.dumps([json.dumps({"message": "Lock timeout"})])}
+    site = FakeSite(
+        refuse={field: httpx.Response(HTTPStatus.INTERNAL_SERVER_ERROR, json=body)}
+    )
+
+    outcomes = run(site)
+
+    assert (
+        FieldOutcome(*field, FieldStatus.UNKNOWN, ("Lock timeout", UNKNOWN_NOTE))
+        in outcomes
+    )
+
+
+def test_a_failed_lookup_after_an_unknown_create_leaves_it_unknown() -> None:
+    field = ("Customer", CONNECTOR_KEY_FIELD)
+    site = FakeSite(refuse={field: timeout()}, commit_refused=frozenset({field}))
+
+    def only_the_first_lookup_answers(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and site.lists:
+            return httpx.Response(HTTPStatus.SERVICE_UNAVAILABLE, text="down")
+        return site(request)
+
+    http = httpx.Client(
+        base_url=ERPNEXT_URL,
+        transport=httpx.MockTransport(only_the_first_lookup_answers),
+    )
+    erpnext = ErpNextClient.from_config(make_config(), http, sleep=lambda _: None)
+
+    outcomes = create_fields(erpnext)
+
+    (unknown,) = [o for o in outcomes if o.status is FieldStatus.UNKNOWN]
+    assert (unknown.doctype, unknown.fieldname) == field
+    assert unknown.notes == (
+        "POST erpnext.example.com /api/resource/Custom Field failed: ReadTimeout",
+        "GET erpnext.example.com /api/resource/Custom Field 503",
+        UNKNOWN_NOTE,
+    )
+
+
+def test_a_refused_column_read_after_an_unknown_create_leaves_it_unknown() -> None:
+    field = ("Sales Order", CONNECTOR_KEY_FIELD)
+    site = FakeSite(refuse={field: timeout()}, commit_refused=frozenset({field}))
+
+    def refuse_sales_orders(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/resource/Sales Order":
+            return httpx.Response(HTTPStatus.FORBIDDEN, json={})
+        return site(request)
+
+    http = httpx.Client(
+        base_url=ERPNEXT_URL, transport=httpx.MockTransport(refuse_sales_orders)
+    )
+    erpnext = ErpNextClient.from_config(make_config(), http, sleep=lambda _: None)
+
+    outcomes = create_fields(erpnext)
+
+    (unknown,) = [o for o in outcomes if o.status is FieldStatus.UNKNOWN]
+    assert (unknown.doctype, unknown.fieldname) == field
+    assert unknown.notes[-1] == UNKNOWN_NOTE
 
 
 def test_a_refused_lookup_creates_nothing() -> None:

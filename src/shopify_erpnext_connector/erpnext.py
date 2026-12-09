@@ -359,7 +359,7 @@ class ErpNextClient:
                 return found
             raise
         except ErpNextError as error:
-            if not _ambiguous(error):
+            if not may_have_committed(error):
                 raise
             found = self._lookup_after_failure(doctype, key, action)
             if found is not None and done(found):
@@ -495,7 +495,7 @@ def _live(rows: Sequence[Document], doctype: str) -> Document | None:
     return live[0] if live else None
 
 
-def _ambiguous(error: ErpNextError) -> bool:
+def may_have_committed(error: ErpNextError) -> bool:
     """Whether a failed write may have committed: ERPNext can commit and then
     answer 5xx, and a lost or timed-out answer says nothing either way."""
     if isinstance(error, ErpNextTransportError):

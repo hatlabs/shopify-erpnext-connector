@@ -1047,7 +1047,8 @@ def _parser() -> argparse.ArgumentParser:
         " connector. Fields that exist are left as they are and reported, with"
         " any property that differs from the connector's definition. If ERPNext"
         " restricts the administrator to certain IP addresses, run it from one"
-        " of them. Exits non-zero if any field could not be created.",
+        " of them. Exits non-zero if any field could not be created or its"
+        " create has an unknown outcome.",
     )
     fields.add_argument(
         "--erpnext-url",
@@ -1130,9 +1131,19 @@ def _create_fields(values: Mapping[str, object]) -> int:
     for outcome in outcomes:
         print(_field_line(outcome))
     failed = sum(outcome.status is FieldStatus.FAILED for outcome in outcomes)
+    unknown = sum(outcome.status is FieldStatus.UNKNOWN for outcome in outcomes)
+    problems: list[str] = []
     if failed:
         noun = "field" if failed == 1 else "fields"
-        return _fail(f"{failed} {noun} could not be created")
+        problems.append(f"{failed} {noun} could not be created")
+    if unknown:
+        noun = "field has" if unknown == 1 else "fields have"
+        problems.append(
+            f"{unknown} {noun} an unknown outcome,"
+            f" run {CREATE_FIELDS_COMMAND} again to check"
+        )
+    if problems:
+        return _fail("; ".join(problems))
     return os.EX_OK
 
 

@@ -170,6 +170,66 @@ def test_a_refused_create_fails_the_run_after_trying_the_rest(
     assert "1 field could not be created" in err
 
 
+def test_an_unknown_create_is_told_apart_from_a_refused_one(
+    erpnext: Served,
+    key_files: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    refusal = httpx.Response(HTTPStatus.EXPECTATION_FAILED, json=DUPLICATE_BODY)
+    lost = httpx.Response(HTTPStatus.SERVICE_UNAVAILABLE, text="unavailable")
+    erpnext.site = FakeSite(
+        refuse={
+            ("Customer", CONNECTOR_KEY_FIELD): refusal,
+            ("Address", CONNECTOR_KEY_FIELD): lost,
+            ("Sales Order", CONNECTOR_KEY_FIELD): lost,
+        }
+    )
+
+    code, lines, err = create(capsys, erpnext.url, key_files)
+
+    assert code == cli.EXIT_FAILURE
+    assert (
+        f"Address {CONNECTOR_KEY_FIELD}: unknown: POST 127.0.0.1"
+        " /api/resource/Custom Field 503; it may have been created; run"
+        " create-fields again to check"
+    ) in lines
+    assert (
+        "1 field could not be created; 2 fields have an unknown outcome, run"
+        " create-fields again to check"
+    ) in err
+
+
+def test_an_unknown_create_alone_fails_the_run(
+    erpnext: Served,
+    key_files: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lost = httpx.Response(HTTPStatus.SERVICE_UNAVAILABLE, text="unavailable")
+    erpnext.site = FakeSite(refuse={("Address", CONNECTOR_KEY_FIELD): lost})
+
+    code, _lines, err = create(capsys, erpnext.url, key_files)
+
+    assert code == cli.EXIT_FAILURE
+    assert "could not be created" not in err
+    assert "1 field has an unknown outcome, run create-fields again to check" in err
+
+
+def test_a_create_that_committed_before_a_5xx_is_reported_created(
+    erpnext: Served,
+    key_files: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    field = ("Address", CONNECTOR_KEY_FIELD)
+    lost = httpx.Response(HTTPStatus.BAD_GATEWAY, text="Bad Gateway")
+    erpnext.site = FakeSite(refuse={field: lost}, commit_refused=frozenset({field}))
+
+    code, lines, err = create(capsys, erpnext.url, key_files)
+
+    assert code == os.EX_OK
+    assert f"Address {CONNECTOR_KEY_FIELD}: created" in lines
+    assert err == ""
+
+
 def test_a_refused_lookup_is_reported_and_nothing_created(
     erpnext: Served,
     key_files: tuple[Path, Path],
