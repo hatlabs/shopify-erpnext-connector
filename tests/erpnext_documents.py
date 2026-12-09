@@ -16,7 +16,12 @@ from urllib.parse import unquote
 
 import httpx
 
-from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD, Document
+from shopify_erpnext_connector.config import Config
+from shopify_erpnext_connector.erpnext import (
+    CONNECTOR_KEY_FIELD,
+    Document,
+    ErpNextClient,
+)
 
 TIME_ZONE = "Europe/Helsinki"
 _PREFIXES = {
@@ -34,6 +39,14 @@ _CANCELLED = 2
 _VALIDATION_BODY = {"exc_type": "ValidationError", "_server_messages": "[]"}
 # How Frappe answers a stock ledger that would go negative (read from code).
 _SHORTFALL_BODY = {"exc_type": "NegativeStockError", "_server_messages": "[]"}
+
+
+def fake_erpnext(config: Config, documents: "FakeDocuments") -> ErpNextClient:
+    """A client of `documents`, retrying without sleeping."""
+    http = httpx.Client(
+        base_url=config.erpnext_url, transport=httpx.MockTransport(documents)
+    )
+    return ErpNextClient(config, http, sleep=lambda _: None)
 
 
 @dataclass

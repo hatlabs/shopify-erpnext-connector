@@ -14,6 +14,7 @@ from shopify_erpnext_connector import service
 from shopify_erpnext_connector import shopify as shopify_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
 from shopify_erpnext_connector.config import DEFAULT_API_PORT, Config, load_config
+from shopify_erpnext_connector.erpnext import ErpNextClient
 from shopify_erpnext_connector.order_checks import CONNECTOR_KEY_FIELD
 from shopify_erpnext_connector.service import install_stop_handlers, serve
 from shopify_erpnext_connector.store import dry_run, open_store
@@ -220,8 +221,10 @@ def test_unusable_location_refuses_to_start_before_the_api_and_worker(
     monkeypatch.setattr(Worker, "run", lambda self, stop: runs.append(self))
     servers: list[ApiServer] = []
 
-    def recording_server(config: Config, worker: Worker) -> ApiServer:
-        server = ApiServer(config, worker)
+    def recording_server(
+        config: Config, worker: Worker, erpnext: ErpNextClient
+    ) -> ApiServer:
+        server = ApiServer(config, worker, erpnext)
         servers.append(server)
         return server
 

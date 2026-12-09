@@ -109,7 +109,7 @@ def serve(
                     return os.EX_UNAVAILABLE
             worker = Worker(config, connection, shopify, erpnext)
             try:
-                api = ApiServer(config, worker)
+                api = ApiServer(config, worker, erpnext)
             except OSError as error:
                 print(
                     f"cannot serve the API on port {config.api.port}: {error}",

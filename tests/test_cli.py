@@ -14,6 +14,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from erpnext_documents import FakeDocuments, fake_erpnext
 from helpers import FakeWorker, make_config, make_orders_config
 from order_ledger import (
     LATER_PAYMENT,
@@ -179,8 +180,16 @@ def worker() -> FakeWorker:
 
 
 @pytest.fixture
+def documents() -> FakeDocuments:
+    return FakeDocuments()
+
+
+@pytest.fixture
 def api(
-    store_path: Path, orders_config: OrdersConfig | None, worker: FakeWorker
+    store_path: Path,
+    orders_config: OrdersConfig | None,
+    worker: FakeWorker,
+    documents: FakeDocuments,
 ) -> Iterator[ApiServer]:
     config = make_config()
     config = replace(
@@ -192,7 +201,7 @@ def api(
             config.secrets, operator_tokens={"alice": Secret(OPERATOR_TOKEN)}
         ),
     )
-    server = ApiServer(config, worker)
+    server = ApiServer(config, worker, fake_erpnext(config, documents))
     server.start()
     yield server
     server.close()
@@ -803,6 +812,7 @@ def test_the_command_in_a_production_email_asks_production(
             ),
         ),
         FakeWorker(),
+        fake_erpnext(config, FakeDocuments()),
     )
     production.start()
     try:

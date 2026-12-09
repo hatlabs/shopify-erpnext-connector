@@ -24,6 +24,8 @@ made while ERPNext or Shopify is slow.
 `pass`: "completed", "ended early" (it did not do the work asked; the log
 says why) or "not finished". A pass not finished in time still answers 200:
 the request stands and the worker runs it.
+`order/accept` reads ERPNext itself, through the worker's client: under the
+writer lock no pass uses it.
 
 Request logs go through `logging` and never include headers, so a token is
 never logged.
@@ -61,6 +63,7 @@ from shopify_erpnext_connector.decisions import (
     comparison_report,
     load_dated_decision,
 )
+from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import (
     Classification,
     EventStatus,
@@ -71,6 +74,7 @@ from shopify_erpnext_connector.intake import (
 )
 from shopify_erpnext_connector.order_actions import (
     LedgerEvent,
+    accept_order,
     find_order,
     ledger,
     order_documents,
@@ -95,6 +99,7 @@ from shopify_erpnext_connector.problems import (
     problem_key,
 )
 from shopify_erpnext_connector.push import recent_pushes, unpushed_since
+from shopify_erpnext_connector.reconcile import AcceptRefused, acceptance_detail
 from shopify_erpnext_connector.retry import READ_TIMEOUT_SECONDS
 from shopify_erpnext_connector.store import (
     OrderMode,
@@ -145,6 +150,7 @@ PUSH_ACTION = "push"
 RERUN_ACTION = "rerun"
 ORDER_RERUN_ACTION = "order-rerun"
 ORDER_SKIP_ACTION = "order-skip"
+ORDER_ACCEPT_ACTION = "order-accept"
 ORDER_MODE_ACTION = "order-mode"
 
 _BEARER_SCHEME = "bearer"
@@ -274,6 +280,7 @@ class ApiServer:
         self,
         config: Config,
         worker: WorkerState,
+        erpnext: ErpNextClient,
         *,
         clock: Callable[[], datetime] = _utc_now,
         request_timeout: float = REQUEST_TIMEOUT_SECONDS,
@@ -285,6 +292,7 @@ class ApiServer:
         self.pass_wait_timeout = pass_wait_timeout
         self._config = config
         self._worker = worker
+        self._erpnext = erpnext
         self._clock = clock
         self._started_at = clock()
         self._http = ThreadingHTTPServer(("", config.api.port), partial(_Handler, self))
@@ -843,6 +851,67 @@ class ApiServer:
             },
         )
 
+    def order_accept(self, request: _Request) -> _Response:
+        order = self._body_order(request)
+        if isinstance(order, _Response):
+            return order
+        connection = request.connection
+        if self._config.orders is None:
+            return self.error(
+                HTTPStatus.CONFLICT,
+                "the configuration has no [orders] section;"
+                " reconciliation does not check orders",
+            )
+        mode = order_settings(connection).mode
+        if mode is not OrderMode.ON:
+            return self.error(
+                HTTPStatus.CONFLICT,
+                f"orders are {mode}; reconciliation checks documents only with"
+                " orders on",
+            )
+        order_id = order.order_id
+        problem = get_problem(connection, ProblemKind.ORDER_DIVERGED, order_id)
+        if problem is None or problem.resolved_at is not None:
+            return self.error(
+                HTTPStatus.CONFLICT,
+                f"order {order.name} has no open problem of its documents having"
+                " diverged in ERPNext; nothing to accept",
+            )
+        try:
+            accepted = accept_order(
+                connection,
+                self._erpnext,
+                order,
+                self._clock(),
+                self._operator(request),
+            )
+        except AcceptRefused as error:
+            return self.error(
+                HTTPStatus.CONFLICT, f"cannot accept order {order.name}: {error}"
+            )
+        except ErpNextError as error:
+            return self.error(
+                HTTPStatus.BAD_GATEWAY,
+                f"cannot read order {order.name}'s documents from ERPNext: {error}",
+            )
+        documents = acceptance_detail(accepted)["documents"]
+        self.audit_mutation(
+            request,
+            ORDER_ACCEPT_ACTION,
+            {"order_id": order_id, "documents": documents},
+        )
+        return self.json(
+            HTTPStatus.OK,
+            {
+                "order": _order_json(connection, order),
+                "documents": documents,
+                "problems": [
+                    self.problem_json(p)
+                    for p in self._open_order_problems(connection, order_id)
+                ],
+            },
+        )
+
     def change_order_mode(self, request: _Request) -> _Response:
         value = request.body.get("mode")
         modes = {str(mode): mode for mode in OrderMode}
@@ -1048,6 +1117,7 @@ _ROUTES: Mapping[str, _Route | _WaitingRoute] = {
     "/order-report": _Route("GET", _Access.OPERATOR, ApiServer.order_report),
     "/order/rerun": _WaitingRoute("POST", _Access.OPERATOR, ApiServer.order_rerun),
     "/order/skip": _Route("POST", _Access.OPERATOR, ApiServer.order_skip),
+    "/order/accept": _Route("POST", _Access.OPERATOR, ApiServer.order_accept),
     "/order-mode": _Route("POST", _Access.OPERATOR, ApiServer.change_order_mode),
 }
 

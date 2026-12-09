@@ -1869,7 +1869,15 @@ def api_server(world: World) -> ApiServer:
             world.config.secrets, operator_tokens={"alice": Secret(OPERATOR_TOKEN)}
         ),
     )
-    return ApiServer(config, world.worker, pass_wait_timeout=WAIT_SECONDS)
+    erp_http = httpx.Client(
+        base_url=ERPNEXT_URL, transport=httpx.MockTransport(world.erpnext)
+    )
+    return ApiServer(
+        config,
+        world.worker,
+        ErpNextClient(config, erp_http, sleep=lambda _: None),
+        pass_wait_timeout=WAIT_SECONDS,
+    )
 
 
 def post(
