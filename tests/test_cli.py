@@ -22,6 +22,7 @@ from order_ledger import (
     ORDER_NAME,
     PAYMENT,
     PLACEMENT,
+    add_amended_invoice,
     add_event,
     add_order,
     add_placement,
@@ -1309,6 +1310,7 @@ def test_a_mutation_posts_its_body_with_the_token_and_environment(
         ["rerun", f"unbound_sku:{VARIANT}"],
         ["order-rerun", ORDER_ID],
         ["order-skip", ORDER_ID, PAYMENT, "--reason", "Paid by hand"],
+        ["order-accept", ORDER_ID],
         ["order-mode", "on"],
     ],
 )
@@ -2067,6 +2069,79 @@ def test_order_skip_posts_the_order_event_and_reason(
     assert state.posted == [
         ("/order/skip", {"order": ORDER_NAME, "event": PAYMENT, "reason": "Gift"})
     ]
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_order_accept_shows_what_was_accepted_per_document(
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    orders_on(store)
+    add_amended_invoice(store, documents)
+
+    code, out, err = run(capsys, "order-accept", ORDER_NAME)
+
+    assert code == 0, err
+    assert out.splitlines() == [
+        "Environment: staging",
+        f"Order: {ORDER_NAME} ({ORDER_ID})",
+        "Accepted as they stand in ERPNext:",
+        "  Sales Order SO-0001: SO-0001 (grand_total 46.00)",
+        "  Sales Invoice SI-0001: SI-0001-1 (grand_total 50.00)",
+        "The order's documents now match; its divergence is closed.",
+        "Open problems: none",
+    ]
+    assert audit_rows(store) == [("alice", "order-accept")]
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_order_accept_without_a_divergence_is_reported(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    orders_on(store)
+    add_order(store)
+
+    code, out, err = run(capsys, "order-accept", ORDER_ID)
+
+    assert code == cli.EXIT_FAILURE
+    assert out == ""
+    assert "409" in err
+    assert "nothing to accept" in err
+
+
+def test_order_accept_names_a_document_none_stands_for(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "order": {"order_id": ORDER_ID, "name": ORDER_NAME},
+            "documents": [
+                {
+                    "doctype": "Delivery Note",
+                    "booked": "DN-0001",
+                    "accepted": None,
+                    "totals": {},
+                }
+            ],
+            "problems": [],
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "order-accept", ORDER_NAME)
+
+    assert code == 0, err
+    assert "  Delivery Note DN-0001: none" in out.splitlines()
+    assert state.posted == [("/order/accept", {"order": ORDER_NAME})]
 
 
 @pytest.mark.parametrize("orders_config", [make_orders_config()])

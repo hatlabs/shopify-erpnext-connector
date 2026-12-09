@@ -15,12 +15,14 @@ import pytest
 from erpnext_documents import FakeDocuments, fake_erpnext
 from helpers import FakeWorker, PassRequest, make_config, make_orders_config
 from order_ledger import (
+    BOOKED_TOTALS,
     LATER_PAYMENT,
     ORDER_ID,
     ORDER_NAME,
     OTHER_ORDER_ID,
     PAYMENT,
     PLACEMENT,
+    add_amended_invoice,
     add_event,
     add_order,
     add_placement,
@@ -39,7 +41,6 @@ from shopify_erpnext_connector.api import (
     audit,
 )
 from shopify_erpnext_connector.bindings import load_accepted
-from shopify_erpnext_connector.booking import document_key
 from shopify_erpnext_connector.config import (
     ApiConfig,
     Environment,
@@ -47,7 +48,6 @@ from shopify_erpnext_connector.config import (
     Secret,
 )
 from shopify_erpnext_connector.decisions import Decision, save_decisions
-from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD
 from shopify_erpnext_connector.intake import (
     ORDER_GID_PREFIX,
     EventStatus,
@@ -2339,48 +2339,8 @@ def test_order_skip_needs_an_event(
     assert "event" in response.json()["error"]
 
 
-BOOKED_TOTALS = {"grand_total": "46.00"}
-
-
 def amended_invoice(store: sqlite3.Connection, documents: FakeDocuments) -> None:
-    """Order #1001 booked as SO-0001 and SI-0001; its invoice since cancelled
-    and amended as SI-0001-1 with another total, its divergence open."""
-    add_order(store, sales_order="SO-0001", sales_invoice="SI-0001")
-    add_placement(store)
-    append_record(
-        store,
-        ORDER_ID,
-        LEDGER_TIME,
-        "booked",
-        {
-            "event": PLACEMENT,
-            "sales order": "SO-0001",
-            "sales invoice": "SI-0001",
-            "totals": BOOKED_TOTALS,
-        },
-    )
-
-    def booked(doctype: str, name: str, docstatus: int) -> dict[str, object]:
-        return {
-            "name": name,
-            "docstatus": docstatus,
-            CONNECTOR_KEY_FIELD: document_key(PLACEMENT, doctype),
-            "grand_total": 46.0,
-        }
-
-    documents.docs = {
-        "Sales Order": [booked("Sales Order", "SO-0001", 1)],
-        "Sales Invoice": [
-            booked("Sales Invoice", "SI-0001", 2),
-            {
-                "name": "SI-0001-1",
-                "docstatus": 1,
-                "amended_from": "SI-0001",
-                "grand_total": 50.0,
-            },
-        ],
-    }
-    open_problem(store, ProblemKind.ORDER_DIVERGED, now=NOW)
+    add_amended_invoice(store, documents, now=NOW)
 
 
 def accept_order(

@@ -727,6 +727,29 @@ def _render_order_skip(document: JsonObject) -> str:
     )
 
 
+def _accepted_line(accepted: JsonObject) -> str:
+    booked = f"{accepted.get('doctype')} {accepted.get('booked')}"
+    name = accepted.get("accepted")
+    if name is None:
+        return f"{booked}: none"
+    totals = ", ".join(f"{k} {v}" for k, v in _object(accepted, "totals").items())
+    return f"{booked}: {name}" + (f" ({totals})" if totals else "")
+
+
+def _render_order_accept(document: JsonObject) -> str:
+    accepted = [_accepted_line(d) for d in _objects(document, "documents")]
+    problems = _objects(document, "problems")
+    return "\n".join(
+        [
+            _environment_line(document),
+            _order_line(document),
+            *_section("Accepted as they stand in ERPNext", accepted),
+            "The order's documents now match; its divergence is closed.",
+            *_section("Open problems", [_open_problem_line(p) for p in problems]),
+        ]
+    )
+
+
 def _render_order_mode(document: JsonObject) -> str:
     mode = _field(document, "order_mode", str)
     if not _field(document, "changed", bool):
@@ -963,6 +986,18 @@ def _parser() -> argparse.ArgumentParser:
                 "event": str(v["event"]),
                 "reason": str(v["reason"]),
             },
+        )
+    )
+    order_accept = commands.add_parser(
+        "order-accept",
+        parents=[common],
+        help="accept an order's documents as corrected in ERPNext, closing"
+        " its divergence",
+    )
+    order_accept.add_argument("order", help=_ORDER_HELP)
+    order_accept.set_defaults(
+        call=_Write(
+            "/order/accept", _render_order_accept, lambda v: {"order": str(v["order"])}
         )
     )
     order_mode = commands.add_parser(
