@@ -338,7 +338,8 @@ def standing_documents(
     accepted before as gone stays gone.
 
     Raises AcceptRefused when more than one live document could stand for
-    one, and ErpNextError when ERPNext cannot be read.
+    one, or none stands for a Sales Order or Sales Invoice; and ErpNextError
+    when ERPNext cannot be read.
     """
     return [_standing(erpnext, doc) for doc in _booked(connection, order)]
 
@@ -359,19 +360,12 @@ def acceptance_detail(documents: Sequence[StandingDocument]) -> dict[str, object
 
 
 def _standing(erpnext: ErpNextClient, doc: _Booked) -> StandingDocument:
-    if doc.name is None:
-        return StandingDocument(doc.doctype, doc.booked, None, {})
-    label = f"{doc.doctype} {doc.name}"
-    fields = ["name", "docstatus", *sorted(doc.totals)]
-    if doc.key is None:
-        rows = _rows(erpnext, doc.doctype, fields, "name", [doc.name])
-    else:
-        rows = _rows(erpnext, doc.doctype, fields, CONNECTOR_KEY_FIELD, [doc.key])
-    found = _one_live(rows, label)
+    label = f"{doc.doctype} {doc.booked if doc.name is None else doc.name}"
+    found = None if doc.name is None else _live_for(erpnext, doc, doc.name, label)
     if found is None:
-        cancelled = [str(row.get("name")) for row in rows]
-        found = _amendment(erpnext, doc.doctype, fields, [doc.name, *cancelled], label)
-    if found is None:
+        # Later bookings pay and deliver against the Sales Order and Invoice.
+        if doc.doctype in _SELLING:
+            raise AcceptRefused(f"{label}: no live document stands for it")
         return StandingDocument(doc.doctype, doc.booked, None, {})
     totals: dict[str, Decimal] = {}
     for field in doc.totals:
@@ -380,6 +374,23 @@ def _standing(erpnext: ErpNextClient, doc: _Booked) -> StandingDocument:
             raise AcceptRefused(f"{label}: ERPNext's {field} is no number")
         totals[field] = amount
     return StandingDocument(doc.doctype, doc.booked, str(found.get("name")), totals)
+
+
+def _live_for(
+    erpnext: ErpNextClient, doc: _Booked, name: str, label: str
+) -> Document | None:
+    """The one live document standing for `doc`, compared as `name`: by its
+    key or name, else through its amendments; None if there is none."""
+    fields = ["name", "docstatus", *sorted(doc.totals)]
+    if doc.key is None:
+        rows = _rows(erpnext, doc.doctype, fields, "name", [name])
+    else:
+        rows = _rows(erpnext, doc.doctype, fields, CONNECTOR_KEY_FIELD, [doc.key])
+    found = _one_live(rows, label)
+    if found is not None:
+        return found
+    cancelled = [str(row.get("name")) for row in rows]
+    return _amendment(erpnext, doc.doctype, fields, [name, *cancelled], label)
 
 
 def _amendment(

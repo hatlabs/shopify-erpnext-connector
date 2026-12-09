@@ -717,6 +717,29 @@ def test_accepting_a_draft_amendment_is_refused_and_writes_nothing(
     assert diverged(world) is not None
 
 
+@pytest.mark.parametrize(
+    ("doctype", "name"), [("Sales Order", "SO-0001"), ("Sales Invoice", "SI-0001")]
+)
+@pytest.mark.parametrize("deleted", [False, True])
+def test_accepting_a_sales_document_none_stands_for_is_refused(
+    world: World, doctype: str, name: str, deleted: bool
+) -> None:
+    booked_order(world)
+    if deleted:
+        world.erpnext.docs[doctype].clear()
+    else:
+        world.erpnext.cancel(doctype, name)
+    reconcile(world)
+
+    with pytest.raises(
+        AcceptRefused, match=f"{doctype} {name}: no live document stands for it"
+    ):
+        accept(world)
+
+    assert acceptances(world) == []
+    assert diverged(world) is not None
+
+
 def test_accepting_two_live_documents_with_the_key_is_refused(world: World) -> None:
     booked_order(world)
     invoice = world.erpnext.doc("Sales Invoice", "SI-0001")
