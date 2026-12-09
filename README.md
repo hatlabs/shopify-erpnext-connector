@@ -82,7 +82,7 @@ The connector uses the Admin API of a Shopify app installed on the store, with t
 | `read_locations` | the start-up check of `[shopify] location_id` |
 | `read_orders` | the open Shopify orders inventory sync subtracts from sellable stock until ERPNext has their Sales Order; with `[orders]`, the orders it books |
 | `read_customers` | with `[orders]`, the buyers of orders |
-| `read_all_orders` | recommended with `[orders]`: without it Shopify gives an app only the last 60 days of orders, and reconciliation re-reads older orders that still have an event to book, an open problem or an unfinished Sales Order |
+| `read_all_orders` | orders older than 60 days, which Shopify otherwise hides from an app: without it inventory sync does not subtract an older open order that has no Sales Order, and with `[orders]` reconciliation takes an older order it re-reads as deleted, emails its open Sales Order as orphaned every hour and books none of its later fulfillments or refunds |
 
 The connector checks at start for `read_locations`, and with `[orders]` for `read_orders` and `read_customers`; a missing `read_products`, `read_inventory` or `read_orders` without `[orders]` shows up as a failed pass, and a missing `write_inventory` as a failed push.
 
@@ -130,7 +130,7 @@ Orders move from a previous order sync, such as ecommerce-integrations, to the c
 3. Wait five minutes for the previous sync's jobs in flight, then book by hand the orders created before the cutover that have no Sales Order.
 4. Run `order-mode on --cutover <the noted moment>`. Orders created from the cutover on, including those created while step 3 ran, are the connector's; older ones stay with what the previous sync or the operator made. An order the previous sync still booked after the cutover is not booked twice: before its first write the connector checks for another Sales Order of the same Shopify order and flags the order instead.
 
-A site with no previous order sync skips these steps: after an optional dry run, `order-mode on` makes the moment it runs the cutover.
+A site with no previous order sync skips steps 1 and 2: after an optional dry run, `order-mode on` makes the moment it runs the cutover. Orders created before it are still left to the operator, so book by hand those still open without a Sales Order, as in step 3.
 
 To roll back, run `order-mode off` and turn the previous sync back on. The documents the connector booked stay, and its orders' later events are applied once orders are on again. The connector records each period in which it owned new orders, from a cutover to `order-mode off`. Orders created inside a period stay the connector's, and changes made inside a period to older orders (fulfillments, cancellations, edits, refunds) are emailed for manual handling, even when the connector reads them only after the rollback. Orders created and changes made while orders are off are left to the previous sync. To cut over again, repeat steps 2 and 3 and run `order-mode on --cutover <the new moment>`, which starts a new period. `order-mode on` without `--cutover` instead extends the last period over the time orders were off, so the connector also owns the orders created then; use it only when the previous sync stayed off.
 
