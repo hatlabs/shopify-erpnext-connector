@@ -3,6 +3,7 @@ import logging
 import socket
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
@@ -32,6 +33,7 @@ from order_ledger import NOW as LEDGER_TIME
 
 from shopify_erpnext_connector import api
 from shopify_erpnext_connector.api import (
+    ACCEPT_READ_DEADLINE_SECONDS,
     ENVIRONMENT_HEADER,
     MAX_BODY_BYTES,
     METRICS_CONTENT_TYPE,
@@ -82,6 +84,8 @@ ALICE_TOKEN = "test-alice-token"
 REQUEST_TIMEOUT_SECONDS = 0.5
 WRITER_LOCK_TIMEOUT_SECONDS = 0.5
 PASS_WAIT_TIMEOUT_SECONDS = 0.5
+# The longest a test holds the fake ERPNext's answer back.
+SLOW_ERPNEXT_SECONDS = 10.0
 BOB_TOKEN = "test-bob-token"
 METRICS_TOKEN = "test-metrics-token"
 # Kept apart from its value so the fixture check's header pattern stays meaningful.
@@ -133,12 +137,18 @@ def documents() -> FakeDocuments:
 
 
 @pytest.fixture
+def accept_read_deadline() -> float:
+    return ACCEPT_READ_DEADLINE_SECONDS
+
+
+@pytest.fixture
 def server(
     store_path: Path,
     worker: FakeWorker,
     clock: Clock,
     orders_config: OrdersConfig | None,
     documents: FakeDocuments,
+    accept_read_deadline: float,
 ) -> Iterator[ApiServer]:
     config = make_config()
     config = replace(
@@ -160,6 +170,7 @@ def server(
         request_timeout=REQUEST_TIMEOUT_SECONDS,
         writer_lock_timeout=WRITER_LOCK_TIMEOUT_SECONDS,
         pass_wait_timeout=PASS_WAIT_TIMEOUT_SECONDS,
+        accept_read_deadline=accept_read_deadline,
     )
     server.start()
     yield server
@@ -2484,6 +2495,79 @@ def test_order_accept_while_erpnext_fails_writes_nothing(
     assert acceptances(store) == []
     problem = get_problem(store, ProblemKind.ORDER_DIVERGED, ORDER_ID)
     assert problem is not None and problem.resolved_at is None
+
+
+def test_order_accept_when_erpnext_fails_part_way_writes_nothing(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+
+    def fail_after_the_first_read() -> None:
+        documents.down = len(documents.requests) > 1
+
+    documents.hold = fail_after_the_first_read
+
+    response = accept_order(client)
+
+    assert response.status_code == 502
+    assert audit_rows(store) == []
+    assert acceptances(store) == []
+    assert get_order(client, ORDER_NAME).json()["order"]["sales_invoice"] == "SI-0001"
+    assert [p.kind for p in open_problems(store)] == [ProblemKind.ORDER_DIVERGED]
+
+
+@pytest.mark.parametrize("accept_read_deadline", [0.05])
+def test_order_accept_past_its_read_deadline_is_unavailable_and_writes_nothing(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+    documents.hold = lambda: time.sleep(0.1)
+
+    response = accept_order(client)
+
+    assert response.status_code == 503
+    assert "ERPNext" in response.json()["error"]
+    assert len(documents.requests) == 1
+    assert audit_rows(store) == []
+    assert acceptances(store) == []
+    assert get_order(client, ORDER_NAME).json()["order"]["sales_invoice"] == "SI-0001"
+    assert [p.kind for p in open_problems(store)] == [ProblemKind.ORDER_DIVERGED]
+
+
+def test_dry_run_is_set_while_an_accept_waits_on_erpnext(
+    server: ApiServer,
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+    reading, release = threading.Event(), threading.Event()
+
+    def slow() -> None:
+        reading.set()
+        release.wait(SLOW_ERPNEXT_SECONDS)
+
+    documents.hold = slow
+    accepted: list[httpx.Response] = []
+
+    def accept() -> None:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.port}") as other:
+            accepted.append(accept_order(other))
+
+    thread = threading.Thread(target=accept)
+    thread.start()
+    try:
+        assert reading.wait(SLOW_ERPNEXT_SECONDS)
+        response = client.post("/dry-run", json={"on": False}, headers=operator())
+    finally:
+        release.set()
+        thread.join()
+
+    assert response.status_code == 200
+    assert [r.status_code for r in accepted] == [200]
 
 
 def test_order_accept_of_documents_that_would_still_diverge_is_a_conflict(

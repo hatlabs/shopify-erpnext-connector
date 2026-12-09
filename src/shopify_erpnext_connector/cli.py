@@ -25,6 +25,7 @@ from typing import ClassVar, TypeVar
 import httpx
 
 from shopify_erpnext_connector.api import (
+    ACCEPT_READ_DEADLINE_SECONDS,
     ENVIRONMENT_HEADER,
     PASS_WAIT_TIMEOUT_SECONDS,
     WRITER_LOCK_TIMEOUT_SECONDS,
@@ -36,6 +37,7 @@ from shopify_erpnext_connector.config import (
     read_secret,
 )
 from shopify_erpnext_connector.problems import CLI_NAME
+from shopify_erpnext_connector.retry import CALL_WORST_CASE_SECONDS
 from shopify_erpnext_connector.service import serve
 from shopify_erpnext_connector.store import OrderMode
 from shopify_erpnext_connector.worker import PassResult
@@ -48,6 +50,11 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 MUTATION_TIMEOUT_SECONDS = WRITER_LOCK_TIMEOUT_SECONDS + REQUEST_TIMEOUT_SECONDS
 # `push` and `rerun` then wait for the pass they asked for.
 WAITING_MUTATION_TIMEOUT_SECONDS = MUTATION_TIMEOUT_SECONDS + PASS_WAIT_TIMEOUT_SECONDS
+# `order-accept` then reads ERPNext until its deadline, and the last read
+# started may take its worst case.
+ORDER_ACCEPT_TIMEOUT_SECONDS = (
+    MUTATION_TIMEOUT_SECONDS + ACCEPT_READ_DEADLINE_SECONDS + CALL_WORST_CASE_SECONDS
+)
 EXIT_FAILURE = 1
 _ORDER_HELP = (
     "the order's numeric Shopify ID, or its name such as '#1001'"
@@ -997,7 +1004,10 @@ def _parser() -> argparse.ArgumentParser:
     order_accept.add_argument("order", help=_ORDER_HELP)
     order_accept.set_defaults(
         call=_Write(
-            "/order/accept", _render_order_accept, lambda v: {"order": str(v["order"])}
+            "/order/accept",
+            _render_order_accept,
+            lambda v: {"order": str(v["order"])},
+            ORDER_ACCEPT_TIMEOUT_SECONDS,
         )
     )
     order_mode = commands.add_parser(

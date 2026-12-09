@@ -25,7 +25,9 @@ made while ERPNext or Shopify is slow.
 says why) or "not finished". A pass not finished in time still answers 200:
 the request stands and the worker runs it.
 `order/accept` reads ERPNext itself, through the worker's client: under the
-writer lock no pass uses it.
+writer lock no pass uses it. It reads before opening its transaction, so
+SQLite's write lock is not held while ERPNext answers, and starts no read
+after `accept_read_deadline`.
 
 Request logs go through `logging` and never include headers, so a token is
 never logged.
@@ -37,6 +39,7 @@ import logging
 import socket
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
@@ -99,7 +102,13 @@ from shopify_erpnext_connector.problems import (
     problem_key,
 )
 from shopify_erpnext_connector.push import recent_pushes, unpushed_since
-from shopify_erpnext_connector.reconcile import AcceptRefused, acceptance_detail
+from shopify_erpnext_connector.reconcile import (
+    AcceptRefused,
+    ReadDeadlinePassed,
+    StandingDocument,
+    acceptance_detail,
+    standing_documents,
+)
 from shopify_erpnext_connector.retry import READ_TIMEOUT_SECONDS
 from shopify_erpnext_connector.store import (
     OrderMode,
@@ -140,6 +149,11 @@ WRITER_LOCK_TIMEOUT_SECONDS = READ_TIMEOUT_SECONDS + WRITER_LOCK_MARGIN_SECONDS
 # How long `push` and `rerun` wait for the pass they asked for to end. A full
 # pass reads every Item and variant.
 PASS_WAIT_TIMEOUT_SECONDS = 120.0
+# How long `order/accept` starts new ERPNext reads for, holding the writer
+# lock; past it, it answers 503. An order needs a few reads, each well under
+# a second normally; a read started before the deadline may still take
+# retry's `CALL_WORST_CASE_SECONDS`.
+ACCEPT_READ_DEADLINE_SECONDS = 60.0
 # Request bodies hold a few identifiers; anything larger is refused unread.
 MAX_BODY_BYTES = 64 * 1024
 
@@ -262,6 +276,9 @@ class _Route:
     handle: Callable[["ApiServer", _Request], _Response]
     # Whether a mutation waits for the worker's writer lock.
     writer_lock: bool = True
+    # Whether the mutation runs in one transaction; one that reads upstream
+    # under the writer lock first opens its own with `_transact` after.
+    transaction: bool = True
 
 
 @dataclass(frozen=True)
@@ -286,10 +303,12 @@ class ApiServer:
         request_timeout: float = REQUEST_TIMEOUT_SECONDS,
         writer_lock_timeout: float = WRITER_LOCK_TIMEOUT_SECONDS,
         pass_wait_timeout: float = PASS_WAIT_TIMEOUT_SECONDS,
+        accept_read_deadline: float = ACCEPT_READ_DEADLINE_SECONDS,
     ) -> None:
         self.request_timeout = request_timeout
         self.writer_lock_timeout = writer_lock_timeout
         self.pass_wait_timeout = pass_wait_timeout
+        self.accept_read_deadline = accept_read_deadline
         self._config = config
         self._worker = worker
         self._erpnext = erpnext
@@ -357,7 +376,7 @@ class ApiServer:
         """Run a mutation in one transaction, under the writer lock if it takes it."""
         if not route.writer_lock:
             return self._transact(route.handle, request)
-        return self._locked(route.handle, request)
+        return self._locked(route.handle, request, transaction=route.transaction)
 
     def mutate_and_wait(self, route: _WaitingRoute, request: _Request) -> _Response:
         """Run a mutation as `mutate` does, then wait for the pass it asked for.
@@ -376,7 +395,11 @@ class ApiServer:
             connection.rollback()
 
     def _locked(
-        self, handle: Callable[["ApiServer", _Request], _Result], request: _Request
+        self,
+        handle: Callable[["ApiServer", _Request], _Result],
+        request: _Request,
+        *,
+        transaction: bool = True,
     ) -> _Result | _Response:
         lock = self._worker.writer_lock
         if not lock.acquire(timeout=self.writer_lock_timeout):
@@ -385,7 +408,9 @@ class ApiServer:
                 "a pass is running; retry the command in a moment",
             )
         try:
-            return self._transact(handle, request)
+            if transaction:
+                return self._transact(handle, request)
+            return handle(self, request)
         finally:
             lock.release()
 
@@ -852,10 +877,77 @@ class ApiServer:
         )
 
     def order_accept(self, request: _Request) -> _Response:
+        """Read the order's documents from ERPNext under the writer lock but
+        before the transaction, so SQLite's write lock is not held while
+        ERPNext answers; then record them in one transaction."""
         order = self._body_order(request)
         if isinstance(order, _Response):
             return order
+        refusal = self._accept_refusal(request.connection, order)
+        if refusal is not None:
+            return refusal
+        deadline = time.monotonic() + self.accept_read_deadline
+        try:
+            documents = standing_documents(
+                request.connection, self._erpnext, order, deadline
+            )
+        except AcceptRefused as error:
+            return self.error(
+                HTTPStatus.CONFLICT, f"cannot accept order {order.name}: {error}"
+            )
+        except ErpNextError as error:
+            return self.error(
+                HTTPStatus.BAD_GATEWAY,
+                f"cannot read order {order.name}'s documents from ERPNext: {error}",
+            )
+        except ReadDeadlinePassed:
+            return self.error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                f"ERPNext did not give order {order.name}'s documents within"
+                f" {self.accept_read_deadline:g} seconds; nothing was accepted,"
+                " retry the command in a moment",
+            )
+
+        def record(api: ApiServer, request: _Request) -> _Response:
+            return api._record_acceptance(request, order, documents)
+
+        return self._transact(record, request)
+
+    def _record_acceptance(
+        self,
+        request: _Request,
+        order: StoredOrder,
+        documents: Sequence[StandingDocument],
+    ) -> _Response:
         connection = request.connection
+        # Mode and problem may have changed while ERPNext was read.
+        refusal = self._accept_refusal(connection, order)
+        if refusal is not None:
+            return refusal
+        accept_order(
+            connection, order, documents, self._clock(), self._operator(request)
+        )
+        detail = acceptance_detail(documents)["documents"]
+        self.audit_mutation(
+            request,
+            ORDER_ACCEPT_ACTION,
+            {"order_id": order.order_id, "documents": detail},
+        )
+        return self.json(
+            HTTPStatus.OK,
+            {
+                "order": _order_json(connection, order),
+                "documents": detail,
+                "problems": [
+                    self.problem_json(p)
+                    for p in self._open_order_problems(connection, order.order_id)
+                ],
+            },
+        )
+
+    def _accept_refusal(
+        self, connection: sqlite3.Connection, order: StoredOrder
+    ) -> _Response | None:
         if self._config.orders is None:
             return self.error(
                 HTTPStatus.CONFLICT,
@@ -869,48 +961,14 @@ class ApiServer:
                 f"orders are {mode}; reconciliation checks documents only with"
                 " orders on",
             )
-        order_id = order.order_id
-        problem = get_problem(connection, ProblemKind.ORDER_DIVERGED, order_id)
+        problem = get_problem(connection, ProblemKind.ORDER_DIVERGED, order.order_id)
         if problem is None or problem.resolved_at is not None:
             return self.error(
                 HTTPStatus.CONFLICT,
                 f"order {order.name} has no open problem of its documents having"
                 " diverged in ERPNext; nothing to accept",
             )
-        try:
-            accepted = accept_order(
-                connection,
-                self._erpnext,
-                order,
-                self._clock(),
-                self._operator(request),
-            )
-        except AcceptRefused as error:
-            return self.error(
-                HTTPStatus.CONFLICT, f"cannot accept order {order.name}: {error}"
-            )
-        except ErpNextError as error:
-            return self.error(
-                HTTPStatus.BAD_GATEWAY,
-                f"cannot read order {order.name}'s documents from ERPNext: {error}",
-            )
-        documents = acceptance_detail(accepted)["documents"]
-        self.audit_mutation(
-            request,
-            ORDER_ACCEPT_ACTION,
-            {"order_id": order_id, "documents": documents},
-        )
-        return self.json(
-            HTTPStatus.OK,
-            {
-                "order": _order_json(connection, order),
-                "documents": documents,
-                "problems": [
-                    self.problem_json(p)
-                    for p in self._open_order_problems(connection, order_id)
-                ],
-            },
-        )
+        return None
 
     def change_order_mode(self, request: _Request) -> _Response:
         value = request.body.get("mode")
@@ -1117,7 +1175,9 @@ _ROUTES: Mapping[str, _Route | _WaitingRoute] = {
     "/order-report": _Route("GET", _Access.OPERATOR, ApiServer.order_report),
     "/order/rerun": _WaitingRoute("POST", _Access.OPERATOR, ApiServer.order_rerun),
     "/order/skip": _Route("POST", _Access.OPERATOR, ApiServer.order_skip),
-    "/order/accept": _Route("POST", _Access.OPERATOR, ApiServer.order_accept),
+    "/order/accept": _Route(
+        "POST", _Access.OPERATOR, ApiServer.order_accept, transaction=False
+    ),
     "/order-mode": _Route("POST", _Access.OPERATOR, ApiServer.change_order_mode),
 }
 

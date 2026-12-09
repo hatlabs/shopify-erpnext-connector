@@ -1,3 +1,4 @@
+import time
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -47,6 +48,7 @@ from shopify_erpnext_connector.reconcile import (
     AcceptRefused,
     StandingDocument,
     reconcile_orders,
+    standing_documents,
 )
 from shopify_erpnext_connector.store import (
     OrderMode,
@@ -552,8 +554,12 @@ def test_an_erpnext_first_order_whose_sales_order_was_deleted_is_flagged(
 def accept(world: World, now: datetime = LATER + HOUR) -> list[StandingDocument]:
     order = stored_order(world.store, ORDER_ID)
     assert order is not None
+    documents = standing_documents(
+        world.store, world.erpnext_client, order, time.monotonic() + HOUR.seconds
+    )
     with store_transaction(world.store):
-        return accept_order(world.store, world.erpnext_client, order, now, "alice")
+        accept_order(world.store, order, documents, now, "alice")
+    return documents
 
 
 def amend(

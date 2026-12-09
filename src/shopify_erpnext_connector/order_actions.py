@@ -5,11 +5,13 @@ An order is named by Shopify's numeric order ID or by its name, such as
 order's record with the operator's name; the caller writes the audit row.
 They resolve the order's problems in that transaction too, since booking's
 checks would not resolve them: a halted order is never booked again, and a
-skipped event is never booked at all. Accepting an order's documents checks
-them as reconciliation does, and resolves its divergence at once.
+skipped event is never booked at all. Accepting an order's documents
+records what the caller read from ERPNext (`standing_documents`), outside
+the transaction, and resolves its divergence at once.
 """
 
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -18,7 +20,6 @@ from shopify_erpnext_connector.booking import (
     RECORDED_DOCUMENTS,
     STREAM_FAILURES,
 )
-from shopify_erpnext_connector.erpnext import ErpNextClient
 from shopify_erpnext_connector.intake import (
     ORDER_GID_PREFIX,
     ORDER_REASON,
@@ -38,11 +39,8 @@ from shopify_erpnext_connector.problems import (
 )
 from shopify_erpnext_connector.reconcile import (
     ACCEPTED_RECORD_ACTION,
-    AcceptRefused,
     StandingDocument,
     acceptance_detail,
-    order_divergence,
-    standing_documents,
 )
 from shopify_erpnext_connector.store import utc_timestamp
 
@@ -251,20 +249,14 @@ def skip_event(
 
 def accept_order(
     connection: sqlite3.Connection,
-    erpnext: ErpNextClient,
     order: StoredOrder,
+    documents: Sequence[StandingDocument],
     now: datetime,
     operator: str,
-) -> list[StandingDocument]:
-    """Accept the order's documents as they now stand in ERPNext, name the
-    accepted Sales Order and Sales Invoice in its ledger row, and resolve
-    its divergence; return what was accepted.
-
-    Raises AcceptRefused if they cannot be accepted, or still diverge once
-    accepted, such as an amendment left a draft; and ErpNextError if ERPNext
-    cannot be read. Either leaves the record written: the caller rolls back.
-    """
-    documents = standing_documents(connection, erpnext, order)
+) -> None:
+    """Accept the order's `documents` as `standing_documents` read them, name
+    the accepted Sales Order and Sales Invoice in its ledger row, and
+    resolve its divergence."""
     append_record(
         connection,
         order.order_id,
@@ -281,16 +273,7 @@ def accept_order(
                 f"UPDATE orders SET {column} = ? WHERE order_id = ?",
                 (doc.name, order.order_id),
             )
-    divergence = order_divergence(connection, erpnext, order)
-    if divergence is not None:
-        found = "; ".join(
-            f"{document}: {why}"
-            for document, why in divergence.details.items()
-            if document != "Order"
-        )
-        raise AcceptRefused(f"the documents would still diverge: {found}")
     _resolve(connection, ProblemKind.ORDER_DIVERGED, order.order_id, now)
-    return documents
 
 
 def _is_placement(event: StoredEvent) -> bool:

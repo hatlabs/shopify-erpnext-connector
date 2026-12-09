@@ -32,6 +32,7 @@ from order_ledger import NOW as LEDGER_TIME
 
 from shopify_erpnext_connector import cli
 from shopify_erpnext_connector.api import (
+    ACCEPT_READ_DEADLINE_SECONDS,
     ENVIRONMENT_HEADER,
     PASS_WAIT_TIMEOUT_SECONDS,
     WRITER_LOCK_TIMEOUT_SECONDS,
@@ -56,6 +57,11 @@ from shopify_erpnext_connector.problems import (
     show_command,
 )
 from shopify_erpnext_connector.push import PushOutcome
+from shopify_erpnext_connector.retry import (
+    CONNECT_TIMEOUT_SECONDS,
+    MAX_ATTEMPTS,
+    READ_TIMEOUT_SECONDS,
+)
 from shopify_erpnext_connector.store import (
     OrderMode,
     dry_run,
@@ -1422,6 +1428,37 @@ def test_a_mutation_outwaits_the_connectors_wait_for_a_pass(
 def test_a_command_that_waits_for_a_pass_outwaits_the_connector() -> None:
     assert cli.WAITING_MUTATION_TIMEOUT_SECONDS > (
         WRITER_LOCK_TIMEOUT_SECONDS + PASS_WAIT_TIMEOUT_SECONDS
+    )
+
+
+def test_order_accept_outwaits_the_connectors_erpnext_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure(monkeypatch, tmp_path, "http://connector.example.com")
+    timeouts: list[object] = []
+
+    def post(url: str, **kwargs: object) -> httpx.Response:
+        timeouts.append(kwargs["timeout"])
+        document = {
+            "environment": "staging",
+            "order": {"order_id": ORDER_ID, "name": ORDER_NAME},
+            "documents": [],
+            "problems": [],
+        }
+        return httpx.Response(200, json=document)
+
+    monkeypatch.setattr(httpx, "post", post)
+
+    code, _, err = run(capsys, "order-accept", ORDER_ID)
+
+    assert code == 0, err
+    assert timeouts == [cli.ORDER_ACCEPT_TIMEOUT_SECONDS]
+    assert cli.ORDER_ACCEPT_TIMEOUT_SECONDS > (
+        WRITER_LOCK_TIMEOUT_SECONDS
+        + ACCEPT_READ_DEADLINE_SECONDS
+        + MAX_ATTEMPTS * (CONNECT_TIMEOUT_SECONDS + READ_TIMEOUT_SECONDS)
     )
 
 

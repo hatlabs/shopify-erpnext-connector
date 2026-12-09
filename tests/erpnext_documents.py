@@ -9,7 +9,7 @@ synthetic; customer data comes from the synthetic order fixtures.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from urllib.parse import unquote
@@ -61,7 +61,8 @@ class FakeDocuments:
     ValidationError; `lost_submits` answers them 500 and holds them until
     `commit_late`, as a submit ERPNext commits after the client gave up.
     With `down` every request answers 503. `requests` lists each request's
-    method and doctype."""
+    method and doctype. `hold`, if set, runs once a request is listed and
+    before it is answered, as a slow ERPNext would."""
 
     docs: dict[str, list[Document]] = field(default_factory=dict)
     items: dict[str, Document] = field(default_factory=dict)
@@ -87,6 +88,7 @@ class FakeDocuments:
     writes: list[tuple[str, str]] = field(default_factory=list)
     down: bool = False
     requests: list[tuple[str, str]] = field(default_factory=list)
+    hold: Callable[[], None] | None = None
 
     def add_item(self, code: str, *, is_sales_item: int = 1) -> None:
         self.items[code] = {
@@ -116,6 +118,8 @@ class FakeDocuments:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         self.requests.append((request.method, _doctype(path)))
+        if self.hold is not None:
+            self.hold()
         if self.down:
             return httpx.Response(503, json={})
         if path.endswith("get_time_zone"):

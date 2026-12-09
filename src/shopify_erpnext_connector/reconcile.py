@@ -33,6 +33,7 @@ recorded only for what was examined in full. Only reads, besides the ledger.
 
 import logging
 import sqlite3
+import time
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -131,6 +132,10 @@ class StandingDocument:
 
 class AcceptRefused(Exception):
     """The order's documents cannot be accepted as they stand in ERPNext."""
+
+
+class ReadDeadlinePassed(Exception):
+    """Reading the order's documents from ERPNext took past its deadline."""
 
 
 def reconcile_orders(
@@ -281,14 +286,6 @@ def _check_documents(
     )
 
 
-def order_divergence(
-    connection: sqlite3.Connection, erpnext: ErpNextClient, order: StoredOrder
-) -> Problem | None:
-    """The order's divergence as reconciliation would find it now, if any."""
-    found = _divergences(connection, erpnext, [order])
-    return found[0] if found else None
-
-
 def _divergences(
     connection: sqlite3.Connection,
     erpnext: ErpNextClient,
@@ -330,18 +327,24 @@ def _divergences(
 
 
 def standing_documents(
-    connection: sqlite3.Connection, erpnext: ErpNextClient, order: StoredOrder
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    order: StoredOrder,
+    deadline: float,
 ) -> list[StandingDocument]:
     """What now stands in ERPNext for each document reconciliation checks for
     the order: the one live document carrying its key, or by its name; else
     the live document whose amendments lead back to it; else none. One
-    accepted before as gone stays gone.
+    accepted before as gone stays gone. Reads ERPNext only before
+    `deadline`, a `time.monotonic` value.
 
     Raises AcceptRefused when more than one live document could stand for
-    one, or none stands for a Sales Order or Sales Invoice; and ErpNextError
-    when ERPNext cannot be read.
+    one, none stands for a Sales Order or Sales Invoice, or one is not
+    submitted, so reconciliation would find the order still diverged as
+    accepted; ErpNextError when ERPNext cannot be read; and
+    ReadDeadlinePassed once the deadline has passed.
     """
-    return [_standing(erpnext, doc) for doc in _booked(connection, order)]
+    return [_standing(erpnext, doc, deadline) for doc in _booked(connection, order)]
 
 
 def acceptance_detail(documents: Sequence[StandingDocument]) -> dict[str, object]:
@@ -359,14 +362,25 @@ def acceptance_detail(documents: Sequence[StandingDocument]) -> dict[str, object
     }
 
 
-def _standing(erpnext: ErpNextClient, doc: _Booked) -> StandingDocument:
+def _standing(
+    erpnext: ErpNextClient, doc: _Booked, deadline: float
+) -> StandingDocument:
     label = f"{doc.doctype} {doc.booked if doc.name is None else doc.name}"
-    found = None if doc.name is None else _live_for(erpnext, doc, doc.name, label)
+    found = (
+        None if doc.name is None else _live_for(erpnext, doc, doc.name, label, deadline)
+    )
     if found is None:
         # Later bookings pay and deliver against the Sales Order and Invoice.
         if doc.doctype in _SELLING:
             raise AcceptRefused(f"{label}: no live document stands for it")
         return StandingDocument(doc.doctype, doc.booked, None, {})
+    # The one way a document accepted by name would still diverge: compared
+    # as accepted it is found live, by its name, with the totals read here.
+    if found.get("docstatus") != _SUBMITTED:
+        raise AcceptRefused(
+            "the documents would still diverge:"
+            f" {doc.doctype} {found.get('name')}: not submitted in ERPNext"
+        )
     totals: dict[str, Decimal] = {}
     for field in doc.totals:
         amount = cents(found.get(field))
@@ -377,20 +391,18 @@ def _standing(erpnext: ErpNextClient, doc: _Booked) -> StandingDocument:
 
 
 def _live_for(
-    erpnext: ErpNextClient, doc: _Booked, name: str, label: str
+    erpnext: ErpNextClient, doc: _Booked, name: str, label: str, deadline: float
 ) -> Document | None:
     """The one live document standing for `doc`, compared as `name`: by its
     key or name, else through its amendments; None if there is none."""
     fields = ["name", "docstatus", *sorted(doc.totals)]
-    if doc.key is None:
-        rows = _rows(erpnext, doc.doctype, fields, "name", [name])
-    else:
-        rows = _rows(erpnext, doc.doctype, fields, CONNECTOR_KEY_FIELD, [doc.key])
+    by, value = ("name", name) if doc.key is None else (CONNECTOR_KEY_FIELD, doc.key)
+    rows = _rows(erpnext, doc.doctype, fields, by, [value], deadline)
     found = _one_live(rows, label)
     if found is not None:
         return found
     cancelled = [str(row.get("name")) for row in rows]
-    return _amendment(erpnext, doc.doctype, fields, [name, *cancelled], label)
+    return _amendment(erpnext, doc.doctype, fields, [name, *cancelled], label, deadline)
 
 
 def _amendment(
@@ -399,11 +411,12 @@ def _amendment(
     fields: Sequence[str],
     names: Sequence[str],
     label: str,
+    deadline: float,
 ) -> Document | None:
     """The live document amended from one of the cancelled `names`, through
     at most `MAX_AMENDMENTS` amendments; None if there is none."""
     for _ in range(MAX_AMENDMENTS):
-        rows = _rows(erpnext, doctype, fields, _AMENDED_FROM, names)
+        rows = _rows(erpnext, doctype, fields, _AMENDED_FROM, names, deadline)
         found = _one_live(rows, label)
         if found is not None or not rows:
             return found
@@ -427,10 +440,15 @@ def _rows(
     fields: Sequence[str],
     by: str,
     values: Sequence[str],
+    deadline: float | None = None,
 ) -> list[Document]:
+    """The rows whose `by` is one of `values`, read before `deadline`, a
+    `time.monotonic` value, if one is given."""
     unique = sorted(set(values))
     rows: list[Document] = []
     for start in range(0, len(unique), CHUNK_SIZE):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ReadDeadlinePassed
         rows += erpnext.get_list(
             doctype,
             fields=fields,
