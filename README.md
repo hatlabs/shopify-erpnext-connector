@@ -63,6 +63,17 @@ With the section present, the connector refuses to start, after the location che
 
 All problems found are named in one message. These refusals exit with `EX_CONFIG`; an ERPNext or Shopify failure during the checks exits with `EX_UNAVAILABLE`. The checks only read: the connector's ERPNext role, its custom fields and accounts, and the Shopify app's scopes and protected customer data access are set up per environment outside this repository.
 
+### Cutover and rollback
+
+Orders move from the old sync, ecommerce-integrations, to the connector in these steps:
+
+1. Run order mode `dry-run` while the old sync still books orders, and check `order-report` until the built totals match Shopify's.
+2. Turn off the old sync's order, invoice, delivery note and item upload sync, and note that moment: it is the cutover.
+3. Wait five minutes for the old sync's jobs in flight, then book by hand the orders created before the cutover that have no Sales Order.
+4. Run `order-mode on --cutover <the noted moment>`. Orders created from the cutover on, including those created while step 3 ran, are the connector's; older ones stay with what the old sync or the operator made. An order the old sync still booked after the cutover is not booked twice: before its first write the connector checks for another Sales Order of the same Shopify order and flags the order instead.
+
+To roll back, run `order-mode off` and turn the old sync back on. The documents the connector booked stay, and its orders' later events are applied once orders are on again. To cut over again, repeat steps 2 and 3 and run `order-mode on --cutover <the new moment>`: orders the connector had not read before the rollback and created before the new cutover are then pre-cutover, left to the old sync.
+
 ## Operator CLI
 
 The other `shopify-erpnext-connector` commands are the operator CLI, which reads and changes a connector through its API. Install it with `uv tool install git+https://github.com/hatlabs/shopify-erpnext-connector`.
@@ -100,7 +111,7 @@ These commands change the connector:
 | `rerun <kind:subject>` | runs a full pass now and shows whether the problem is still open or cleared. A pass in dry-run does not check stale pushes, so rerunning a `stale_push` problem in dry-run is refused as a conflict |
 | `order-rerun <order>` | lets the connector book an order again: clears its halt and closes the halt's problem, forgets its retry wait, and books it in a pass run now. Its failed events are retried; in order dry-run they are set back to pending first, since a dry run otherwise records a blocked event once and moves on. Shows the order's events after the pass and whether the order cleared: no event failed or halted and no problem open but a notice, which closes once emailed. Refused as a conflict for an order the connector does not own, or while orders are off |
 | `order-skip <order> <event key> --reason <text>` | marks a failed event handled outside the connector, so booking moves past it: the order's later events are booked in the next pass. Skipping the order's placement skips all its open events and those Shopify records later, since none can be booked without the connector's Sales Order: book them by hand. Closes the problems the skip settles. The event key is as `order` shows it; an event that has not failed is refused as a conflict |
-| `order-mode off`, `order-mode dry-run` or `order-mode on` | sets the order mode. The first `on` records the cutover and deletes what the dry run recorded, so orders are read again from the cutover. Dry-run after the cutover, and `dry-run` or `on` without an `[orders]` section, are refused as conflicts |
+| `order-mode off`, `order-mode dry-run` or `order-mode on [--cutover <time>]` | sets the order mode. The first `on` records the cutover, the `--cutover` time or else now, and deletes what the dry run recorded, so orders are read again from the cutover. A later `on` after `off` keeps the cutover unless `--cutover` gives a new one, which may not be earlier than the current one; orders already read keep their classification. The time is ISO 8601 with a UTC offset, such as `2026-12-01T09:30:00+02:00`, and may not be in the future. A time while orders are on or with `off` or `dry-run`, dry-run after the cutover, and `dry-run` or `on` without an `[orders]` section are refused as conflicts; the audit log records a given time |
 
 `push`, `rerun` and `order-rerun` wait for the pass they ask for, up to two minutes. If it does not end in time, the command says so and exits 0: the request was accepted and the connector still runs the pass, so check `record`, `problems show` or `order` later. If the pass ended early, the command says the push may not have happened, or that the problem may not have been rechecked, and points to the connector's log and `status`.
 
