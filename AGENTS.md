@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-`shopify-erpnext-connector` binds Shopify variants to ERPNext Items by SKU and keeps Shopify's available stock in line with ERPNext. Phase A covers inventory sync only: a worker loop polls ERPNext, computes sellable stock, pushes it to Shopify and emails the operator about problems through ERPNext. A small HTTP API in the same process serves the operator CLI and the health and metrics endpoint.
+`shopify-erpnext-connector` binds Shopify variants to ERPNext Items by SKU, keeps Shopify's available stock in line with ERPNext and books Shopify orders in ERPNext. Phase A is inventory sync: a worker loop polls ERPNext, computes sellable stock, pushes it to Shopify and emails the operator about problems through ERPNext. Phase B, enabled by an `[orders]` config section, books orders in the same loop as Customers, Addresses, Sales Orders, Sales Invoices, Payment Entries and Delivery Notes, reconciles them hourly, and emails edits, refunds and cancellations for manual handling. Product sync is not built. A small HTTP API in the same process serves the operator CLI and the health and metrics endpoint.
 
 Requirements for all phases are in `docs/requirements.md` (R1–R40). Each phase's plan lives in the repo's GitHub issues: the parent plan issue and one issue per implementation unit.
 

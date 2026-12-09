@@ -2,11 +2,13 @@
 
 Shopify ↔ ERPNext connector: inventory, orders, items.
 
-**Status: work in progress.** Nothing here is ready for use yet.
+**Status:** inventory sync and order booking are in production use; product sync is not built.
 
 ## Scope
 
-Phase A syncs inventory from ERPNext to Shopify. The connector binds Shopify variants to ERPNext Items by SKU, pushes each bound variant's finished stock that is not reserved for orders or production to Shopify, and reports problems to the operator by email sent through ERPNext. Orders, invoices and product data are out of scope for phase A.
+Phase A syncs inventory from ERPNext to Shopify. The connector binds Shopify variants to ERPNext Items by SKU, pushes each bound variant's finished stock that is not reserved for orders or production to Shopify, and reports problems to the operator by email sent through ERPNext.
+
+Phase B, when configured, books Shopify orders in ERPNext as Customers, Addresses, Sales Orders, Sales Invoices, Payment Entries and Delivery Notes, and emails order edits, refunds and cancellations for manual handling; see [Orders](#orders). Product data is not synced.
 
 The connector supports one stock location and one currency. Settings such as the warehouse, company and accounts are configuration.
 
@@ -29,6 +31,62 @@ Shopify takes one of two kinds of credentials, each as secret files. The `shopif
 The image runs as uid 10001, and Compose mounts secret files with their host owner and mode, so make them readable by that uid: `chown 10001 secrets/* && chmod 400 secrets/*`. The connector keeps its state in a SQLite store under `/var/lib/shopify-erpnext-connector`, a volume in the example. A new store starts in dry-run: the connector computes and records what it would push but writes nothing to Shopify until an operator turns dry-run off. Once a day, between passes, the connector copies the store with SQLite's online backup into `backups/` beside it and keeps the newest seven copies, so a backup of the volume always holds a consistent store; `connector_last_backup_timestamp_seconds` on `/metrics` is the time of the newest copy, 0 before the first. At start, before the first pass, the connector checks that `[shopify] location_id` is an active location of the pinned shop and refuses to start if it is missing or inactive, or if Shopify rejects the token or the token lacks `read_locations`; whether it refuses for a configuration error (`EX_CONFIG`) or because Shopify is unreachable (`EX_UNAVAILABLE`), Docker's restart policy restarts the container, and the log line tells the two apart.
 
 The image runs the service with `shopify-erpnext-connector serve`. The same process serves an HTTP API on every interface, on port 8080 unless `[api] port` says otherwise. It speaks plain HTTP, so terminate TLS in front of it: `compose.example.yaml` puts Caddy in front with [Caddyfile.example](Caddyfile.example), which publishes only port 443, serves a certificate from files, bounds how long a client may take to send a request and refuses bodies over 64 KiB. Behind Caddy, the API sees Caddy's address as every client's. The operator endpoints answer operators: each request carries an operator token as a bearer token and names the environment it expects in the `X-Connector-Environment` header, and a request for another environment is refused. `/status`, `/problems`, `/problem`, `/bindings`, `/record`, `/report`, `/order` (`?order=<ID or name>`) and `/order-report` are `GET` reads. `/dry-run`, `/bindings/accept-sku-change`, `/push`, `/rerun`, `/order/rerun` (`{"order": ...}`), `/order/skip` (`{"order": ..., "event": ..., "reason": ...}`), `/order/accept` (`{"order": ...}`) and `/order-mode` (`{"mode": "off" | "dry-run" | "on"}`) are `POST` mutations with a JSON object body; each records the operator's name in the audit log when it changes something, and one that changes an order also writes it to the order's record. `/bindings/accept-sku-change` takes the variant GID and the SKU the operator accepts, `{"variant": ..., "sku": ...}`, and answers 409 without changing anything if the variant's recorded SKU is no longer that one. All but `/dry-run` wait up to 90 seconds for a running pass and answer 503 if the pass is still running. `/order/accept` then reads the order's documents from ERPNext before it writes anything. It starts no read after 60 seconds and then answers 503 without accepting anything; a read already started runs to its own timeouts. `/push` (`{"variant": <GID>}` or `{"all": true}`), `/rerun` (`{"key": <kind:subject>}`) and `/order/rerun` then ask the worker for a pass and wait up to 120 seconds for it to end. Their answer's `pass` is `completed`, `ended early` (an ERPNext or Shopify error stopped it, or no full pass has succeeded yet, so the work asked for may not have happened) or `not finished`; a pass not finished in time still answers 200. `/dry-run` does not wait: a pass reads the setting at its start, so a change takes effect from the next pass. Two operators with the same token are refused at start, so the audit log names the right one, and so is an operator token equal to the metrics token. `GET /metrics` serves Prometheus gauges and takes only the metrics token.
+
+### Setup
+
+The connector creates no fields, users or records in ERPNext and changes nothing in the Shopify app's settings: set them up before it starts. Inventory sync alone checks at start only the Shopify location and `read_locations`; with an `[orders]` section the start-up checks under [Orders](#orders) also find missing fields, records and scopes.
+
+#### ERPNext
+
+The connector signs in as an ERPNext API user whose API key and secret are the secret files `erpnext_api_key` and `erpnext_api_secret`. The user needs the roles Stock User and Inbox User for inventory sync and problem email, and Sales User and Accounts User as well once `[orders]` is configured. Sales Manager is optional: without it ERPNext resets `ignore_pricing_rule` on the Sales Orders the connector creates, so a pricing rule on a booked item changes its rates and the connector's totals check holds the order back. [Roles for the connector](docs/erpnext-semantics.md#roles-for-the-connector) records what each role was found to grant.
+
+Inventory sync reads `shopify_order_id` on Sales Order. Order booking needs all of these custom fields, each Read Only at permission level 0:
+
+| Field | Doctypes | Type | Also |
+|---|---|---|---|
+| `connector_key` | Sales Order, Sales Invoice, Payment Entry, Journal Entry, Delivery Note, Customer, Address | Data | Unique and No Copy; the start-up checks under [Orders](#orders) say why these and permission level 0 matter |
+| `shopify_order_id`, `shopify_order_number` | Sales Order, Sales Invoice, Delivery Note | Small Text | |
+| `shopify_fulfillment_id` | Delivery Note | Small Text | |
+| `shopify_customer_id` | Customer | Data | |
+
+The four `shopify_*` fields have the names that Frappe's ecommerce-integrations app gives its own. A site that ran that app already has them, with values, and keeps them when the app is uninstalled: Frappe's uninstall deletes only the custom fields assigned to one of the app's modules, and these have none. The connector fills them on what it books and reads the values the old app wrote too. It finds a returning buyer's Customer by `shopify_customer_id` and the Delivery Notes of a fulfillment cancelled in Shopify by `shopify_fulfillment_id`. By `shopify_order_id` inventory sync tells which open Shopify orders already have a Sales Order reserving their stock, and booking refuses to make a second Sales Order for an order that already has one. A site without the fields needs them created, in the desk with Customize Form or in `bench --site <site> console`:
+
+```python
+from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+key = {"fieldname": "connector_key", "label": "Connector Key", "fieldtype": "Data", "unique": 1, "no_copy": 1, "read_only": 1}
+def ref(fieldname, label, fieldtype="Small Text"):
+    return {"fieldname": fieldname, "label": label, "fieldtype": fieldtype, "read_only": 1}
+order = [ref("shopify_order_id", "Shopify Order Id"), ref("shopify_order_number", "Shopify Order Number")]
+create_custom_fields({
+    ("Sales Order", "Sales Invoice"): [key, *order],
+    "Delivery Note": [key, *order, ref("shopify_fulfillment_id", "Shopify Fulfillment Id")],
+    ("Payment Entry", "Journal Entry", "Address"): [key],
+    "Customer": [key, ref("shopify_customer_id", "Shopify Customer Id", "Data")],
+}, update=False)
+frappe.db.commit()
+```
+
+`update=False` leaves a field the site already has as it is. The start-up checks report a field that is missing or unreadable and a `connector_key` that is not unique, not No Copy or above permission level 0; check the other properties of a field the site already had yourself. Marking `connector_key` unique fails while two documents share a value.
+
+Order booking also needs the records the `[orders]` section names: the company, cost center, customer group, default customer, the shipping and adjustment items as non-stock items, a naming series for each document type, and the accounts. The table under [Orders](#orders) lists them; the start-up checks below it test each but the naming series.
+
+#### Shopify
+
+The connector uses the Admin API of a Shopify app installed on the store, with the credentials described above. The app needs these access scopes:
+
+| Scope | Used for |
+|---|---|
+| `read_products` | reading variants and their SKUs to bind them |
+| `read_inventory`, `write_inventory` | reading and setting available stock at the location |
+| `read_locations` | the start-up check of `[shopify] location_id` |
+| `read_orders` | the open Shopify orders inventory sync subtracts from sellable stock until ERPNext has their Sales Order; with `[orders]`, the orders it books |
+| `read_customers` | with `[orders]`, the buyers of orders |
+| `read_all_orders` | orders older than 60 days, which Shopify otherwise hides from an app: without it inventory sync does not subtract an older open order that has no Sales Order, and with `[orders]` reconciliation takes an older order it re-reads as deleted, emails its open Sales Order as orphaned every hour and books none of its later fulfillments or refunds |
+
+The connector checks at start for `read_locations`, and with `[orders]` for `read_orders` and `read_customers`; a missing `read_products`, `read_inventory` or `read_orders` without `[orders]` shows up as a failed pass, and a missing `write_inventory` as a failed push.
+
+With `[orders]` the app also needs access to protected customer data: the customer's name, email and address. A custom app made in the store's own Shopify organization has it without a request; other apps request it from Shopify for the app. The start-up check reads the newest order to confirm the access; a shop with no orders yet passes it untested.
 
 ### Orders
 
@@ -61,18 +119,20 @@ With the section present, the connector refuses to start, after the location che
 - a configured company, cost center, customer group, default customer, account or item does not exist, or cannot be used: a disabled one, a group, an account or cost center of another company, or a stock item as the shipping or adjustment item;
 - a configured account has the wrong type for its role: a VAT account needs account type `Tax`, the debtors account `Receivable`, a payment account `Bank` or `Cash`, and the income and shipping income accounts root type `Income`. An account configured in two roles must fit both.
 
-All problems found are named in one message. These refusals exit with `EX_CONFIG`; an ERPNext or Shopify failure during the checks exits with `EX_UNAVAILABLE`. The checks only read: the connector's ERPNext role, its custom fields and accounts, and the Shopify app's scopes and protected customer data access are set up per environment outside this repository.
+All problems found are named in one message. These refusals exit with `EX_CONFIG`; an ERPNext or Shopify failure during the checks exits with `EX_UNAVAILABLE`. The checks only read; [Setup](#setup) describes what they check for.
 
 ### Cutover and rollback
 
-Orders move from the old sync, ecommerce-integrations, to the connector in these steps:
+Orders move from a previous order sync, such as ecommerce-integrations, to the connector in these steps:
 
-1. Run order mode `dry-run` while the old sync still books orders, and check `order-report` until the built totals match Shopify's.
-2. Turn off the old sync's order, invoice, delivery note and item upload sync, and note that moment: it is the cutover.
-3. Wait five minutes for the old sync's jobs in flight, then book by hand the orders created before the cutover that have no Sales Order.
-4. Run `order-mode on --cutover <the noted moment>`. Orders created from the cutover on, including those created while step 3 ran, are the connector's; older ones stay with what the old sync or the operator made. An order the old sync still booked after the cutover is not booked twice: before its first write the connector checks for another Sales Order of the same Shopify order and flags the order instead.
+1. Run order mode `dry-run` while the previous sync still books orders, and check `order-report` until the built totals match Shopify's.
+2. Turn off the previous sync's order booking (in ecommerce-integrations, its order, invoice, delivery note and item upload sync), and note that moment: it is the cutover.
+3. Wait five minutes for the previous sync's jobs in flight, then book by hand the orders created before the cutover that have no Sales Order.
+4. Run `order-mode on --cutover <the noted moment>`. Orders created from the cutover on, including those created while step 3 ran, are the connector's; older ones stay with what the previous sync or the operator made. An order the previous sync still booked after the cutover is not booked twice: before its first write the connector checks for another Sales Order of the same Shopify order and flags the order instead.
 
-To roll back, run `order-mode off` and turn the old sync back on. The documents the connector booked stay, and its orders' later events are applied once orders are on again. The connector records each period in which it owned new orders, from a cutover to `order-mode off`. Orders created inside a period stay the connector's, and changes made inside a period to older orders (fulfillments, cancellations, edits, refunds) are emailed for manual handling, even when the connector reads them only after the rollback. Orders created and changes made while orders are off are left to the old sync. To cut over again, repeat steps 2 and 3 and run `order-mode on --cutover <the new moment>`, which starts a new period. `order-mode on` without `--cutover` instead extends the last period over the time orders were off, so the connector also owns the orders created then; use it only when the old sync stayed off.
+A site with no previous order sync skips steps 1 and 2: after an optional dry run, `order-mode on` makes the moment it runs the cutover. Orders created before it are still left to the operator, so book by hand those still open without a Sales Order, as in step 3.
+
+To roll back, run `order-mode off` and turn the previous sync back on. The documents the connector booked stay, and its orders' later events are applied once orders are on again. The connector records each period in which it owned new orders, from a cutover to `order-mode off`. Orders created inside a period stay the connector's, and changes made inside a period to older orders (fulfillments, cancellations, edits, refunds) are emailed for manual handling, even when the connector reads them only after the rollback. Orders created and changes made while orders are off are left to the previous sync. To cut over again, repeat steps 2 and 3 and run `order-mode on --cutover <the new moment>`, which starts a new period. `order-mode on` without `--cutover` instead extends the last period over the time orders were off, so the connector also owns the orders created then; use it only when the previous sync stayed off.
 
 ## Operator CLI
 
