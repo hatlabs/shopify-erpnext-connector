@@ -65,9 +65,10 @@ _REASON_PLACEHOLDER = "TEXT"
 
 @dataclass(frozen=True)
 class KindText:
-    """A kind's email texts. `rerun` and `skip` add the order commands that
-    retry the order and skip its halted event; the problem's subject is then
-    the order ID."""
+    """A kind's email texts. `rerun`, `skip` and `accept` add the order
+    commands that retry the order, skip its halted event and accept its
+    documents as they stand in ERPNext; the problem's subject is then the
+    order ID."""
 
     title: str
     subject_label: str
@@ -76,6 +77,7 @@ class KindText:
     closing: str = _CLOSES_BY_ITSELF
     rerun: bool = False
     skip: bool = False
+    accept: bool = False
 
 
 KIND_TEXTS: dict[ProblemKind, KindText] = {
@@ -295,16 +297,27 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_is_wrong=(
             "Reconciliation found that documents the connector booked for this "
             "order are missing, cancelled or not submitted in ERPNext, or that "
-            "their totals no longer equal what the connector booked from "
-            "Shopify. The listed documents say what differs. The connector "
-            "does not book an event again once it is booked."
+            "their totals no longer equal those the connector booked from "
+            "Shopify or, after an operator accepted the order's documents, "
+            "those accepted. The listed documents say what differs. The "
+            "connector does not book an event again once it is booked."
         ),
         what_to_do=(
             "Compare the listed documents with the Shopify order and the "
             "connector's record of the order, and restore what was changed "
-            "by mistake. A deliberate change, such as a corrected invoice, "
-            "shows here too: the connector cannot tell it apart."
+            "by mistake. If the change was deliberate, such as an invoice "
+            "cancelled and amended to add the buyer's VAT ID, accept the "
+            "documents as they now stand with the order-accept command below: "
+            "reconciliation then compares with them, and later payments and "
+            "deliveries are booked against the accepted Sales Order and Sales "
+            "Invoice."
         ),
+        closing=(
+            "The problem closes by itself once the connector's check passes, "
+            "or when the accept command accepts the documents; no email is "
+            "sent when it closes."
+        ),
+        accept=True,
     ),
     ProblemKind.ORPHANED_SALES_ORDER: KindText(
         title="Sales Order whose Shopify order is gone",
@@ -445,6 +458,9 @@ def render_body(problem: StoredProblem, environment: Environment) -> str:
             _REASON_PLACEHOLDER,
         )
         commands.append(("Skip the halted event", skip))
+    if text.accept:
+        accept = order_command("order-accept", problem.subject, environment)
+        commands.append(("Accept a deliberate correction", accept))
     lines = "".join(
         f"<p>{label}: <code>{html.escape(command)}</code></p>\n"
         for label, command in commands
