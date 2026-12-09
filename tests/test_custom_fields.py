@@ -214,6 +214,46 @@ def test_a_refusal_without_frappe_messages_names_the_status() -> None:
     assert failed.notes == ("POST erpnext.example.com /api/resource/Custom Field 417",)
 
 
+STATUS_LINE = "POST erpnext.example.com /api/resource/Custom Field 417"
+
+
+@pytest.mark.parametrize(
+    ("server_messages", "notes"),
+    [
+        ("not json", (STATUS_LINE,)),
+        (json.dumps({"message": "Duplicate values"}), (STATUS_LINE,)),
+        (json.dumps(["Plain refusal"]), ("Plain refusal",)),
+        (json.dumps([json.dumps({"title": "Refused"})]), (STATUS_LINE,)),
+        (json.dumps([]), (STATUS_LINE,)),
+        (json.dumps([json.dumps({"message": ""}), ""]), (STATUS_LINE,)),
+    ],
+    ids=[
+        "not-json",
+        "an-object",
+        "a-plain-string",
+        "no-message",
+        "an-empty-list",
+        "empty-messages",
+    ],
+)
+def test_a_refusal_falls_back_on_what_frappe_messages_hold(
+    server_messages: str, notes: tuple[str, ...]
+) -> None:
+    refusal = httpx.Response(
+        HTTPStatus.EXPECTATION_FAILED, json={"_server_messages": server_messages}
+    )
+    site = FakeSite(refuse={("Address", CONNECTOR_KEY_FIELD): refusal})
+
+    outcomes = run(site)
+
+    assert (
+        FieldOutcome("Address", CONNECTOR_KEY_FIELD, FieldStatus.FAILED, notes)
+        in outcomes
+    )
+    assert len(site.inserts) == len(ALL_FIELDS)
+    assert len(site.rows) == len(ALL_FIELDS) - 1
+
+
 def timeout() -> httpx.TransportError:
     return httpx.ReadTimeout("timed out")
 
