@@ -59,6 +59,7 @@ from shopify_erpnext_connector.store import (
     OrderMode,
     dry_run,
     open_store,
+    order_settings,
     set_dry_run,
     set_order_mode,
     transaction,
@@ -2409,3 +2410,106 @@ def test_order_mode_needs_a_mode(
 
     assert response.status_code == 400
     assert "mode" in response.json()["error"]
+
+
+def test_order_mode_on_takes_a_given_cutover_and_audits_it(
+    client: httpx.Client, store: sqlite3.Connection, clock: Clock
+) -> None:
+    clock.now = NOW + timedelta(minutes=10)
+
+    response = client.post(
+        "/order-mode",
+        json={"mode": "on", "cutover": "2026-11-13T12:05:00+02:00"},
+        headers=operator(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["cutover_at"] == utc_timestamp(NOW + timedelta(minutes=5))
+    assert audit_rows(store) == [
+        (
+            "alice",
+            "order-mode",
+            {
+                "old": "off",
+                "new": "on",
+                "cutover": utc_timestamp(NOW + timedelta(minutes=5)),
+            },
+        )
+    ]
+
+
+def test_order_mode_on_again_with_a_later_cutover_records_it(
+    client: httpx.Client, store: sqlite3.Connection, clock: Clock
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    post_order_mode(client, "off")
+    clock.now = NOW + timedelta(hours=2)
+
+    response = client.post(
+        "/order-mode",
+        json={"mode": "on", "cutover": "2026-11-13T11:00:00Z"},
+        headers=operator(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["changed"] is True
+    assert response.json()["cutover_at"] == utc_timestamp(NOW + timedelta(hours=1))
+
+
+@pytest.mark.parametrize(
+    "cutover", ["2026-11-13T09:00:00", "yesterday", 1731488400, ""]
+)
+def test_order_mode_needs_a_cutover_with_an_offset(
+    client: httpx.Client, store: sqlite3.Connection, cutover: object
+) -> None:
+    response = client.post(
+        "/order-mode", json={"mode": "on", "cutover": cutover}, headers=operator()
+    )
+
+    assert response.status_code == 400
+    assert "cutover" in response.json()["error"]
+    assert order_settings(store).mode is OrderMode.OFF
+    assert audit_rows(store) == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "cutover", "message"),
+    [
+        ("on", "2026-11-13T10:00:01Z", "future"),
+        ("dry-run", "2026-11-13T09:00:00Z", "only with on"),
+        ("off", "2026-11-13T09:00:00Z", "only with on"),
+    ],
+)
+def test_order_mode_refuses_a_cutover_it_cannot_take(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    mode: str,
+    cutover: str,
+    message: str,
+) -> None:
+    response = client.post(
+        "/order-mode", json={"mode": mode, "cutover": cutover}, headers=operator()
+    )
+
+    assert response.status_code == 409
+    assert message in response.json()["error"]
+    assert order_settings(store).mode is OrderMode.OFF
+    assert audit_rows(store) == []
+
+
+def test_order_mode_refuses_a_cutover_while_orders_are_on(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    before = order_settings(store).cutover_at
+
+    response = client.post(
+        "/order-mode",
+        json={"mode": "on", "cutover": "2026-11-13T09:59:00Z"},
+        headers=operator(),
+    )
+
+    assert response.status_code == 409
+    assert "already on" in response.json()["error"]
+    assert order_settings(store).cutover_at == before
+    assert audit_rows(store) == []

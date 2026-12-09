@@ -62,6 +62,7 @@ CUTOVER = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
 NOW = CUTOVER + timedelta(hours=1)
 SECOND = timedelta(seconds=1)
 MINUTE = timedelta(minutes=1)
+HOUR = timedelta(hours=1)
 TAG = "erpnext:SAL-ORD-2026-00001"
 # The sale `agreement` gives an agreement made without sales.
 ONE_SALE = product_sale(3, 1, "10.00")
@@ -1027,6 +1028,65 @@ def test_dry_run_holds_no_order(tmp_path: Path) -> None:
 
     assert held_order_ids(world.store) == set()
     world.store.close()
+
+
+# Cutover time given by the operator
+
+
+def classifications(world: World) -> dict[str, Classification]:
+    rows = world.store.execute("SELECT order_id, classification FROM orders")
+    return {order_id: Classification(c) for order_id, c in rows}
+
+
+def test_orders_created_after_a_given_cutover_are_the_connectors(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "given.sqlite3")
+    world.store.execute(
+        "UPDATE settings SET order_mode = 'off', order_cutover_at = NULL,"
+        " order_dry_run_started_at = NULL"
+    )
+    turned_on = CUTOVER + 10 * MINUTE
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.ON, turned_on, cutover=CUTOVER)
+    world.shop.add(placed(1001, CUTOVER - MINUTE, updated_at=CUTOVER + MINUTE))
+    world.shop.add(placed(1002, CUTOVER + 5 * MINUTE))
+    world.shop.add(placed(1003, turned_on + MINUTE))
+
+    world.poll()
+
+    assert world.shop.searches[0] == f"updated_at:>='{shopify_time(CUTOVER)}'"
+    assert classifications(world) == {
+        "1001": Classification.PRE_CUTOVER,
+        "1002": Classification.CONNECTOR_OWNED,
+        "1003": Classification.CONNECTOR_OWNED,
+    }
+    world.store.close()
+
+
+def test_a_re_cutover_leaves_orders_of_the_off_window_to_the_old_sync(
+    world: World,
+) -> None:
+    world.shop.add(placed(1001, CUTOVER + MINUTE))
+    world.poll(CUTOVER + 2 * MINUTE)
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.OFF, CUTOVER + HOUR)
+    world.shop.add(placed(1002, CUTOVER + 90 * MINUTE))
+    recutover = CUTOVER + 2 * HOUR
+    world.shop.add(placed(1003, recutover + 30 * MINUTE))
+    turned_on = recutover + HOUR
+    with store_transaction(world.store):
+        set_order_mode(world.store, OrderMode.ON, turned_on, cutover=recutover)
+    world.shop.add(placed(1004, turned_on + MINUTE))
+
+    world.poll(turned_on + 2 * MINUTE)
+
+    assert classifications(world) == {
+        "1001": Classification.CONNECTOR_OWNED,
+        "1002": Classification.PRE_CUTOVER,
+        "1003": Classification.CONNECTOR_OWNED,
+        "1004": Classification.CONNECTOR_OWNED,
+    }
 
 
 # Re-reading one order

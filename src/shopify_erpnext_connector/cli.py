@@ -709,6 +709,12 @@ def _render_order_mode(document: JsonObject) -> str:
     return "\n".join(lines)
 
 
+def _order_mode(values: Mapping[str, object]) -> JsonObject:
+    cutover = values.get("cutover")
+    body = {"mode": str(values["mode"])}
+    return body if cutover is None else body | {"cutover": str(cutover)}
+
+
 @dataclass(frozen=True)
 class _Read:
     """A read command: the API path, its parameters and the text rendering."""
@@ -897,11 +903,14 @@ def _parser() -> argparse.ArgumentParser:
         help="turn order intake and booking off, to dry-run or on",
     )
     order_mode.add_argument("mode", choices=list(OrderMode))
-    order_mode.set_defaults(
-        call=_Write(
-            "/order-mode", _render_order_mode, lambda v: {"mode": str(v["mode"])}
-        )
+    order_mode.add_argument(
+        "--cutover",
+        help="with on: the cutover time, ISO 8601 with a UTC offset such as"
+        " 2026-12-01T09:30:00+02:00 (default: now, or the current cutover"
+        " when orders were on before); not in the future and not earlier"
+        " than the current cutover",
     )
+    order_mode.set_defaults(call=_Write("/order-mode", _render_order_mode, _order_mode))
     return parser
 
 

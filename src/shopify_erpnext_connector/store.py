@@ -383,18 +383,42 @@ def order_settings(connection: sqlite3.Connection) -> OrderSettings:
 
 
 def set_order_mode(
-    connection: sqlite3.Connection, mode: OrderMode, now: datetime
+    connection: sqlite3.Connection,
+    mode: OrderMode,
+    now: datetime,
+    cutover: datetime | None = None,
 ) -> None:
     """Set the order mode; call inside the caller's transaction.
 
     Entering dry-run records its start unless an earlier dry run's is kept.
-    Turning orders on for the first time records the cutover and deletes
-    everything order intake wrote in dry-run, its watermark included, so
-    the poll starts again at the cutover. Dry-run after the cutover raises
-    ValueError: it would re-read orders the connector already owns.
+    Turning orders on for the first time records the cutover, `cutover` or
+    else `now`, and deletes everything order intake wrote in dry-run, its
+    watermark included, so the poll starts again at the cutover. Turning them
+    on again keeps the cutover unless `cutover` gives a new one, as a
+    re-cutover after a rollback does; orders already read keep their
+    classification and the poll its watermark.
+
+    Raises ValueError for dry-run after the cutover, which would re-read
+    orders the connector already owns, and for a `cutover` in the future,
+    earlier than the current one, given while orders are on, or given with
+    another mode than on.
     """
     current = order_settings(connection)
     stamp = utc_timestamp(now)
+    if cutover is not None:
+        if mode is not OrderMode.ON:
+            raise ValueError("a cutover time can be given only with on")
+        if current.mode is OrderMode.ON:
+            raise ValueError(
+                "orders are already on; turn them off before giving a new cutover"
+            )
+        if cutover > now:
+            raise ValueError("the cutover time is in the future")
+        if current.cutover_at is not None and cutover < current.cutover_at:
+            raise ValueError(
+                "the cutover time is earlier than the current cutover at"
+                f" {current.cutover_at.isoformat()}"
+            )
     if mode is OrderMode.DRY_RUN:
         if current.cutover_at is not None:
             raise ValueError("order dry-run is not possible after the cutover")
@@ -412,7 +436,11 @@ def set_order_mode(
         connection.execute("DELETE FROM order_watermark")
         connection.execute(
             "UPDATE settings SET order_cutover_at = ?, order_dry_run_started_at = NULL",
-            (stamp,),
+            (utc_timestamp(cutover or now),),
+        )
+    elif cutover is not None:
+        connection.execute(
+            "UPDATE settings SET order_cutover_at = ?", (utc_timestamp(cutover),)
         )
     connection.execute("UPDATE settings SET order_mode = ?", (mode.value,))
 

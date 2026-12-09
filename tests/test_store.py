@@ -425,6 +425,102 @@ def test_turning_orders_on_again_keeps_the_cutover_and_the_ledger(
     assert order_ids(store, "orders") == [ORDER_ID]
 
 
+def test_turning_orders_on_with_a_past_cutover_records_it(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.DRY_RUN, NOW)
+    add_order(store, ORDER_ID, dry=True)
+    given = NOW + timedelta(hours=1)
+
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW + timedelta(hours=2), cutover=given)
+
+    settings = order_settings(store)
+    assert settings.mode is OrderMode.ON
+    assert settings.cutover_at == given
+    assert order_ids(store, "orders") == []
+
+
+def test_a_cutover_in_the_future_is_refused(store: sqlite3.Connection) -> None:
+    with pytest.raises(ValueError, match="future"), transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW, cutover=NOW + timedelta(seconds=1))
+
+    assert order_settings(store).mode is OrderMode.OFF
+    assert order_settings(store).cutover_at is None
+
+
+def test_turning_orders_on_again_with_a_later_cutover_records_it(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+    add_order(store, ORDER_ID, dry=False)
+    store.execute(
+        "INSERT INTO order_watermark (id, updated_at) VALUES (1, ?)",
+        (utc_timestamp(NOW + timedelta(minutes=30)),),
+    )
+    with transaction(store):
+        set_order_mode(store, OrderMode.OFF, NOW + timedelta(hours=1))
+    recutover = NOW + timedelta(hours=2)
+
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW + timedelta(hours=3), cutover=recutover)
+
+    assert order_settings(store).cutover_at == recutover
+    assert order_ids(store, "orders") == [ORDER_ID]
+    assert store.execute("SELECT updated_at FROM order_watermark").fetchone() == (
+        utc_timestamp(NOW + timedelta(minutes=30)),
+    )
+
+
+def test_a_new_cutover_earlier_than_the_current_one_is_refused(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+    with transaction(store):
+        set_order_mode(store, OrderMode.OFF, NOW + timedelta(hours=1))
+
+    with pytest.raises(ValueError, match="earlier"), transaction(store):
+        set_order_mode(
+            store,
+            OrderMode.ON,
+            NOW + timedelta(hours=2),
+            cutover=NOW - timedelta(seconds=1),
+        )
+
+    assert order_settings(store).mode is OrderMode.OFF
+    assert order_settings(store).cutover_at == NOW
+
+
+def test_a_cutover_is_refused_while_orders_are_on(store: sqlite3.Connection) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+
+    with pytest.raises(ValueError, match="already on"), transaction(store):
+        set_order_mode(
+            store,
+            OrderMode.ON,
+            NOW + timedelta(hours=2),
+            cutover=NOW + timedelta(hours=1),
+        )
+
+    assert order_settings(store).cutover_at == NOW
+
+
+@pytest.mark.parametrize("mode", [OrderMode.OFF, OrderMode.DRY_RUN])
+def test_a_cutover_is_refused_unless_orders_are_turned_on(
+    store: sqlite3.Connection, mode: OrderMode
+) -> None:
+    with pytest.raises(ValueError, match="only with on"), transaction(store):
+        set_order_mode(store, mode, NOW, cutover=NOW - timedelta(hours=1))
+
+    settings = order_settings(store)
+    assert settings.mode is OrderMode.OFF
+    assert settings.dry_run_started_at is None
+
+
 def test_dry_run_is_refused_after_the_cutover(store: sqlite3.Connection) -> None:
     with transaction(store):
         set_order_mode(store, OrderMode.ON, NOW)

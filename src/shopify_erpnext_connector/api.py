@@ -853,14 +853,25 @@ class ApiServer:
                 HTTPStatus.CONFLICT,
                 "the configuration has no [orders] section; orders can only be off",
             )
+        given = request.body.get("cutover")
+        try:
+            cutover = None if given is None else _aware_moment(given)
+        except ValueError:
+            return self.error(
+                HTTPStatus.BAD_REQUEST,
+                "'cutover' must be an ISO 8601 time with a UTC offset",
+            )
         connection = request.connection
         was = order_settings(connection).mode
-        if mode is not was:
+        if mode is not was or cutover is not None:
             try:
-                set_order_mode(connection, mode, self._clock())
+                set_order_mode(connection, mode, self._clock(), cutover)
             except ValueError as error:
                 return self.error(HTTPStatus.CONFLICT, str(error))
-            self.audit_mutation(request, ORDER_MODE_ACTION, {"old": was, "new": mode})
+            detail: dict[str, object] = {"old": was, "new": mode}
+            if cutover is not None:
+                detail["cutover"] = utc_timestamp(cutover)
+            self.audit_mutation(request, ORDER_MODE_ACTION, detail)
         settings = order_settings(connection)
         return self.json(
             HTTPStatus.OK,
@@ -1079,6 +1090,16 @@ def _events_json(events: Sequence[LedgerEvent]) -> list[dict[str, object]]:
         }
         for e in events
     ]
+
+
+def _aware_moment(value: object) -> datetime:
+    """The time an ISO 8601 string with a UTC offset names; ValueError if not."""
+    if not isinstance(value, str):
+        raise ValueError("not a string")
+    moment = datetime.fromisoformat(value)
+    if moment.utcoffset() is None:
+        raise ValueError("no UTC offset")
+    return moment
 
 
 def _optional_timestamp(moment: datetime | None) -> str | None:

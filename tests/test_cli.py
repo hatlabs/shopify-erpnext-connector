@@ -58,6 +58,7 @@ from shopify_erpnext_connector.store import (
     OrderMode,
     dry_run,
     open_store,
+    order_settings,
     set_dry_run,
     set_order_mode,
     transaction,
@@ -2059,6 +2060,48 @@ def test_order_mode_on_names_the_cutover(
         f"Cutover: {cutover}",
     ]
     assert state.posted == [("/order-mode", {"mode": "on"})]
+
+
+def test_order_mode_on_passes_a_given_cutover(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "order_mode": "on",
+            "changed": True,
+            "cutover_at": utc_timestamp(NOW),
+            "dry_run_started_at": None,
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+    given = "2026-11-12T12:00:00+02:00"
+
+    code, out, err = run(capsys, "order-mode", "on", "--cutover", given)
+
+    assert code == 0, err
+    assert out.splitlines()[-1] == f"Cutover: {utc_timestamp(NOW)}"
+    assert state.posted == [("/order-mode", {"mode": "on", "cutover": given})]
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_order_mode_on_records_the_given_cutover(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(
+        capsys, "order-mode", "on", "--cutover", "2026-01-02T03:04:05+00:00"
+    )
+
+    assert code == 0, err
+    assert out.splitlines()[-1] == "Cutover: 2026-01-02T03:04:05.000000Z"
+    assert order_settings(store).cutover_at == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    assert audit_rows(store) == [("alice", "order-mode")]
 
 
 @pytest.mark.usefixtures("connected")
