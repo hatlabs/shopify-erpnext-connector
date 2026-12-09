@@ -1,7 +1,9 @@
 """The `shopify-erpnext-connector` executable.
 
-`serve` runs the connector service; the other commands are the operator CLI,
-which reads and changes a connector through its API. Each environment's URL
+`serve` runs the connector service; `create-fields` creates the connector's
+custom fields in ERPNext directly, as an ERPNext administrator; the other
+commands are the operator CLI, which reads and changes a connector through
+its API. Each environment's URL
 and token file come from `CONNECTOR_<ENV>_URL` and `CONNECTOR_<ENV>_TOKEN_FILE`;
 the token itself is read only from that file, never from a variable or an
 argument. `--env` selects the environment, defaulting to `CONNECTOR_ENV` and
@@ -34,8 +36,15 @@ from shopify_erpnext_connector.config import (
     ConfigError,
     Environment,
     Secret,
+    check_erpnext_url,
     read_secret,
 )
+from shopify_erpnext_connector.custom_fields import (
+    FieldOutcome,
+    FieldStatus,
+    create_fields,
+)
+from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.problems import CLI_NAME
 from shopify_erpnext_connector.retry import CALL_WORST_CASE_SECONDS
 from shopify_erpnext_connector.service import serve
@@ -44,6 +53,7 @@ from shopify_erpnext_connector.worker import PassResult
 
 ENV_VARIABLE = "CONNECTOR_ENV"
 SERVE_COMMAND = "serve"
+CREATE_FIELDS_COMMAND = "create-fields"
 DEFAULT_ENVIRONMENT = Environment.STAGING
 REQUEST_TIMEOUT_SECONDS = 30.0
 # A mutation's answer can wait for the connector's pass to release its lock.
@@ -61,7 +71,7 @@ _ORDER_HELP = (
     " (quoted: the shell reads an unquoted # as a comment)"
 )
 # Visible ASCII: what an HTTP header value can carry unchanged.
-_BEARER_TOKEN = re.compile(r"[!-~]+")
+_HEADER_TOKEN = re.compile(r"[!-~]+")
 
 JsonObject = Mapping[str, object]
 _T = TypeVar("_T")
@@ -120,7 +130,7 @@ def resolve_target(
     except ConfigError as error:
         raise CliError(f"operator token: {error}") from None
     # The transport's error for an illegal header value quotes the value.
-    if not _BEARER_TOKEN.fullmatch(token.reveal()):
+    if not _HEADER_TOKEN.fullmatch(token.reveal()):
         raise CliError(
             f"operator token: {token_file} holds characters a bearer token cannot carry"
         )
@@ -1028,6 +1038,35 @@ def _parser() -> argparse.ArgumentParser:
             "/order-mode", _render_order_mode, _order_mode, check=_check_cutover
         )
     )
+    fields = commands.add_parser(
+        CREATE_FIELDS_COMMAND,
+        help="create the connector's custom fields in ERPNext, as an ERPNext"
+        " administrator",
+        description="Create the custom fields the connector needs in the ERPNext"
+        " at --erpnext-url, talking to ERPNext directly rather than to a"
+        " connector. Fields that exist are left as they are and reported, with"
+        " any property that differs from the connector's definition. If ERPNext"
+        " restricts the administrator to certain IP addresses, run it from one"
+        " of them. Exits non-zero if any field could not be created.",
+    )
+    fields.add_argument(
+        "--erpnext-url",
+        required=True,
+        help="the ERPNext base URL, such as https://erpnext.example.com; the"
+        " command writes to this ERPNext",
+    )
+    fields.add_argument(
+        "--api-key-file",
+        type=Path,
+        required=True,
+        help="file holding an ERPNext administrator's API key",
+    )
+    fields.add_argument(
+        "--api-secret-file",
+        type=Path,
+        required=True,
+        help="file holding that administrator's API secret",
+    )
     return parser
 
 
@@ -1041,6 +1080,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if values.get("json"):
             parser.error("serve has no --json output")
         return serve()
+    if values["command"] == CREATE_FIELDS_COMMAND:
+        if env_option is not None or values.get("json"):
+            parser.error(
+                f"{CREATE_FIELDS_COMMAND} talks to ERPNext, not to a connector;"
+                " it takes no --env or --json"
+            )
+        return _create_fields(values)
     call: _Read | _Write = values["call"]
     try:
         target = resolve_target(
@@ -1063,6 +1109,53 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fail(f"{target.environment}: {error}")
     print(output)
     return os.EX_OK
+
+
+def _create_fields(values: Mapping[str, object]) -> int:
+    try:
+        url = check_erpnext_url(str(values["erpnext_url"]))
+    except ValueError as error:
+        return _fail(f"--erpnext-url {error}")
+    try:
+        api_key = _header_secret(Path(str(values["api_key_file"])), "API key")
+        api_secret = _header_secret(Path(str(values["api_secret_file"])), "API secret")
+    except CliError as error:
+        return _fail(str(error))
+    with httpx.Client(base_url=url, timeout=REQUEST_TIMEOUT_SECONDS) as http:
+        erpnext = ErpNextClient(url, api_key, api_secret, http)
+        try:
+            outcomes = create_fields(erpnext)
+        except ErpNextError as error:
+            return _fail(f"cannot read ERPNext's custom fields: {error}")
+    for outcome in outcomes:
+        print(_field_line(outcome))
+    failed = sum(outcome.status is FieldStatus.FAILED for outcome in outcomes)
+    if failed:
+        noun = "field" if failed == 1 else "fields"
+        return _fail(f"{failed} {noun} could not be created")
+    return os.EX_OK
+
+
+def _header_secret(path: Path, what: str) -> Secret:
+    """The secret in `path`, refused if an HTTP header cannot carry it."""
+    try:
+        secret = read_secret(path)
+    except ConfigError as error:
+        raise CliError(f"{what}: {error}") from None
+    # The transport's error for an illegal header value quotes the value.
+    if not _HEADER_TOKEN.fullmatch(secret.reveal()):
+        raise CliError(f"{what}: {path} holds characters a header cannot carry")
+    return secret
+
+
+def _field_line(outcome: FieldOutcome) -> str:
+    line = f"{outcome.doctype} {outcome.fieldname}: {outcome.status}"
+    if not outcome.notes:
+        return line
+    notes = "; ".join(outcome.notes)
+    if outcome.status is FieldStatus.EXISTS:
+        return f"{line}, differs: {notes}"
+    return f"{line}: {notes}"
 
 
 def _fail(message: str) -> int:
