@@ -3,6 +3,7 @@ import logging
 import socket
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import replace
@@ -12,14 +13,17 @@ from pathlib import Path
 
 import httpx
 import pytest
+from erpnext_documents import FakeDocuments, fake_erpnext
 from helpers import FakeWorker, PassRequest, make_config, make_orders_config
 from order_ledger import (
+    BOOKED_TOTALS,
     LATER_PAYMENT,
     ORDER_ID,
     ORDER_NAME,
     OTHER_ORDER_ID,
     PAYMENT,
     PLACEMENT,
+    add_amended_invoice,
     add_event,
     add_order,
     add_placement,
@@ -29,6 +33,7 @@ from order_ledger import NOW as LEDGER_TIME
 
 from shopify_erpnext_connector import api
 from shopify_erpnext_connector.api import (
+    ACCEPT_READ_DEADLINE_SECONDS,
     ENVIRONMENT_HEADER,
     MAX_BODY_BYTES,
     METRICS_CONTENT_TYPE,
@@ -48,11 +53,18 @@ from shopify_erpnext_connector.decisions import Decision, save_decisions
 from shopify_erpnext_connector.intake import (
     ORDER_GID_PREFIX,
     EventStatus,
+    RecordEntry,
     append_record,
     order_record,
 )
 from shopify_erpnext_connector.poller import clear_dirty, dirty_items, mark_dirty
-from shopify_erpnext_connector.problems import Problem, ProblemKind, record_check
+from shopify_erpnext_connector.problems import (
+    Problem,
+    ProblemKind,
+    get_problem,
+    open_problems,
+    record_check,
+)
 from shopify_erpnext_connector.push import PushOutcome
 from shopify_erpnext_connector.retry import READ_TIMEOUT_SECONDS
 from shopify_erpnext_connector.store import (
@@ -72,6 +84,8 @@ ALICE_TOKEN = "test-alice-token"
 REQUEST_TIMEOUT_SECONDS = 0.5
 WRITER_LOCK_TIMEOUT_SECONDS = 0.5
 PASS_WAIT_TIMEOUT_SECONDS = 0.5
+# The longest a test holds the fake ERPNext's answer back.
+SLOW_ERPNEXT_SECONDS = 10.0
 BOB_TOKEN = "test-bob-token"
 METRICS_TOKEN = "test-metrics-token"
 # Kept apart from its value so the fixture check's header pattern stays meaningful.
@@ -118,11 +132,23 @@ def orders_config() -> OrdersConfig | None:
 
 
 @pytest.fixture
+def documents() -> FakeDocuments:
+    return FakeDocuments()
+
+
+@pytest.fixture
+def accept_read_deadline() -> float:
+    return ACCEPT_READ_DEADLINE_SECONDS
+
+
+@pytest.fixture
 def server(
     store_path: Path,
     worker: FakeWorker,
     clock: Clock,
     orders_config: OrdersConfig | None,
+    documents: FakeDocuments,
+    accept_read_deadline: float,
 ) -> Iterator[ApiServer]:
     config = make_config()
     config = replace(
@@ -139,10 +165,12 @@ def server(
     server = ApiServer(
         config,
         worker,
+        fake_erpnext(config, documents),
         clock=clock,
         request_timeout=REQUEST_TIMEOUT_SECONDS,
         writer_lock_timeout=WRITER_LOCK_TIMEOUT_SECONDS,
         pass_wait_timeout=PASS_WAIT_TIMEOUT_SECONDS,
+        accept_read_deadline=accept_read_deadline,
     )
     server.start()
     yield server
@@ -622,7 +650,7 @@ def test_production_metrics_carry_the_environment_label(
         store_path=store_path,
         api=ApiConfig(port=0),
     )
-    server = ApiServer(config, worker)
+    server = ApiServer(config, worker, fake_erpnext(config, FakeDocuments()))
     server.start()
     try:
         with httpx.Client(base_url=f"http://127.0.0.1:{server.port}") as client:
@@ -2320,6 +2348,285 @@ def test_order_skip_needs_an_event(
 
     assert response.status_code == 400
     assert "event" in response.json()["error"]
+
+
+def amended_invoice(store: sqlite3.Connection, documents: FakeDocuments) -> None:
+    add_amended_invoice(store, documents, now=NOW)
+
+
+def accept_order(
+    client: httpx.Client, reference: object = ORDER_NAME
+) -> httpx.Response:
+    return client.post(
+        "/order/accept", json={"order": reference}, headers=operator(BOB_TOKEN)
+    )
+
+
+def acceptances(store: sqlite3.Connection) -> list[RecordEntry]:
+    return [e for e in order_record(store, ORDER_ID) if e.action == "accepted"]
+
+
+def test_order_accept_records_the_documents_and_closes_the_divergence(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    worker: FakeWorker,
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+
+    response = accept_order(client)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["order"]["order_id"] == ORDER_ID
+    assert body["documents"] == [
+        {
+            "doctype": "Sales Order",
+            "booked": "SO-0001",
+            "accepted": "SO-0001",
+            "totals": BOOKED_TOTALS,
+        },
+        {
+            "doctype": "Sales Invoice",
+            "booked": "SI-0001",
+            "accepted": "SI-0001-1",
+            "totals": {"grand_total": "50.00"},
+        },
+    ]
+    assert body["problems"] == []
+    assert worker.requests == []
+    assert audit_rows(store) == [
+        (
+            "bob",
+            "order-accept",
+            {"order_id": ORDER_ID, "documents": body["documents"]},
+        )
+    ]
+    (entry,) = acceptances(store)
+    assert entry.operator == "bob"
+
+
+def test_order_shows_the_accepted_invoice_after_accepting(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+
+    assert accept_order(client).status_code == 200
+
+    shown = get_order(client, ORDER_NAME).json()["order"]
+    assert (shown["sales_order"], shown["sales_invoice"]) == ("SO-0001", "SI-0001-1")
+
+
+def test_order_accept_answers_with_the_accepted_sales_order(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+    (sales_order,) = documents.docs["Sales Order"]
+    sales_order["docstatus"] = 2
+    documents.docs["Sales Order"].append(
+        {
+            "name": "SO-0001-1",
+            "docstatus": 1,
+            "amended_from": "SO-0001",
+            "grand_total": 46.0,
+        }
+    )
+
+    response = accept_order(client)
+
+    assert response.status_code == 200
+    answered = response.json()["order"]
+    assert (answered["sales_order"], answered["sales_invoice"]) == (
+        "SO-0001-1",
+        "SI-0001-1",
+    )
+
+
+def test_order_accept_without_a_divergence_is_a_conflict(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+    record_check(store, ProblemKind.ORDER_DIVERGED, [], NOW)
+    documents.requests.clear()
+
+    response = accept_order(client)
+
+    assert response.status_code == 409
+    assert "diverged" in response.json()["error"]
+    assert audit_rows(store) == []
+    assert acceptances(store) == []
+    assert documents.requests == []
+
+
+@pytest.mark.parametrize("mode", [OrderMode.OFF, OrderMode.DRY_RUN])
+def test_order_accept_outside_order_mode_on_is_a_conflict(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    mode: OrderMode,
+) -> None:
+    if mode is not OrderMode.OFF:
+        orders_mode(store, mode)
+    amended_invoice(store, documents)
+
+    response = accept_order(client)
+
+    assert response.status_code == 409
+    assert str(mode) in response.json()["error"]
+    assert audit_rows(store) == []
+    assert acceptances(store) == []
+
+
+@pytest.mark.parametrize("orders_config", [None])
+def test_order_accept_without_an_orders_section_is_a_conflict(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+
+    response = accept_order(client)
+
+    assert response.status_code == 409
+    assert "[orders]" in response.json()["error"]
+
+
+@pytest.mark.parametrize(
+    ("reference", "status"), [("#9999", 404), ("", 400), (None, 400)]
+)
+def test_order_accept_needs_a_known_order(
+    client: httpx.Client, store: sqlite3.Connection, reference: object, status: int
+) -> None:
+    orders_mode(store, OrderMode.ON)
+
+    assert accept_order(client, reference).status_code == status
+    assert audit_rows(store) == []
+
+
+def test_order_accept_while_erpnext_fails_writes_nothing(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+    documents.down = True
+
+    response = accept_order(client)
+
+    assert response.status_code == 502
+    assert "ERPNext" in response.json()["error"]
+    assert audit_rows(store) == []
+    assert acceptances(store) == []
+    problem = get_problem(store, ProblemKind.ORDER_DIVERGED, ORDER_ID)
+    assert problem is not None and problem.resolved_at is None
+
+
+def test_order_accept_when_erpnext_fails_part_way_writes_nothing(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+
+    def fail_after_the_first_read() -> None:
+        documents.down = len(documents.requests) > 1
+
+    documents.hold = fail_after_the_first_read
+
+    response = accept_order(client)
+
+    assert response.status_code == 502
+    assert audit_rows(store) == []
+    assert acceptances(store) == []
+    assert get_order(client, ORDER_NAME).json()["order"]["sales_invoice"] == "SI-0001"
+    assert [p.kind for p in open_problems(store)] == [ProblemKind.ORDER_DIVERGED]
+
+
+@pytest.mark.parametrize("accept_read_deadline", [0.05])
+def test_order_accept_past_its_read_deadline_is_unavailable_and_writes_nothing(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+    documents.hold = lambda: time.sleep(0.1)
+
+    response = accept_order(client)
+
+    assert response.status_code == 503
+    assert "ERPNext" in response.json()["error"]
+    assert len(documents.requests) == 1
+    assert audit_rows(store) == []
+    assert acceptances(store) == []
+    assert get_order(client, ORDER_NAME).json()["order"]["sales_invoice"] == "SI-0001"
+    assert [p.kind for p in open_problems(store)] == [ProblemKind.ORDER_DIVERGED]
+
+
+def test_dry_run_is_set_while_an_accept_waits_on_erpnext(
+    server: ApiServer,
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+    reading, release = threading.Event(), threading.Event()
+
+    def slow() -> None:
+        reading.set()
+        release.wait(SLOW_ERPNEXT_SECONDS)
+
+    documents.hold = slow
+    accepted: list[httpx.Response] = []
+
+    def accept() -> None:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.port}") as other:
+            accepted.append(accept_order(other))
+
+    thread = threading.Thread(target=accept)
+    thread.start()
+    try:
+        assert reading.wait(SLOW_ERPNEXT_SECONDS)
+        response = client.post("/dry-run", json={"on": False}, headers=operator())
+    finally:
+        release.set()
+        thread.join()
+
+    assert response.status_code == 200
+    assert [r.status_code for r in accepted] == [200]
+
+
+def test_order_accept_of_documents_that_would_still_diverge_is_a_conflict(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+    documents.doc("Sales Invoice", "SI-0001-1")["docstatus"] = 0
+
+    response = accept_order(client)
+
+    assert response.status_code == 409
+    assert "SI-0001-1: not submitted" in response.json()["error"]
+    assert audit_rows(store) == []
+    assert acceptances(store) == []
+    assert [p.kind for p in open_problems(store)] == [ProblemKind.ORDER_DIVERGED]
+
+
+def test_order_accept_while_a_pass_holds_the_lock_is_refused(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    worker: FakeWorker,
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+
+    with worker.writer_lock:
+        response = accept_order(client)
+
+    assert response.status_code == 503
+    assert audit_rows(store) == []
+    assert acceptances(store) == []
 
 
 def post_order_mode(

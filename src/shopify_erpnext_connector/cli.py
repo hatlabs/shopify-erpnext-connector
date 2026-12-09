@@ -25,6 +25,7 @@ from typing import ClassVar, TypeVar
 import httpx
 
 from shopify_erpnext_connector.api import (
+    ACCEPT_READ_DEADLINE_SECONDS,
     ENVIRONMENT_HEADER,
     PASS_WAIT_TIMEOUT_SECONDS,
     WRITER_LOCK_TIMEOUT_SECONDS,
@@ -36,6 +37,7 @@ from shopify_erpnext_connector.config import (
     read_secret,
 )
 from shopify_erpnext_connector.problems import CLI_NAME
+from shopify_erpnext_connector.retry import CALL_WORST_CASE_SECONDS
 from shopify_erpnext_connector.service import serve
 from shopify_erpnext_connector.store import OrderMode
 from shopify_erpnext_connector.worker import PassResult
@@ -48,6 +50,11 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 MUTATION_TIMEOUT_SECONDS = WRITER_LOCK_TIMEOUT_SECONDS + REQUEST_TIMEOUT_SECONDS
 # `push` and `rerun` then wait for the pass they asked for.
 WAITING_MUTATION_TIMEOUT_SECONDS = MUTATION_TIMEOUT_SECONDS + PASS_WAIT_TIMEOUT_SECONDS
+# `order-accept` then reads ERPNext until its deadline, and the last read
+# started may take its worst case.
+ORDER_ACCEPT_TIMEOUT_SECONDS = (
+    MUTATION_TIMEOUT_SECONDS + ACCEPT_READ_DEADLINE_SECONDS + CALL_WORST_CASE_SECONDS
+)
 EXIT_FAILURE = 1
 _ORDER_HELP = (
     "the order's numeric Shopify ID, or its name such as '#1001'"
@@ -727,6 +734,29 @@ def _render_order_skip(document: JsonObject) -> str:
     )
 
 
+def _accepted_line(accepted: JsonObject) -> str:
+    booked = f"{accepted.get('doctype')} {accepted.get('booked')}"
+    name = accepted.get("accepted")
+    if name is None:
+        return f"{booked}: none"
+    totals = ", ".join(f"{k} {v}" for k, v in _object(accepted, "totals").items())
+    return f"{booked}: {name}" + (f" ({totals})" if totals else "")
+
+
+def _render_order_accept(document: JsonObject) -> str:
+    accepted = [_accepted_line(d) for d in _objects(document, "documents")]
+    problems = _objects(document, "problems")
+    return "\n".join(
+        [
+            _environment_line(document),
+            _order_line(document),
+            *_section("Accepted as they stand in ERPNext", accepted),
+            "The order's documents now match; its divergence is closed.",
+            *_section("Open problems", [_open_problem_line(p) for p in problems]),
+        ]
+    )
+
+
 def _render_order_mode(document: JsonObject) -> str:
     mode = _field(document, "order_mode", str)
     if not _field(document, "changed", bool):
@@ -963,6 +993,21 @@ def _parser() -> argparse.ArgumentParser:
                 "event": str(v["event"]),
                 "reason": str(v["reason"]),
             },
+        )
+    )
+    order_accept = commands.add_parser(
+        "order-accept",
+        parents=[common],
+        help="accept an order's documents as corrected in ERPNext, closing"
+        " its divergence",
+    )
+    order_accept.add_argument("order", help=_ORDER_HELP)
+    order_accept.set_defaults(
+        call=_Write(
+            "/order/accept",
+            _render_order_accept,
+            lambda v: {"order": str(v["order"])},
+            ORDER_ACCEPT_TIMEOUT_SECONDS,
         )
     )
     order_mode = commands.add_parser(

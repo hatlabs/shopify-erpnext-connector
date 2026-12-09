@@ -4,7 +4,11 @@ events and its problems, for tests of the operator's order commands."""
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
-from shopify_erpnext_connector.intake import EventStatus
+from erpnext_documents import FakeDocuments
+
+from shopify_erpnext_connector.booking import document_key
+from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD, Document
+from shopify_erpnext_connector.intake import EventStatus, append_record
 from shopify_erpnext_connector.problems import Problem, ProblemKind, record_found
 from shopify_erpnext_connector.store import transaction, utc_timestamp
 
@@ -95,3 +99,49 @@ def open_problem(
 ) -> None:
     with transaction(store):
         record_found(store, [Problem(kind, subject, {"Order": ORDER_NAME})], now)
+
+
+BOOKED_TOTALS = {"grand_total": "46.00"}
+
+
+def add_amended_invoice(
+    store: sqlite3.Connection, documents: FakeDocuments, now: datetime = NOW
+) -> None:
+    """Order #1001 booked as SO-0001 and SI-0001; its invoice since cancelled
+    and amended as SI-0001-1 with another total, its divergence open."""
+    add_order(store, sales_order="SO-0001", sales_invoice="SI-0001")
+    add_placement(store)
+    append_record(
+        store,
+        ORDER_ID,
+        NOW,
+        "booked",
+        {
+            "event": PLACEMENT,
+            "sales order": "SO-0001",
+            "sales invoice": "SI-0001",
+            "totals": BOOKED_TOTALS,
+        },
+    )
+
+    def booked(doctype: str, name: str, docstatus: int) -> Document:
+        return {
+            "name": name,
+            "docstatus": docstatus,
+            CONNECTOR_KEY_FIELD: document_key(PLACEMENT, doctype),
+            "grand_total": 46.0,
+        }
+
+    documents.docs = {
+        "Sales Order": [booked("Sales Order", "SO-0001", 1)],
+        "Sales Invoice": [
+            booked("Sales Invoice", "SI-0001", 2),
+            {
+                "name": "SI-0001-1",
+                "docstatus": 1,
+                "amended_from": "SI-0001",
+                "grand_total": 50.0,
+            },
+        ],
+    }
+    open_problem(store, ProblemKind.ORDER_DIVERGED, now=now)

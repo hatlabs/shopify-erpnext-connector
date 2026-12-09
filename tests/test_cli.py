@@ -14,6 +14,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from erpnext_documents import FakeDocuments, fake_erpnext
 from helpers import FakeWorker, make_config, make_orders_config
 from order_ledger import (
     LATER_PAYMENT,
@@ -21,6 +22,7 @@ from order_ledger import (
     ORDER_NAME,
     PAYMENT,
     PLACEMENT,
+    add_amended_invoice,
     add_event,
     add_order,
     add_placement,
@@ -30,6 +32,7 @@ from order_ledger import NOW as LEDGER_TIME
 
 from shopify_erpnext_connector import cli
 from shopify_erpnext_connector.api import (
+    ACCEPT_READ_DEADLINE_SECONDS,
     ENVIRONMENT_HEADER,
     PASS_WAIT_TIMEOUT_SECONDS,
     WRITER_LOCK_TIMEOUT_SECONDS,
@@ -54,6 +57,11 @@ from shopify_erpnext_connector.problems import (
     show_command,
 )
 from shopify_erpnext_connector.push import PushOutcome
+from shopify_erpnext_connector.retry import (
+    CONNECT_TIMEOUT_SECONDS,
+    MAX_ATTEMPTS,
+    READ_TIMEOUT_SECONDS,
+)
 from shopify_erpnext_connector.store import (
     OrderMode,
     dry_run,
@@ -179,8 +187,16 @@ def worker() -> FakeWorker:
 
 
 @pytest.fixture
+def documents() -> FakeDocuments:
+    return FakeDocuments()
+
+
+@pytest.fixture
 def api(
-    store_path: Path, orders_config: OrdersConfig | None, worker: FakeWorker
+    store_path: Path,
+    orders_config: OrdersConfig | None,
+    worker: FakeWorker,
+    documents: FakeDocuments,
 ) -> Iterator[ApiServer]:
     config = make_config()
     config = replace(
@@ -192,7 +208,7 @@ def api(
             config.secrets, operator_tokens={"alice": Secret(OPERATOR_TOKEN)}
         ),
     )
-    server = ApiServer(config, worker)
+    server = ApiServer(config, worker, fake_erpnext(config, documents))
     server.start()
     yield server
     server.close()
@@ -803,6 +819,7 @@ def test_the_command_in_a_production_email_asks_production(
             ),
         ),
         FakeWorker(),
+        fake_erpnext(config, FakeDocuments()),
     )
     production.start()
     try:
@@ -1299,6 +1316,7 @@ def test_a_mutation_posts_its_body_with_the_token_and_environment(
         ["rerun", f"unbound_sku:{VARIANT}"],
         ["order-rerun", ORDER_ID],
         ["order-skip", ORDER_ID, PAYMENT, "--reason", "Paid by hand"],
+        ["order-accept", ORDER_ID],
         ["order-mode", "on"],
     ],
 )
@@ -1410,6 +1428,37 @@ def test_a_mutation_outwaits_the_connectors_wait_for_a_pass(
 def test_a_command_that_waits_for_a_pass_outwaits_the_connector() -> None:
     assert cli.WAITING_MUTATION_TIMEOUT_SECONDS > (
         WRITER_LOCK_TIMEOUT_SECONDS + PASS_WAIT_TIMEOUT_SECONDS
+    )
+
+
+def test_order_accept_outwaits_the_connectors_erpnext_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure(monkeypatch, tmp_path, "http://connector.example.com")
+    timeouts: list[object] = []
+
+    def post(url: str, **kwargs: object) -> httpx.Response:
+        timeouts.append(kwargs["timeout"])
+        document = {
+            "environment": "staging",
+            "order": {"order_id": ORDER_ID, "name": ORDER_NAME},
+            "documents": [],
+            "problems": [],
+        }
+        return httpx.Response(200, json=document)
+
+    monkeypatch.setattr(httpx, "post", post)
+
+    code, _, err = run(capsys, "order-accept", ORDER_ID)
+
+    assert code == 0, err
+    assert timeouts == [cli.ORDER_ACCEPT_TIMEOUT_SECONDS]
+    assert cli.ORDER_ACCEPT_TIMEOUT_SECONDS > (
+        WRITER_LOCK_TIMEOUT_SECONDS
+        + ACCEPT_READ_DEADLINE_SECONDS
+        + MAX_ATTEMPTS * (CONNECT_TIMEOUT_SECONDS + READ_TIMEOUT_SECONDS)
     )
 
 
@@ -2057,6 +2106,79 @@ def test_order_skip_posts_the_order_event_and_reason(
     assert state.posted == [
         ("/order/skip", {"order": ORDER_NAME, "event": PAYMENT, "reason": "Gift"})
     ]
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_order_accept_shows_what_was_accepted_per_document(
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    orders_on(store)
+    add_amended_invoice(store, documents)
+
+    code, out, err = run(capsys, "order-accept", ORDER_NAME)
+
+    assert code == 0, err
+    assert out.splitlines() == [
+        "Environment: staging",
+        f"Order: {ORDER_NAME} ({ORDER_ID})",
+        "Accepted as they stand in ERPNext:",
+        "  Sales Order SO-0001: SO-0001 (grand_total 46.00)",
+        "  Sales Invoice SI-0001: SI-0001-1 (grand_total 50.00)",
+        "The order's documents now match; its divergence is closed.",
+        "Open problems: none",
+    ]
+    assert audit_rows(store) == [("alice", "order-accept")]
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_order_accept_without_a_divergence_is_reported(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    orders_on(store)
+    add_order(store)
+
+    code, out, err = run(capsys, "order-accept", ORDER_ID)
+
+    assert code == cli.EXIT_FAILURE
+    assert out == ""
+    assert "409" in err
+    assert "nothing to accept" in err
+
+
+def test_order_accept_names_a_document_none_stands_for(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "order": {"order_id": ORDER_ID, "name": ORDER_NAME},
+            "documents": [
+                {
+                    "doctype": "Delivery Note",
+                    "booked": "DN-0001",
+                    "accepted": None,
+                    "totals": {},
+                }
+            ],
+            "problems": [],
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "order-accept", ORDER_NAME)
+
+    assert code == 0, err
+    assert "  Delivery Note DN-0001: none" in out.splitlines()
+    assert state.posted == [("/order/accept", {"order": ORDER_NAME})]
 
 
 @pytest.mark.parametrize("orders_config", [make_orders_config()])

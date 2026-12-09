@@ -5,10 +5,13 @@ An order is named by Shopify's numeric order ID or by its name, such as
 order's record with the operator's name; the caller writes the audit row.
 They resolve the order's problems in that transaction too, since booking's
 checks would not resolve them: a halted order is never booked again, and a
-skipped event is never booked at all.
+skipped event is never booked at all. Accepting an order's documents
+records what the caller read from ERPNext (`standing_documents`), outside
+the transaction, and resolves its divergence at once.
 """
 
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -34,10 +37,17 @@ from shopify_erpnext_connector.problems import (
     StoredProblem,
     get_problem,
 )
+from shopify_erpnext_connector.reconcile import (
+    ACCEPTED_RECORD_ACTION,
+    StandingDocument,
+    acceptance_detail,
+)
 from shopify_erpnext_connector.store import utc_timestamp
 
 RERUN_RECORD_ACTION = "rerun"
 SKIP_RECORD_ACTION = "skipped"
+# The order's ledger column naming each document later bookings use.
+_LEDGER_COLUMNS = {"Sales Order": "sales_order", "Sales Invoice": "sales_invoice"}
 
 
 @dataclass(frozen=True)
@@ -235,6 +245,35 @@ def skip_event(
         operator=operator,
     )
     return keys
+
+
+def accept_order(
+    connection: sqlite3.Connection,
+    order: StoredOrder,
+    documents: Sequence[StandingDocument],
+    now: datetime,
+    operator: str,
+) -> None:
+    """Accept the order's `documents` as `standing_documents` read them, name
+    the accepted Sales Order and Sales Invoice in its ledger row, and
+    resolve its divergence."""
+    append_record(
+        connection,
+        order.order_id,
+        now,
+        ACCEPTED_RECORD_ACTION,
+        acceptance_detail(documents),
+        operator=operator,
+    )
+    # Later payments and deliveries are booked against the ledger's names.
+    for doc in documents:
+        column = _LEDGER_COLUMNS.get(doc.doctype)
+        if column is not None and doc.name is not None:
+            connection.execute(
+                f"UPDATE orders SET {column} = ? WHERE order_id = ?",
+                (doc.name, order.order_id),
+            )
+    _resolve(connection, ProblemKind.ORDER_DIVERGED, order.order_id, now)
 
 
 def _is_placement(event: StoredEvent) -> bool:

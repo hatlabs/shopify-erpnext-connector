@@ -737,11 +737,14 @@ def _fields_match(wanted: Mapping[str, Decimal]) -> TotalsCheck:
     return check
 
 
-def differing_totals(doc: Document, wanted: Mapping[str, Decimal]) -> list[str]:
-    """Each field whose value differs, with ERPNext's and Shopify's values."""
+def differing_totals(
+    doc: Document, wanted: Mapping[str, Decimal], source: str = "Shopify"
+) -> list[str]:
+    """Each field whose value differs, with ERPNext's value and the wanted
+    one, named by its `source`."""
     found = ((field, cents(doc.get(field)), value) for field, value in wanted.items())
     return [
-        f"{field} {computed}, Shopify {value}"
+        f"{field} {computed}, {source} {value}"
         for field, computed, value in found
         if computed != value
     ]

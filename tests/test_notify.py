@@ -656,6 +656,29 @@ def test_reconciliation_emails_name_their_documents_and_commands() -> None:
     )
 
 
+def test_diverged_order_email_names_the_accept_command_for_a_correction() -> None:
+    problem = stored(
+        ProblemKind.ORDER_DIVERGED,
+        "1001",
+        {"Order": "#1001", "Sales Invoice SI-0001": "cancelled in ERPNext"},
+    )
+    text = KIND_TEXTS[ProblemKind.ORDER_DIVERGED]
+
+    body = render_body(problem, Environment.PRODUCTION)
+
+    assert f"<code>{CLI} order-accept 1001</code>" in body
+    assert "order-accept" in text.what_to_do
+    assert "cannot tell it apart" not in text.what_to_do
+    assert "those accepted" in text.what_is_wrong
+    assert "accept command" in text.closing
+
+
+def test_other_order_emails_name_no_accept_command() -> None:
+    problem = stored(ProblemKind.ORDER_EVENT_HALTED, "1001", {"Order": "#1001"})
+
+    assert "order-accept" not in render_body(problem, Environment.PRODUCTION)
+
+
 def test_an_inventory_email_names_no_order_command() -> None:
     problem = stored(ProblemKind.UNBOUND_SKU, VARIANT, {"SKU": "TEST-SKU-001"})
 
