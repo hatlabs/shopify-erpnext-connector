@@ -160,6 +160,18 @@ def fulfillment(
     }
 
 
+def _placed_sum(agreements: list[Node], key: str) -> str:
+    """The sum of `key` amounts over the order agreements' sales."""
+    total = Decimal(0)
+    for placed in agreements:
+        sales = placed["sales"] if placed.get("reason") == "ORDER" else []
+        assert isinstance(sales, list)
+        for sale in sales:
+            amount = sale[key]["shopMoney"]["amount"]
+            total += Decimal(amount)
+    return f"{total:.2f}"
+
+
 def address(country: str = "FI") -> Node:
     return {
         "firstName": CUSTOMER_FIRST_NAME,
@@ -191,8 +203,12 @@ def order_node(
     """An order as intake reads it; agreements hold their sales as plain lists.
 
     Without `agreements` the order has one order agreement at `created_at`.
-    A `guest` order has no customer.
+    A `guest` order has no customer. Shopify's original total and tax are
+    those of the order agreement's sales.
     """
+    agreements = (
+        [agreement(n, "ORDER", created_at)] if agreements is None else agreements
+    )
     customer: Node | None = (
         None
         if guest
@@ -217,9 +233,9 @@ def order_node(
         "customer": customer,
         "billingAddress": address(country),
         "shippingAddress": address(country),
-        "agreements": (
-            [agreement(n, "ORDER", created_at)] if agreements is None else agreements
-        ),
+        "originalTotalPriceSet": money(_placed_sum(agreements, "totalAmount")),
+        "totalTaxSet": money(_placed_sum(agreements, "totalTaxAmount")),
+        "agreements": agreements,
         "transactions": [] if transactions is None else transactions,
         "fulfillments": [] if fulfillments is None else fulfillments,
     }

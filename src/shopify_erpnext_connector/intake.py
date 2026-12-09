@@ -138,6 +138,8 @@ query IntakeOrder($id: ID!, $agreementsFirst: Int!, $salesFirst: Int!) {{
   order(id: $id) {{
     id legacyResourceId name createdAt updatedAt cancelledAt cancelReason tags
     email
+    originalTotalPriceSet {{ {_MONEY} }}
+    totalTaxSet {{ {_MONEY} }}
     customer {{ id firstName lastName email taxSettings {{ taxId }} }}
     billingAddress {{ {_ADDRESS} }}
     shippingAddress {{ {_ADDRESS} }}

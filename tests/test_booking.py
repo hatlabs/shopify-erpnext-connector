@@ -16,6 +16,7 @@ from order_fixtures import (
     Node,
     agreement,
     fulfillment,
+    order_gid,
     order_node,
     other_sale,
     product_sale,
@@ -1241,6 +1242,74 @@ def test_dry_run_books_nothing_and_records_what_it_would(tmp_path: Path) -> None
     }
     assert record[2].detail["amount"] == "46.00"
     assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    world.store.close()
+
+
+def test_dry_run_records_shopifys_totals_beside_the_built_ones(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+
+    world.run()
+
+    entry = order_record(world.store, ORDER_ID)[1]
+    assert entry.action == "would book"
+    assert entry.detail["tax"] == "9.34"
+    assert entry.detail["shopify totals"] == {"grand_total": "46.00", "tax": "9.34"}
+    world.store.close()
+
+
+def test_booking_records_shopifys_totals(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+
+    world.run()
+
+    entry = order_record(world.store, ORDER_ID)[1]
+    assert entry.action == "booked"
+    assert entry.detail["tax"] == "9.34"
+    assert entry.detail["shopify totals"] == {"grand_total": "46.00", "tax": "9.34"}
+
+
+def test_an_order_read_without_shopifys_totals_records_none(tmp_path: Path) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    node = world.shop.orders[order_gid(1001)]
+    del node["originalTotalPriceSet"], node["totalTaxSet"]
+
+    world.run()
+
+    entry = order_record(world.store, ORDER_ID)[1]
+    assert entry.action == "would book"
+    assert "shopify totals" not in entry.detail
+    world.store.close()
+
+
+def test_shopifys_tax_is_not_recorded_once_the_order_was_edited(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=CREATED,
+            agreements=[
+                agreement(1001, "ORDER", CREATED, DOMESTIC),
+                agreement(1002, "ORDER_EDIT", CREATED + MINUTE, []),
+            ],
+        )
+    )
+
+    world.run()
+
+    (entry,) = [
+        e for e in order_record(world.store, ORDER_ID) if e.action == "would book"
+    ]
+    assert entry.detail["shopify totals"] == {"grand_total": "46.00"}
     world.store.close()
 
 

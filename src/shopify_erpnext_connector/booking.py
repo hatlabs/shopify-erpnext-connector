@@ -232,6 +232,8 @@ class Placement:
     lines: tuple[Line, ...]
     taxes: tuple[TaxRow, ...]
     totals: Totals
+    # The tax Shopify charged on the sales, shipping's included.
+    tax: Decimal
     # Why the order is flagged under R25, if it is.
     vat_notice: str | None
 
@@ -244,6 +246,27 @@ class Parties:
     billing_address: str | None
     shipping_address: str | None
     tax_id: str | None
+
+
+def shopify_totals(payload: Mapping[str, object]) -> dict[str, str]:
+    """Shopify's totals of the order at its placement, in shop money, as far
+    as the payload holds them: the original grand total, and the tax total
+    unless a later agreement may have changed it."""
+    totals: dict[str, str] = {}
+    grand_total = _shop_amount(payload.get("originalTotalPriceSet"))
+    if grand_total is not None:
+        totals[SHOPIFY_GRAND_TOTAL] = grand_total
+    agreements = payload.get("agreements")
+    tax = _shop_amount(payload.get("totalTaxSet"))
+    if tax is not None and isinstance(agreements, list) and len(agreements) == 1:
+        totals[SHOPIFY_TAX] = tax
+    return totals
+
+
+def _shop_amount(value: object) -> str | None:
+    shop = value.get("shopMoney") if isinstance(value, dict) else None
+    amount = shop.get("amount") if isinstance(shop, dict) else None
+    return amount if isinstance(amount, str) else None
 
 
 def read_buyer(payload: Mapping[str, object]) -> Buyer:
@@ -396,6 +419,7 @@ def plan_placement(
         lines=tuple(lines),
         taxes=tuple(taxes),
         totals=Totals(net_total, taxes_total, grand_total),
+        tax=tax_total,
         vat_notice=notice,
     )
 
@@ -1008,6 +1032,13 @@ RECORDED_DOCUMENTS: Mapping[str, tuple[tuple[str, str], ...]] = {
 MADE_BY_HAND = "made by hand"
 # The detail of a placement's entry holding the totals booked, by field.
 BOOKED_TOTALS = "totals"
+# The details of a placement's entry holding the tax on its sales, and
+# Shopify's own totals of the order: its grand total, and its tax while the
+# order has no later agreement, since Shopify's tax total follows edits.
+BUILT_TAX = "tax"
+SHOPIFY_TOTALS = "shopify totals"
+SHOPIFY_GRAND_TOTAL = "grand_total"
+SHOPIFY_TAX = "tax"
 _KEY_SUFFIXES = {
     "Sales Order": "sales-order",
     "Sales Invoice": "sales-invoice",
@@ -1575,12 +1606,16 @@ class _Booking:
         detail: dict[str, object] = {
             "event": event.key,
             BOOKED_TOTALS: placement.totals.as_record(),
+            BUILT_TAX: str(placement.tax),
             "lines": [
                 [line.item_code, line.qty, str(line.rate)] for line in placement.lines
             ],
             # What fulfillments deliver, whatever the bindings become.
             _LINE_ITEMS: placed_line_items(sales, self._bound),
         }
+        shopify = shopify_totals(payload)
+        if shopify:
+            detail[SHOPIFY_TOTALS] = shopify
         if buyer.truncated:
             detail["truncated"] = list(buyer.truncated)
         if placement.vat_notice is not None:
