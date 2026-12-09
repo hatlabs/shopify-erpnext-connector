@@ -279,7 +279,13 @@ def test_an_unreachable_erpnext_is_reported(
 
 
 @pytest.mark.parametrize(
-    "url", ["erpnext.example.com", "ftp://erpnext.example.com", "https://x/api"]
+    "url",
+    [
+        "erpnext.example.com",
+        "ftp://erpnext.example.com",
+        "https://x/api",
+        "https://[v1.example]",
+    ],
 )
 def test_a_url_that_is_not_a_base_url_is_refused(
     url: str, key_files: tuple[Path, Path], capsys: pytest.CaptureFixture[str]

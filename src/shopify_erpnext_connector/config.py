@@ -14,6 +14,8 @@ from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
+
 from shopify_erpnext_connector.numeric import is_integer, is_number
 
 OPERATOR_TOKEN_PREFIX = "operator_token_"
@@ -552,7 +554,8 @@ def check_erpnext_url(url: str) -> str:
     try:
         parts = urlsplit(url)
         _ = parts.port  # raises on a port that is not a number in range
-    except ValueError:
+        _ = httpx.URL(url)  # stricter about hosts than urlsplit
+    except (ValueError, httpx.InvalidURL):
         raise not_a_base_url from None
     if (
         parts.scheme not in _ERPNEXT_SCHEMES
