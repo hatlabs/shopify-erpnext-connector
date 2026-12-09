@@ -21,6 +21,7 @@ from test_booking import (
     ORDER_ID,
     SETTLED,
     World,
+    rows_of,
     sale_event,
     shipped,
 )
@@ -715,6 +716,48 @@ def test_accepting_a_draft_amendment_is_refused_and_writes_nothing(
 
     assert acceptances(world) == []
     assert diverged(world) is not None
+
+
+def test_a_payment_captured_after_accepting_pays_the_amended_invoice(
+    world: World,
+) -> None:
+    pending = sale_event(1)
+    pending["status"] = "PENDING"
+    booked_order(world, transactions=[pending])
+    amend(world, "Sales Invoice", "SI-0001")
+    reconcile(world)
+    accept(world)
+    assert world.booked() == ("SO-0001", "SI-0001-1")
+
+    world.shop.orders[order_gid(1001)]["transactions"] = [sale_event(1)]
+    reconcile(world, LATER + 2 * HOUR)
+    book(world, LATER + 2 * HOUR)
+
+    (payment,) = world.erpnext.submitted("Payment Entry")
+    assert payment["references"] == [
+        {
+            "reference_doctype": "Sales Invoice",
+            "reference_name": "SI-0001-1",
+            "allocated_amount": 46.0,
+        }
+    ]
+
+
+def test_a_fulfillment_after_accepting_delivers_against_the_amended_sales_order(
+    world: World,
+) -> None:
+    booked_order(world)
+    amend(world, "Sales Order", "SO-0001")
+    reconcile(world)
+    accept(world)
+    assert world.booked() == ("SO-0001-1", "SI-0001")
+
+    world.shop.orders[order_gid(1001)]["fulfillments"] = [shipped(1, [(1, 2)])]
+    reconcile(world, LATER + 2 * HOUR)
+    book(world, LATER + 2 * HOUR)
+
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert {against for _, _, against, _ in rows_of(note)} == {"SO-0001-1"}
 
 
 @pytest.mark.parametrize(

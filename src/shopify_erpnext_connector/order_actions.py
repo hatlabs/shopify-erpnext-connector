@@ -48,6 +48,8 @@ from shopify_erpnext_connector.store import utc_timestamp
 
 RERUN_RECORD_ACTION = "rerun"
 SKIP_RECORD_ACTION = "skipped"
+# The order's ledger column naming each document later bookings use.
+_LEDGER_COLUMNS = {"Sales Order": "sales_order", "Sales Invoice": "sales_invoice"}
 
 
 @dataclass(frozen=True)
@@ -254,8 +256,9 @@ def accept_order(
     now: datetime,
     operator: str,
 ) -> list[StandingDocument]:
-    """Accept the order's documents as they now stand in ERPNext, and
-    resolve its divergence; return what was accepted.
+    """Accept the order's documents as they now stand in ERPNext, name the
+    accepted Sales Order and Sales Invoice in its ledger row, and resolve
+    its divergence; return what was accepted.
 
     Raises AcceptRefused if they cannot be accepted, or still diverge once
     accepted, such as an amendment left a draft; and ErpNextError if ERPNext
@@ -270,6 +273,14 @@ def accept_order(
         acceptance_detail(documents),
         operator=operator,
     )
+    # Later payments and deliveries are booked against the ledger's names.
+    for doc in documents:
+        column = _LEDGER_COLUMNS.get(doc.doctype)
+        if column is not None and doc.name is not None:
+            connection.execute(
+                f"UPDATE orders SET {column} = ? WHERE order_id = ?",
+                (doc.name, order.order_id),
+            )
     divergence = order_divergence(connection, erpnext, order)
     if divergence is not None:
         found = "; ".join(

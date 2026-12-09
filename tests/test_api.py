@@ -2396,6 +2396,18 @@ def test_order_accept_records_the_documents_and_closes_the_divergence(
     assert entry.operator == "bob"
 
 
+def test_order_shows_the_accepted_invoice_after_accepting(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_mode(store, OrderMode.ON)
+    amended_invoice(store, documents)
+
+    assert accept_order(client).status_code == 200
+
+    shown = get_order(client, ORDER_NAME).json()["order"]
+    assert (shown["sales_order"], shown["sales_invoice"]) == ("SO-0001", "SI-0001-1")
+
+
 def test_order_accept_without_a_divergence_is_a_conflict(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:
