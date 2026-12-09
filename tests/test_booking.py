@@ -1012,6 +1012,7 @@ def test_a_sales_order_already_made_for_the_order_blocks_it(world: World) -> Non
     assert problem.details["Reason"] == (
         "Sales Order SAL-ORD-OLD already carries this Shopify order"
     )
+    assert [d["name"] for d in world.erpnext.docs["Sales Order"]] == ["SAL-ORD-OLD"]
     assert world.erpnext.of("Customer") == []
 
 
