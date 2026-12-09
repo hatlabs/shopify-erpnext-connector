@@ -395,6 +395,15 @@ class ErpNextClient:
         """
         self.call_method(_UPDATE_SALES_ORDER_STATUS, {"status": "Closed", "name": name})
 
+    def insert(self, doctype: str, body: Document) -> Document:
+        """Insert a document without a connector key, as ERPNext answered it.
+
+        Not retried after an unknown outcome: nothing finds the document
+        by key, so the caller looks for it before trying again.
+        """
+        request = self._build("POST", f"/api/resource/{_segment(doctype)}", json=body)
+        return self._document(request, doctype)
+
     def delete(self, doctype: str, name: str) -> None:
         """Delete the document; Frappe refuses to delete a submitted one.
 
