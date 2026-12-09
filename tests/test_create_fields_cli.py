@@ -291,14 +291,18 @@ def test_a_url_that_is_not_a_base_url_is_refused(
 
 
 def test_a_url_carrying_credentials_is_refused_without_echoing_them(
-    key_files: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+    erpnext: Served, key_files: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, _lines, err = create(
-        capsys, "https://user:test-password@erpnext.example.com", key_files
-    )
+    url = erpnext.url.replace("http://", "http://user:test-password@")
+
+    code, _lines, err = create(capsys, url, key_files)
 
     assert code == cli.EXIT_FAILURE
+    assert (
+        "--erpnext-url must not carry credentials; they belong in secret files" in err
+    )
     assert "test-password" not in err
+    assert erpnext.site.requests == []
 
 
 def test_plain_http_to_another_host_is_refused_before_any_request(
