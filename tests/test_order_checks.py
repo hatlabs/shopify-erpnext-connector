@@ -5,6 +5,7 @@ import pytest
 from helpers import ERPNEXT_URL, FakeErpNext, make_config, make_orders_config
 
 from shopify_erpnext_connector.config import OrdersConfig
+from shopify_erpnext_connector.custom_fields import CUSTOM_FIELDS
 from shopify_erpnext_connector.erpnext import (
     ErpNextClient,
     ErpNextHTTPError,
@@ -12,7 +13,6 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.order_checks import (
     CONNECTOR_KEY_FIELD,
-    CUSTOM_FIELDS,
     OrderSetupError,
     check_order_setup,
 )

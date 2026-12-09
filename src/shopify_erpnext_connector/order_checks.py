@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 
 from shopify_erpnext_connector.config import OrdersConfig
+from shopify_erpnext_connector.custom_fields import BASE_PERMLEVEL, CUSTOM_FIELDS
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
     Document,
@@ -17,35 +18,11 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextPermissionError,
 )
 
-# The connector's own key field, and the ecommerce-integrations fields it also
-# fills so phase A's unmirrored-order match and operators' habits keep working.
-CUSTOM_FIELDS: Mapping[str, tuple[str, ...]] = {
-    "Sales Order": (CONNECTOR_KEY_FIELD, "shopify_order_id", "shopify_order_number"),
-    "Sales Invoice": (
-        CONNECTOR_KEY_FIELD,
-        "shopify_order_id",
-        "shopify_order_number",
-    ),
-    "Delivery Note": (
-        CONNECTOR_KEY_FIELD,
-        "shopify_order_id",
-        "shopify_order_number",
-        "shopify_fulfillment_id",
-    ),
-    "Payment Entry": (CONNECTOR_KEY_FIELD,),
-    "Journal Entry": (CONNECTOR_KEY_FIELD,),
-    "Customer": (CONNECTOR_KEY_FIELD, "shopify_customer_id"),
-    "Address": (CONNECTOR_KEY_FIELD,),
-}
-
-
 # How Frappe refuses a list naming a field that is missing or unreadable.
 _REFUSED_FIELD_STATUSES = (HTTPStatus.FORBIDDEN, HTTPStatus.EXPECTATION_FAILED)
 
-# The DocField flags `connector_key` needs set, and the permission level
-# every role with access to a doctype can write.
+# The DocField flags `connector_key` needs set.
 _KEY_FLAGS = ("unique", "no_copy")
-_BASE_PERMLEVEL = 0
 
 
 # The Account fields that say what an account may book, and their labels.
@@ -150,10 +127,10 @@ def _key_field_problems(erpnext: ErpNextClient, doctype: str) -> list[str]:
     problems = [
         f"{what} is not {flag}" for flag in _KEY_FLAGS if not key_field.get(flag)
     ]
-    permlevel = key_field.get("permlevel", _BASE_PERMLEVEL)
-    if permlevel != _BASE_PERMLEVEL:
+    permlevel = key_field.get("permlevel", BASE_PERMLEVEL)
+    if permlevel != BASE_PERMLEVEL:
         problems.append(
-            f"{what} has permission level {permlevel}, not {_BASE_PERMLEVEL}"
+            f"{what} has permission level {permlevel}, not {BASE_PERMLEVEL}"
         )
     return problems
 
