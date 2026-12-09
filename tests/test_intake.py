@@ -108,7 +108,7 @@ class World:
             ),
             sleep=lambda _: None,
         )
-        self.erpnext_client = ErpNextClient(
+        self.erpnext_client = ErpNextClient.from_config(
             self.config,
             httpx.Client(
                 base_url=ERPNEXT_URL, transport=httpx.MockTransport(self.erpnext)

@@ -90,7 +90,7 @@ def make_client(
     handler: Handler, *, base_url: str = ERPNEXT_URL, sleep: Sleeps | None = None
 ) -> ErpNextClient:
     http = httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler))
-    return ErpNextClient(make_config(), http, sleep=sleep or Sleeps())
+    return ErpNextClient.from_config(make_config(), http, sleep=sleep or Sleeps())
 
 
 def test_get_list_sends_filters_fields_order_and_limit() -> None:
@@ -447,7 +447,7 @@ def redirecting_client(status: int, requests: list[httpx.Request]) -> ErpNextCli
         follow_redirects=True,
         transport=httpx.MockTransport(redirect),
     )
-    return ErpNextClient(make_config(), http, sleep=Sleeps())
+    return ErpNextClient.from_config(make_config(), http, sleep=Sleeps())
 
 
 @pytest.mark.parametrize("status", [301, 302, 307])

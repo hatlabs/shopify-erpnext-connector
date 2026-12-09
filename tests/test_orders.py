@@ -479,7 +479,7 @@ def test_fetch_open_orders_rejects_an_unexpected_shape(broken: object) -> None:
 
 def erpnext_client(handler: Handler) -> ErpNextClient:
     http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(handler))
-    return ErpNextClient(make_config(), http, sleep=lambda _: None)
+    return ErpNextClient.from_config(make_config(), http, sleep=lambda _: None)
 
 
 def so_row(

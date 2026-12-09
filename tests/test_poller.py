@@ -43,7 +43,7 @@ class Recorder:
 
 def erpnext_client(handler: Handler) -> ErpNextClient:
     http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(handler))
-    return ErpNextClient(make_config(), http, sleep=lambda _: None)
+    return ErpNextClient.from_config(make_config(), http, sleep=lambda _: None)
 
 
 def rows(*bins: tuple[str, str]) -> httpx.Response:

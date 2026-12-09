@@ -489,7 +489,7 @@ class World:
             self.config,
             self.store,
             ShopifyClient(self.config, shop_http, sleep=lambda _: None),
-            ErpNextClient(self.config, erp_http, sleep=lambda _: None),
+            ErpNextClient.from_config(self.config, erp_http, sleep=lambda _: None),
             clock=lambda: NOW,
         )
 
@@ -1875,7 +1875,7 @@ def api_server(world: World) -> ApiServer:
     return ApiServer(
         config,
         world.worker,
-        ErpNextClient(config, erp_http, sleep=lambda _: None),
+        ErpNextClient.from_config(config, erp_http, sleep=lambda _: None),
         pass_wait_timeout=WAIT_SECONDS,
     )
 

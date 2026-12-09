@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import httpx
 
-from shopify_erpnext_connector.config import Config
+from shopify_erpnext_connector.config import Config, Secret
 from shopify_erpnext_connector.pinning import describe, require_pinned
 from shopify_erpnext_connector.retry import MAX_ATTEMPTS, backoff_seconds
 
@@ -163,16 +163,37 @@ TotalsCheck = Callable[[Document], bool]
 class ErpNextClient:
     def __init__(
         self,
-        config: Config,
+        url: str,
+        api_key: Secret,
+        api_secret: Secret,
         http: httpx.Client,
         *,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        self._pinned = httpx.URL(config.erpnext_url)
-        self._api_key = config.secrets.erpnext_api_key
-        self._api_secret = config.secrets.erpnext_api_secret
+        """A client of the ERPNext at `url` as the user the key and secret
+        name; every request must go to `url`'s scheme, host and port."""
+        self._pinned = httpx.URL(url)
+        self._api_key = api_key
+        self._api_secret = api_secret
         self._http = http
         self._sleep = sleep
+
+    @classmethod
+    def from_config(
+        cls,
+        config: Config,
+        http: httpx.Client,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> "ErpNextClient":
+        """A client of the configured ERPNext as the connector's own user."""
+        return cls(
+            config.erpnext_url,
+            config.secrets.erpnext_api_key,
+            config.secrets.erpnext_api_secret,
+            http,
+            sleep=sleep,
+        )
 
     def get_list(
         self,

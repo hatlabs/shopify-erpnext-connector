@@ -180,7 +180,7 @@ class Recorder:
 
 def erpnext_client(handler: Handler) -> ErpNextClient:
     http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(handler))
-    return ErpNextClient(make_config(), http, sleep=lambda _: None)
+    return ErpNextClient.from_config(make_config(), http, sleep=lambda _: None)
 
 
 def bin_row(code: str, actual: float, reserved: float = 0) -> dict[str, object]:

@@ -96,7 +96,7 @@ def serve(
             except ShopifyError as error:
                 print(f"cannot check the Shopify location: {error}", file=sys.stderr)
                 return os.EX_UNAVAILABLE
-            erpnext = ErpNextClient(config, erpnext_http)
+            erpnext = ErpNextClient.from_config(config, erpnext_http)
             if config.orders is not None:
                 try:
                     shopify.check_order_access()
