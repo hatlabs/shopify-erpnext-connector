@@ -140,3 +140,24 @@ def test_orders_booked_outside_dry_run_and_waiting_ones_are_left_out(
     add_event(store, placement(1002), order_id="1002", source="agreement", kind="ORDER")
 
     assert order_report(store) == OrderReport(0, 0, (), 0, 0)
+
+
+def test_an_unreadable_amount_makes_the_order_differ(
+    store: sqlite3.Connection,
+) -> None:
+    placed(store, 1001, total="46,00", shopify=MATCHING)
+
+    report = order_report(store)
+
+    assert (report.compared, report.matching) == (1, 0)
+    assert report.differing == (Difference("#1001", "46,00", "46.0", "9.34", "9.34"),)
+
+
+def test_an_applied_placement_without_a_would_book_entry_is_counted_nowhere(
+    store: sqlite3.Connection,
+) -> None:
+    """Only a "would book" entry holds totals to compare, and the placement
+    is no longer blocked."""
+    placed(store, 1001, "would block", status=EventStatus.APPLIED)
+
+    assert order_report(store) == OrderReport(0, 0, (), 0, 0)
