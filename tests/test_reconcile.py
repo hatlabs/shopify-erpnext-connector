@@ -697,7 +697,7 @@ def test_a_document_left_as_it_was_booked_is_still_checked_after_accepting(
     world: World,
 ) -> None:
     booked_order(world, transactions=[sale_event(1)])
-    amend(world, "Sales Invoice", "SI-0001")
+    amend(world, "Sales Order", "SO-0001")
     reconcile(world)
     accept(world)
 
@@ -787,6 +787,105 @@ def test_accepting_a_sales_document_none_stands_for_is_refused(
 
     assert acceptances(world) == []
     assert diverged(world) is not None
+
+
+def test_accepting_a_payment_none_stands_for_is_refused(world: World) -> None:
+    booked_order(world, transactions=[sale_event(1)])
+    world.erpnext.cancel("Payment Entry", "PE-0001")
+    reconcile(world)
+
+    with pytest.raises(AcceptRefused) as refused:
+        accept(world)
+
+    assert str(refused.value) == "Payment Entry PE-0001: no live document stands for it"
+    assert acceptances(world) == []
+
+
+def amend_paid_invoice(world: World) -> None:
+    booked_order(world, transactions=[sale_event(1)])
+    amend(world, "Sales Invoice", "SI-0001")
+    reconcile(world)
+
+
+AMENDED_INVOICE = [
+    {
+        "reference_doctype": "Sales Invoice",
+        "reference_name": "SI-0001-1",
+        "allocated_amount": 46.0,
+    }
+]
+
+
+def test_accepting_an_amended_invoice_whose_payment_was_cancelled_is_refused(
+    world: World,
+) -> None:
+    amend_paid_invoice(world)
+    world.erpnext.cancel("Payment Entry", "PE-0001")
+
+    with pytest.raises(AcceptRefused) as refused:
+        accept(world)
+
+    assert str(refused.value) == (
+        "Payment Entry PE-0001: no live document stands for it; amend it and"
+        " allocate the amendment to Sales Invoice SI-0001-1 first"
+    )
+    assert acceptances(world) == []
+
+
+def test_accepting_an_amended_invoice_whose_payment_pays_the_old_one_is_refused(
+    world: World,
+) -> None:
+    amend_paid_invoice(world)
+
+    with pytest.raises(AcceptRefused) as refused:
+        accept(world)
+
+    assert str(refused.value) == (
+        "Payment Entry PE-0001: not allocated to Sales Invoice SI-0001-1;"
+        " allocate it to that invoice first"
+    )
+    assert acceptances(world) == []
+
+
+@pytest.mark.parametrize("amended", [False, True])
+def test_an_amended_invoice_is_accepted_once_its_payment_pays_it(
+    world: World, amended: bool
+) -> None:
+    amend_paid_invoice(world)
+    if amended:
+        payment = amend(world, "Payment Entry", "PE-0001")
+    else:
+        payment = world.erpnext.doc("Payment Entry", "PE-0001")
+    payment["references"] = AMENDED_INVOICE
+
+    (_, invoice, accepted) = accept(world)
+
+    assert invoice.name == "SI-0001-1"
+    assert accepted.name == ("PE-0001-1" if amended else "PE-0001")
+    reconcile(world, LATER + 2 * HOUR)
+    assert diverged(world) is None
+
+
+def test_no_payment_is_read_after_the_deadline(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    amend_paid_invoice(world)
+    world.erpnext.doc("Payment Entry", "PE-0001")["references"] = AMENDED_INVOICE
+    requests = world.erpnext.requests
+    requests.clear()
+    # The deadline passes once the Payment Entry is listed, before it is read.
+    monkeypatch.setattr(
+        reconcile_module.time,
+        "monotonic",
+        lambda: 2.0 if ("GET", "Payment Entry") in requests else 0.0,
+    )
+    order = stored_order(world.store, ORDER_ID)
+    assert order is not None
+
+    with pytest.raises(reconcile_module.ReadDeadlinePassed):
+        standing_documents(world.store, world.erpnext_client, order, 1.0)
+
+    assert requests.count(("GET", "Payment Entry")) == 1
 
 
 def test_accepting_two_live_documents_with_the_key_is_refused(world: World) -> None:

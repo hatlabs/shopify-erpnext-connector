@@ -23,7 +23,9 @@ still has.
 An operator who corrected an order's documents on purpose accepts their
 state (`standing_documents`): the order's record then names, for each
 document booked, the live document that stands for it, found by its key or
-name or through its amendments, with its totals, or that none does.
+name or through its amendments, with its totals, or that none does. An
+accepted Sales Invoice other than the one booked needs each Payment Entry
+booked for the order allocated to it.
 Reconciliation checks an accepted document by that name against the
 accepted totals, and no longer checks one accepted as gone.
 
@@ -96,6 +98,8 @@ MAX_AMENDMENTS = 10
 _SUBMITTED = 1
 _CANCELLED = 2
 _SELLING = ("Sales Order", "Sales Invoice")
+_SALES_INVOICE = "Sales Invoice"
+_PAYMENT_ENTRY = "Payment Entry"
 _AMENDED_FROM = "amended_from"
 
 _log = logging.getLogger(__name__)
@@ -339,12 +343,27 @@ def standing_documents(
     `deadline`, a `time.monotonic` value.
 
     Raises AcceptRefused when more than one live document could stand for
-    one, none stands for a Sales Order or Sales Invoice, or one is not
-    submitted, so reconciliation would find the order still diverged as
-    accepted; ErpNextError when ERPNext cannot be read; and
-    ReadDeadlinePassed once the deadline has passed.
+    one, none stands for a Sales Order, Sales Invoice or Payment Entry, or
+    one is not submitted, so reconciliation would find the order still
+    diverged as accepted; and when the Sales Invoice standing is not the one
+    booked and a Payment Entry standing is not allocated to it, which would
+    leave the payment off the invoice. ErpNextError when ERPNext cannot be
+    read; and ReadDeadlinePassed once the deadline has passed.
     """
-    return [_standing(erpnext, doc, deadline) for doc in _booked(connection, order)]
+    booked = _booked(connection, order)
+    standing = [_standing(erpnext, doc, deadline) for doc in booked]
+    invoice = next(
+        (
+            doc.name
+            for doc in standing
+            if doc.doctype == _SALES_INVOICE and doc.name != doc.booked
+        ),
+        None,
+    )
+    for doc, found in zip(booked, standing, strict=True):
+        if doc.doctype == _PAYMENT_ENTRY:
+            _check_payment(erpnext, _label(doc), found, invoice, deadline)
+    return standing
 
 
 def acceptance_detail(documents: Sequence[StandingDocument]) -> dict[str, object]:
@@ -362,10 +381,14 @@ def acceptance_detail(documents: Sequence[StandingDocument]) -> dict[str, object
     }
 
 
+def _label(doc: _Booked) -> str:
+    return f"{doc.doctype} {doc.booked if doc.name is None else doc.name}"
+
+
 def _standing(
     erpnext: ErpNextClient, doc: _Booked, deadline: float
 ) -> StandingDocument:
-    label = f"{doc.doctype} {doc.booked if doc.name is None else doc.name}"
+    label = _label(doc)
     found = (
         None if doc.name is None else _live_for(erpnext, doc, doc.name, label, deadline)
     )
@@ -388,6 +411,47 @@ def _standing(
             raise AcceptRefused(f"{label}: ERPNext's {field} is no number")
         totals[field] = amount
     return StandingDocument(doc.doctype, doc.booked, str(found.get("name")), totals)
+
+
+def _check_payment(
+    erpnext: ErpNextClient,
+    label: str,
+    payment: StandingDocument,
+    invoice: str | None,
+    deadline: float,
+) -> None:
+    """Refuse a Payment Entry none stands for, and one not allocated to
+    `invoice`, the accepted Sales Invoice if it is not the one booked: the
+    order would otherwise show the invoice outstanding with nothing to
+    reopen it."""
+    if payment.name is None:
+        advice = (
+            ""
+            if invoice is None
+            else f"; amend it and allocate the amendment to Sales Invoice {invoice}"
+            " first"
+        )
+        raise AcceptRefused(f"{label}: no live document stands for it{advice}")
+    if invoice is None:
+        return
+    _check_deadline(deadline)
+    references = erpnext.get_doc(_PAYMENT_ENTRY, payment.name).get("references")
+    rows = references if isinstance(references, list) else []
+    if not any(
+        isinstance(row, dict)
+        and row.get("reference_doctype") == _SALES_INVOICE
+        and row.get("reference_name") == invoice
+        for row in rows
+    ):
+        raise AcceptRefused(
+            f"Payment Entry {payment.name}: not allocated to Sales Invoice"
+            f" {invoice}; allocate it to that invoice first"
+        )
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ReadDeadlinePassed
 
 
 def _live_for(
@@ -447,8 +511,7 @@ def _rows(
     unique = sorted(set(values))
     rows: list[Document] = []
     for start in range(0, len(unique), CHUNK_SIZE):
-        if deadline is not None and time.monotonic() >= deadline:
-            raise ReadDeadlinePassed
+        _check_deadline(deadline)
         rows += erpnext.get_list(
             doctype,
             fields=fields,
