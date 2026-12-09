@@ -5,7 +5,8 @@ An order is named by Shopify's numeric order ID or by its name, such as
 order's record with the operator's name; the caller writes the audit row.
 They resolve the order's problems in that transaction too, since booking's
 checks would not resolve them: a halted order is never booked again, and a
-skipped event is never booked at all.
+skipped event is never booked at all. Accepting an order's documents checks
+them as reconciliation does, and resolves its divergence at once.
 """
 
 import sqlite3
@@ -17,6 +18,7 @@ from shopify_erpnext_connector.booking import (
     RECORDED_DOCUMENTS,
     STREAM_FAILURES,
 )
+from shopify_erpnext_connector.erpnext import ErpNextClient
 from shopify_erpnext_connector.intake import (
     ORDER_GID_PREFIX,
     ORDER_REASON,
@@ -33,6 +35,14 @@ from shopify_erpnext_connector.problems import (
     ProblemKind,
     StoredProblem,
     get_problem,
+)
+from shopify_erpnext_connector.reconcile import (
+    ACCEPTED_RECORD_ACTION,
+    AcceptRefused,
+    StandingDocument,
+    acceptance_detail,
+    order_divergence,
+    standing_documents,
 )
 from shopify_erpnext_connector.store import utc_timestamp
 
@@ -235,6 +245,41 @@ def skip_event(
         operator=operator,
     )
     return keys
+
+
+def accept_order(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    order: StoredOrder,
+    now: datetime,
+    operator: str,
+) -> list[StandingDocument]:
+    """Accept the order's documents as they now stand in ERPNext, and
+    resolve its divergence; return what was accepted.
+
+    Raises AcceptRefused if they cannot be accepted, or still diverge once
+    accepted, such as an amendment left a draft; and ErpNextError if ERPNext
+    cannot be read. Either leaves the record written: the caller rolls back.
+    """
+    documents = standing_documents(connection, erpnext, order)
+    append_record(
+        connection,
+        order.order_id,
+        now,
+        ACCEPTED_RECORD_ACTION,
+        acceptance_detail(documents),
+        operator=operator,
+    )
+    divergence = order_divergence(connection, erpnext, order)
+    if divergence is not None:
+        found = "; ".join(
+            f"{document}: {why}"
+            for document, why in divergence.details.items()
+            if document != "Order"
+        )
+        raise AcceptRefused(f"the documents would still diverge: {found}")
+    _resolve(connection, ProblemKind.ORDER_DIVERGED, order.order_id, now)
+    return documents
 
 
 def _is_placement(event: StoredEvent) -> bool:

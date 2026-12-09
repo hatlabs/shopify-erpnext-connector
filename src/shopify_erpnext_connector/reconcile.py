@@ -20,6 +20,13 @@ in Shopify. And it lists the open Sales Orders carrying
 the connector's key: each must belong to an order in the ledger that Shopify
 still has.
 
+An operator who corrected an order's documents on purpose accepts their
+state (`standing_documents`): the order's record then names, for each
+document booked, the live document that stands for it, found by its key or
+name or through its amendments, with its totals, or that none does.
+Reconciliation checks an accepted document by that name against the
+accepted totals, and no longer checks one accepted as gone.
+
 A Shopify or ERPNext failure ends reconciliation for the pass; problems are
 recorded only for what was examined in full. Only reads, besides the ledger.
 """
@@ -27,7 +34,7 @@ recorded only for what was examined in full. Only reads, besides the ledger.
 import logging
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -35,6 +42,7 @@ from shopify_erpnext_connector.booking import (
     BOOKED_TOTALS,
     MADE_BY_HAND,
     RECORDED_DOCUMENTS,
+    cents,
     differing_totals,
     document_key,
 )
@@ -78,23 +86,51 @@ CHUNK_SIZE = 100
 # Statuses of a Sales Order that has nothing left to deliver or bill.
 FINISHED_SALES_ORDER = ["Completed", "Closed"]
 
+# The order record entry of an operator's acceptance of its documents.
+ACCEPTED_RECORD_ACTION = "accepted"
+# How many amendments deep the document standing for a cancelled one is looked
+# for.
+MAX_AMENDMENTS = 10
+
 _SUBMITTED = 1
 _CANCELLED = 2
 _SELLING = ("Sales Order", "Sales Invoice")
+_AMENDED_FROM = "amended_from"
 
 _log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class _Booked:
-    """A document booking recorded for an applied event. `key` is None for a
-    Delivery Note made by hand, found by its name; `totals` are the booked
-    totals of a Sales Order or Sales Invoice, by field."""
+    """A document booking recorded for an applied event, as reconciliation
+    compares it. `booked` is the name booking recorded; `name` is the one
+    compared: another if the operator accepted another, None if the operator
+    accepted that none stands for it. `key` is None for a document found by
+    its name: a Delivery Note made by hand, or an accepted document.
+    `totals` are a Sales Order's or Sales Invoice's totals by field, as
+    booked or as accepted."""
 
     doctype: str
-    name: str
+    booked: str
+    name: str | None
     key: str | None
     totals: Mapping[str, Decimal]
+    accepted: bool = False
+
+
+@dataclass(frozen=True)
+class StandingDocument:
+    """What stands in ERPNext for the document booked as `booked`: the live
+    document `name` with its totals, or None if none does."""
+
+    doctype: str
+    booked: str
+    name: str | None
+    totals: Mapping[str, Decimal]
+
+
+class AcceptRefused(Exception):
+    """The order's documents cannot be accepted as they stand in ERPNext."""
 
 
 def reconcile_orders(
@@ -236,7 +272,32 @@ def _check_documents(
     now: datetime,
 ) -> None:
     """Flag the orders whose booked documents diverged in ERPNext."""
-    booked = {order.order_id: _booked(connection, order) for order in orders}
+    record_check(
+        connection,
+        ProblemKind.ORDER_DIVERGED,
+        _divergences(connection, erpnext, orders),
+        now,
+        checked={order.order_id for order in orders},
+    )
+
+
+def order_divergence(
+    connection: sqlite3.Connection, erpnext: ErpNextClient, order: StoredOrder
+) -> Problem | None:
+    """The order's divergence as reconciliation would find it now, if any."""
+    found = _divergences(connection, erpnext, [order])
+    return found[0] if found else None
+
+
+def _divergences(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    orders: Sequence[StoredOrder],
+) -> list[Problem]:
+    booked = {
+        order.order_id: [d for d in _booked(connection, order) if d.name is not None]
+        for order in orders
+    }
     every = [doc for docs in booked.values() for doc in docs]
     # A document's rows by its key, or by doctype and name if made by hand.
     by_key: dict[str, list[Document]] = {}
@@ -248,7 +309,7 @@ def _check_documents(
         keys = [doc.key for doc in of_type if doc.key is not None]
         for row in _rows(erpnext, doctype, fields, CONNECTOR_KEY_FIELD, keys):
             by_key.setdefault(str(row.get(CONNECTOR_KEY_FIELD)), []).append(row)
-        names = [doc.name for doc in of_type if doc.key is None]
+        names = [doc.name for doc in of_type if doc.key is None and doc.name]
         for row in _rows(erpnext, doctype, fields, "name", names):
             by_name.setdefault((doctype, str(row.get("name"))), []).append(row)
     found: list[Problem] = []
@@ -265,13 +326,88 @@ def _check_documents(
                 details[f"{doc.doctype} {doc.name}"] = divergence
         if len(details) > 1:
             found.append(Problem(ProblemKind.ORDER_DIVERGED, order.order_id, details))
-    record_check(
-        connection,
-        ProblemKind.ORDER_DIVERGED,
-        found,
-        now,
-        checked=set(booked),
-    )
+    return found
+
+
+def standing_documents(
+    connection: sqlite3.Connection, erpnext: ErpNextClient, order: StoredOrder
+) -> list[StandingDocument]:
+    """What now stands in ERPNext for each document reconciliation checks for
+    the order: the one live document carrying its key, or by its name; else
+    the live document whose amendments lead back to it; else none. One
+    accepted before as gone stays gone.
+
+    Raises AcceptRefused when more than one live document could stand for
+    one, and ErpNextError when ERPNext cannot be read.
+    """
+    return [_standing(erpnext, doc) for doc in _booked(connection, order)]
+
+
+def acceptance_detail(documents: Sequence[StandingDocument]) -> dict[str, object]:
+    """The order record detail accepting `documents` as they stand."""
+    return {
+        "documents": [
+            {
+                "doctype": doc.doctype,
+                "booked": doc.booked,
+                "accepted": doc.name,
+                "totals": {field: str(value) for field, value in doc.totals.items()},
+            }
+            for doc in documents
+        ]
+    }
+
+
+def _standing(erpnext: ErpNextClient, doc: _Booked) -> StandingDocument:
+    if doc.name is None:
+        return StandingDocument(doc.doctype, doc.booked, None, {})
+    label = f"{doc.doctype} {doc.name}"
+    fields = ["name", "docstatus", *sorted(doc.totals)]
+    if doc.key is None:
+        rows = _rows(erpnext, doc.doctype, fields, "name", [doc.name])
+    else:
+        rows = _rows(erpnext, doc.doctype, fields, CONNECTOR_KEY_FIELD, [doc.key])
+    found = _one_live(rows, label)
+    if found is None:
+        cancelled = [str(row.get("name")) for row in rows]
+        found = _amendment(erpnext, doc.doctype, fields, [doc.name, *cancelled], label)
+    if found is None:
+        return StandingDocument(doc.doctype, doc.booked, None, {})
+    totals: dict[str, Decimal] = {}
+    for field in doc.totals:
+        amount = cents(found.get(field))
+        if amount is None:
+            raise AcceptRefused(f"{label}: ERPNext's {field} is no number")
+        totals[field] = amount
+    return StandingDocument(doc.doctype, doc.booked, str(found.get("name")), totals)
+
+
+def _amendment(
+    erpnext: ErpNextClient,
+    doctype: str,
+    fields: Sequence[str],
+    names: Sequence[str],
+    label: str,
+) -> Document | None:
+    """The live document amended from one of the cancelled `names`, through
+    at most `MAX_AMENDMENTS` amendments; None if there is none."""
+    for _ in range(MAX_AMENDMENTS):
+        rows = _rows(erpnext, doctype, fields, _AMENDED_FROM, names)
+        found = _one_live(rows, label)
+        if found is not None or not rows:
+            return found
+        names = [str(row.get("name")) for row in rows]
+    raise AcceptRefused(f"{label}: amended more than {MAX_AMENDMENTS} times")
+
+
+def _one_live(rows: Sequence[Document], label: str) -> Document | None:
+    live = [row for row in rows if row.get("docstatus") != _CANCELLED]
+    if len(live) > 1:
+        names = ", ".join(sorted(str(row.get("name")) for row in live))
+        raise AcceptRefused(
+            f"{label}: {len(live)} live documents stand for it: {names}"
+        )
+    return live[0] if live else None
 
 
 def _rows(
@@ -297,7 +433,8 @@ def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]
     order's record names them, less those the connector asked the operator
     to cancel: every document of an order whose cancellation or edit was
     emailed for manual handling, and the Delivery Note of a fulfillment
-    cancelled in Shopify."""
+    cancelled in Shopify. Each as the order's latest acceptance names it,
+    if one does."""
     events = order_events(connection, order.order_id)
     if any(e.status is EventStatus.MANUAL and _changes_order(e) for e in events):
         return []
@@ -307,6 +444,14 @@ def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]
         if e.source is Source.FULFILLMENT and e.state == CANCELLED_STATE
     }
     record = order_record(connection, order.order_id)
+    accepted = next(
+        (
+            _parse_acceptance(e.detail)
+            for e in reversed(record)
+            if e.action == ACCEPTED_RECORD_ACTION
+        ),
+        {},
+    )
     booked: list[_Booked] = []
     for event in events:
         if event.status is not EventStatus.APPLIED or event.source_id in cancelled:
@@ -327,15 +472,45 @@ def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]
             if not isinstance(name, str):
                 continue
             by_hand = entry.detail.get(MADE_BY_HAND) is True
-            booked.append(
-                _Booked(
-                    doctype=doctype,
-                    name=name,
-                    key=None if by_hand else document_key(event.key, doctype),
-                    totals=totals if doctype in _SELLING else {},
-                )
+            doc = _Booked(
+                doctype=doctype,
+                booked=name,
+                name=name,
+                key=None if by_hand else document_key(event.key, doctype),
+                totals=totals if doctype in _SELLING else {},
             )
+            acceptance = accepted.get((doctype, name))
+            if acceptance is not None:
+                doc = replace(
+                    doc,
+                    name=acceptance.name,
+                    key=None,
+                    totals=acceptance.totals,
+                    accepted=True,
+                )
+            booked.append(doc)
     return booked
+
+
+def _parse_acceptance(
+    detail: Mapping[str, object],
+) -> dict[tuple[str, str], StandingDocument]:
+    """An acceptance entry's documents by doctype and the name booked."""
+    documents = detail.get("documents")
+    found: dict[tuple[str, str], StandingDocument] = {}
+    for doc in documents if isinstance(documents, list) else []:
+        if not isinstance(doc, dict):
+            continue
+        doctype, booked = doc.get("doctype"), doc.get("booked")
+        name = doc.get("accepted")
+        if isinstance(doctype, str) and isinstance(booked, str):
+            found[(doctype, booked)] = StandingDocument(
+                doctype,
+                booked,
+                name if isinstance(name, str) else None,
+                _parse_totals(doc.get("totals")),
+            )
+    return found
 
 
 def _changes_order(event: StoredEvent) -> bool:
@@ -363,9 +538,12 @@ def _divergence(doc: _Booked, rows: Sequence[Document]) -> str | None:
     (found,) = live
     if found.get("docstatus") != _SUBMITTED:
         return "not submitted in ERPNext"
-    differing = differing_totals(found, doc.totals)
+    if doc.accepted:
+        source, differing = "accepted", differing_totals(found, doc.totals, "accepted")
+    else:
+        source, differing = "booked", differing_totals(found, doc.totals)
     if differing:
-        return "ERPNext's totals differ from those booked: " + "; ".join(differing)
+        return f"ERPNext's totals differ from those {source}: " + "; ".join(differing)
     return None
 
 

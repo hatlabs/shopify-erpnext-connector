@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -26,11 +27,26 @@ from test_booking import (
 
 from shopify_erpnext_connector import reconcile as reconcile_module
 from shopify_erpnext_connector.booking import book_orders
-from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD
-from shopify_erpnext_connector.intake import EventStatus, order_events
-from shopify_erpnext_connector.order_actions import skip_event
+from shopify_erpnext_connector.erpnext import (
+    CONNECTOR_KEY_FIELD,
+    Document,
+    ErpNextError,
+)
+from shopify_erpnext_connector.intake import (
+    EventStatus,
+    order_events,
+    order_record,
+    stored_order,
+)
+from shopify_erpnext_connector.order_actions import accept_order, skip_event
 from shopify_erpnext_connector.problems import Problem, ProblemKind, record_found
-from shopify_erpnext_connector.reconcile import RECENT_ORDERS, reconcile_orders
+from shopify_erpnext_connector.reconcile import (
+    ACCEPTED_RECORD_ACTION,
+    RECENT_ORDERS,
+    AcceptRefused,
+    StandingDocument,
+    reconcile_orders,
+)
 from shopify_erpnext_connector.store import (
     OrderMode,
     OrderSettings,
@@ -527,6 +543,236 @@ def test_an_erpnext_first_order_whose_sales_order_was_deleted_is_flagged(
 
     (problem,) = world.open_of(ProblemKind.ERPNEXT_FIRST_ORDER)
     assert problem.subject == ORDER_ID
+
+
+# Accepting a deliberate correction
+
+
+def accept(world: World, now: datetime = LATER + HOUR) -> list[StandingDocument]:
+    order = stored_order(world.store, ORDER_ID)
+    assert order is not None
+    with store_transaction(world.store):
+        return accept_order(world.store, world.erpnext_client, order, now, "alice")
+
+
+def amend(
+    world: World, doctype: str, name: str, suffix: int = 1, *, copy_key: bool = False
+) -> Document:
+    """Cancel the document and add its submitted amendment, as the desk does."""
+    world.erpnext.cancel(doctype, name)
+    original = world.erpnext.doc(doctype, name)
+    amendment = original | {
+        "name": f"{name.rsplit('-', 1)[0] if suffix > 1 else name}-{suffix}",
+        "amended_from": name,
+        "docstatus": 1,
+        CONNECTOR_KEY_FIELD: original[CONNECTOR_KEY_FIELD] if copy_key else None,
+    }
+    world.erpnext.docs[doctype].append(amendment)
+    return amendment
+
+
+def acceptances(world: World) -> list[object]:
+    return [
+        e.detail
+        for e in order_record(world.store, ORDER_ID)
+        if e.action == ACCEPTED_RECORD_ACTION
+    ]
+
+
+ACCEPTED_SALES_ORDER = StandingDocument(
+    "Sales Order",
+    "SO-0001",
+    "SO-0001",
+    {
+        "net_total": Decimal("28.69"),
+        "total_taxes_and_charges": Decimal("17.31"),
+        "grand_total": Decimal("46.00"),
+    },
+)
+
+
+@pytest.mark.parametrize("copy_key", [False, True])
+def test_an_accepted_amended_invoice_is_compared_with_its_accepted_totals(
+    world: World, copy_key: bool
+) -> None:
+    booked_order(world)
+    amendment = amend(world, "Sales Invoice", "SI-0001", copy_key=copy_key)
+    amendment["grand_total"] = 50.0
+    reconcile(world)
+    assert diverged(world) is not None
+
+    accepted = accept(world)
+
+    assert accepted == [
+        ACCEPTED_SALES_ORDER,
+        StandingDocument(
+            "Sales Invoice",
+            "SI-0001",
+            "SI-0001-1",
+            {
+                "net_total": Decimal("28.69"),
+                "total_taxes_and_charges": Decimal("17.31"),
+                "grand_total": Decimal("50.00"),
+            },
+        ),
+    ]
+    assert diverged(world) is None
+    reconcile(world, LATER + 2 * HOUR)
+    assert diverged(world) is None
+
+    amendment["grand_total"] = 55.0
+    reconcile(world, LATER + 3 * HOUR)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Sales Invoice SI-0001-1": (
+            "ERPNext's totals differ from those accepted: grand_total 55.00,"
+            " accepted 50.00"
+        ),
+    }
+
+
+def test_accepting_follows_a_chain_of_amendments(world: World) -> None:
+    booked_order(world)
+    amend(world, "Sales Invoice", "SI-0001")
+    second = amend(world, "Sales Invoice", "SI-0001-1", 2)
+    second["grand_total"] = 50.0
+    reconcile(world)
+
+    (_, invoice) = accept(world)
+
+    assert invoice.name == "SI-0001-2"
+    reconcile(world, LATER + 2 * HOUR)
+    assert diverged(world) is None
+
+
+def test_an_accepted_invoice_amended_again_is_accepted_from_its_amendment(
+    world: World,
+) -> None:
+    booked_order(world)
+    amend(world, "Sales Invoice", "SI-0001")
+    reconcile(world)
+    accept(world)
+    amend(world, "Sales Invoice", "SI-0001-1", 2)
+    reconcile(world, LATER + 2 * HOUR)
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Sales Invoice SI-0001-1": "cancelled in ERPNext",
+    }
+
+    (_, invoice) = accept(world, LATER + 3 * HOUR)
+
+    assert (invoice.booked, invoice.name) == ("SI-0001", "SI-0001-2")
+    reconcile(world, LATER + 4 * HOUR)
+    assert diverged(world) is None
+
+
+def test_a_document_accepted_as_gone_is_not_checked_again(world: World) -> None:
+    booked_order(world, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.docs["Delivery Note"].clear()
+    reconcile(world)
+    assert diverged(world) is not None
+
+    (_, _, note) = accept(world)
+
+    assert note == StandingDocument("Delivery Note", "DN-0001", None, {})
+    world.erpnext.requests.clear()
+    reconcile(world, LATER + 2 * HOUR)
+    assert diverged(world) is None
+    assert ("GET", "Delivery Note") not in world.erpnext.requests
+
+    reconcile(world, LATER + 3 * HOUR)
+    accept_again = accept(world, LATER + 4 * HOUR)
+    assert accept_again[-1] == note
+
+
+def test_a_document_left_as_it_was_booked_is_still_checked_after_accepting(
+    world: World,
+) -> None:
+    booked_order(world, transactions=[sale_event(1)])
+    amend(world, "Sales Invoice", "SI-0001")
+    reconcile(world)
+    accept(world)
+
+    world.erpnext.cancel("Payment Entry", "PE-0001")
+    reconcile(world, LATER + 2 * HOUR)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Payment Entry PE-0001": "cancelled in ERPNext",
+    }
+
+
+def test_accepting_a_draft_amendment_is_refused_and_writes_nothing(
+    world: World,
+) -> None:
+    booked_order(world)
+    amend(world, "Sales Invoice", "SI-0001")["docstatus"] = 0
+    reconcile(world)
+
+    with pytest.raises(AcceptRefused, match="SI-0001-1: not submitted in ERPNext"):
+        accept(world)
+
+    assert acceptances(world) == []
+    assert diverged(world) is not None
+
+
+def test_accepting_two_live_documents_with_the_key_is_refused(world: World) -> None:
+    booked_order(world)
+    invoice = world.erpnext.doc("Sales Invoice", "SI-0001")
+    world.erpnext.docs["Sales Invoice"].append(invoice | {"name": "SI-0002"})
+    reconcile(world)
+
+    with pytest.raises(AcceptRefused, match="2 live documents"):
+        accept(world)
+
+    assert acceptances(world) == []
+
+
+def test_accepting_while_erpnext_fails_writes_nothing(world: World) -> None:
+    booked_order(world)
+    amend(world, "Sales Invoice", "SI-0001")
+    reconcile(world)
+    world.erpnext.down = True
+
+    with pytest.raises(ErpNextError):
+        accept(world)
+
+    assert acceptances(world) == []
+    assert diverged(world) is not None
+
+
+def test_the_acceptance_is_recorded_with_the_operator(world: World) -> None:
+    booked_order(world)
+    amend(world, "Sales Invoice", "SI-0001")
+    reconcile(world)
+
+    accept(world)
+
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert (entry.operator, entry.action) == ("alice", ACCEPTED_RECORD_ACTION)
+    assert entry.detail["documents"] == [
+        {
+            "doctype": "Sales Order",
+            "booked": "SO-0001",
+            "accepted": "SO-0001",
+            "totals": {
+                "grand_total": "46.00",
+                "net_total": "28.69",
+                "total_taxes_and_charges": "17.31",
+            },
+        },
+        {
+            "doctype": "Sales Invoice",
+            "booked": "SI-0001",
+            "accepted": "SI-0001-1",
+            "totals": {
+                "grand_total": "46.00",
+                "net_total": "28.69",
+                "total_taxes_and_charges": "17.31",
+            },
+        },
+    ]
 
 
 # Dry-run and failures
