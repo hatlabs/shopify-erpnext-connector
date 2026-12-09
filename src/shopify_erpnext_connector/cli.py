@@ -13,6 +13,7 @@ pointing at the wrong connector fails instead of showing its data.
 """
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import ClassVar, TypeVar
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -54,6 +56,7 @@ from shopify_erpnext_connector.worker import PassResult
 ENV_VARIABLE = "CONNECTOR_ENV"
 SERVE_COMMAND = "serve"
 CREATE_FIELDS_COMMAND = "create-fields"
+_LOCALHOST = "localhost"
 DEFAULT_ENVIRONMENT = Environment.STAGING
 REQUEST_TIMEOUT_SECONDS = 30.0
 # A mutation's answer can wait for the connector's pass to release its lock.
@@ -1068,6 +1071,12 @@ def _parser() -> argparse.ArgumentParser:
         required=True,
         help="file holding that administrator's API secret",
     )
+    fields.add_argument(
+        "--allow-http",
+        action="store_true",
+        help="accept an http:// --erpnext-url to a host other than this machine,"
+        " sending the administrator's API key and secret unencrypted",
+    )
     return parser
 
 
@@ -1117,6 +1126,17 @@ def _create_fields(values: Mapping[str, object]) -> int:
         url = check_erpnext_url(str(values["erpnext_url"]))
     except ValueError as error:
         return _fail(f"--erpnext-url {error}")
+    parts = urlsplit(url)
+    if (
+        parts.scheme == "http"
+        and not values["allow_http"]
+        and not _loopback(parts.hostname)
+    ):
+        return _fail(
+            "--erpnext-url is http: the administrator's API key and secret would"
+            " be sent unencrypted; use https, or pass --allow-http if the network"
+            " to ERPNext is trusted"
+        )
     try:
         api_key = _header_secret(Path(str(values["api_key_file"])), "API key")
         api_secret = _header_secret(Path(str(values["api_secret_file"])), "API secret")
@@ -1145,6 +1165,15 @@ def _create_fields(values: Mapping[str, object]) -> int:
     if problems:
         return _fail("; ".join(problems))
     return os.EX_OK
+
+
+def _loopback(host: str | None) -> bool:
+    if host == _LOCALHOST:
+        return True
+    try:
+        return ipaddress.ip_address(host or "").is_loopback
+    except ValueError:
+        return False
 
 
 def _header_secret(path: Path, what: str) -> Secret:

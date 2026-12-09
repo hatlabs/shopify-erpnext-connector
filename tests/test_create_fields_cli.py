@@ -73,8 +73,25 @@ def key_files(tmp_path: Path) -> tuple[Path, Path]:
     return key, secret
 
 
+@pytest.fixture
+def remote(monkeypatch: pytest.MonkeyPatch) -> FakeSite:
+    """A FakeSite answering every request the CLI sends, whatever its host."""
+    site = FakeSite()
+
+    def send(
+        _client: httpx.Client, request: httpx.Request, **_options: object
+    ) -> httpx.Response:
+        return site(request)
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    return site
+
+
 def create(
-    capsys: pytest.CaptureFixture[str], url: str, key_files: tuple[Path, Path]
+    capsys: pytest.CaptureFixture[str],
+    url: str,
+    key_files: tuple[Path, Path],
+    *options: str,
 ) -> tuple[int, list[str], str]:
     key, secret = key_files
     code = cli.main(
@@ -86,6 +103,7 @@ def create(
             str(key),
             "--api-secret-file",
             str(secret),
+            *options,
         ]
     )
     out, err = capsys.readouterr()
@@ -281,6 +299,45 @@ def test_a_url_carrying_credentials_is_refused_without_echoing_them(
 
     assert code == cli.EXIT_FAILURE
     assert "test-password" not in err
+
+
+def test_plain_http_to_another_host_is_refused_before_any_request(
+    remote: FakeSite, key_files: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _lines, err = create(capsys, "http://erpnext.example.com", key_files)
+
+    assert code == cli.EXIT_FAILURE
+    assert "unencrypted" in err
+    assert "--allow-http" in err
+    assert remote.requests == []
+
+
+def test_plain_http_to_another_host_is_sent_with_allow_http(
+    remote: FakeSite, key_files: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _lines, err = create(
+        capsys, "http://erpnext.example.com", key_files, "--allow-http"
+    )
+
+    assert code == os.EX_OK
+    assert err == ""
+    assert {request.url.host for request in remote.requests} == {"erpnext.example.com"}
+
+
+@pytest.mark.parametrize(
+    "url", ["http://localhost:8000", "http://127.0.0.1:8000", "http://[::1]:8000"]
+)
+def test_plain_http_to_this_machine_needs_no_flag(
+    url: str,
+    remote: FakeSite,
+    key_files: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, _lines, err = create(capsys, url, key_files)
+
+    assert code == os.EX_OK
+    assert err == ""
+    assert remote.requests != []
 
 
 def test_a_missing_key_file_is_named_before_any_request(
