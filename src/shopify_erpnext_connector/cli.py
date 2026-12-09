@@ -459,6 +459,38 @@ def _render_report(document: JsonObject) -> str:
     return "\n".join([*lines, *_table(headers, cells)])
 
 
+_ORDER_REPORT_COLUMNS = (
+    ("Order", "order"),
+    ("Built total", "built_total"),
+    ("Shopify total", "shopify_total"),
+    ("Built tax", "built_tax"),
+    ("Shopify tax", "shopify_tax"),
+)
+
+
+def _render_order_report(document: JsonObject) -> str:
+    differing = _objects(document, "differing")
+    compared = _field(document, "compared", int)
+    matching = _field(document, "matching", int)
+    lines = [
+        _environment_line(document),
+        f"Compared: {compared} (matching {matching}, differing {len(differing)})",
+        f"Not comparable: {_field(document, 'not_comparable', int)}",
+        f"Blocked: {_field(document, 'blocked', int)}",
+    ]
+    if not differing:
+        return "\n".join([*lines, "Differing: none"])
+    headers = [title for title, _ in _ORDER_REPORT_COLUMNS]
+    # A tax is null where Shopify's was not compared.
+    cells = [
+        [str(row.get(key) or "-") for _, key in _ORDER_REPORT_COLUMNS]
+        for row in differing
+    ]
+    return "\n".join(
+        [*lines, "Differing:", *(f"  {line}" for line in _table(headers, cells))]
+    )
+
+
 def _render_dry_run(document: JsonObject) -> str:
     on = _field(document, "dry_run", bool)
     if not _field(document, "changed", bool):
@@ -862,6 +894,11 @@ def _parser() -> argparse.ArgumentParser:
     order.set_defaults(
         call=_Read("/order", _render_order, lambda v: {"order": str(v["order"])})
     )
+    commands.add_parser(
+        "order-report",
+        parents=[common],
+        help="the order dry-run comparison of built totals with Shopify's",
+    ).set_defaults(call=_Read("/order-report", _render_order_report))
     order_rerun = commands.add_parser(
         "order-rerun",
         parents=[common],

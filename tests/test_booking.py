@@ -55,6 +55,11 @@ from shopify_erpnext_connector.intake import (
     poll_orders,
 )
 from shopify_erpnext_connector.order_actions import skip_event
+from shopify_erpnext_connector.order_report import (
+    Difference,
+    OrderReport,
+    order_report,
+)
 from shopify_erpnext_connector.problems import (
     Problem,
     ProblemKind,
@@ -1258,6 +1263,28 @@ def test_dry_run_records_shopifys_totals_beside_the_built_ones(
     assert entry.action == "would book"
     assert entry.detail["tax"] == "9.34"
     assert entry.detail["shopify totals"] == {"grand_total": "46.00", "tax": "9.34"}
+    world.store.close()
+
+
+def test_the_order_report_compares_a_dry_run_with_shopify(tmp_path: Path) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.place(1002, DOMESTIC)
+    world.shop.orders[order_gid(1002)]["originalTotalPriceSet"] = {
+        "shopMoney": {"amount": "46.10", "currencyCode": "EUR"}
+    }
+    world.place(1003, [taxed_sale(2, 1, "10.00", "2.03")])
+
+    world.run()
+
+    assert order_report(world.store) == OrderReport(
+        compared=2,
+        matching=1,
+        differing=(Difference("#1002", "46.00", "46.10", "9.34", "9.34"),),
+        not_comparable=0,
+        blocked=1,
+    )
     world.store.close()
 
 

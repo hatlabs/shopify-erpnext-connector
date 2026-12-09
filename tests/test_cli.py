@@ -1060,6 +1060,48 @@ def test_report_before_any_computation(capsys: pytest.CaptureFixture[str]) -> No
     assert "No bound variant has been computed yet" in out
 
 
+@pytest.mark.usefixtures("connected")
+def test_order_report_counts_and_lists_differing_orders(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_order(store, dry_run=True)
+    add_placement(store)
+    with transaction(store):
+        append_record(
+            store,
+            ORDER_ID,
+            LEDGER_TIME,
+            "would book",
+            {
+                "event": PLACEMENT,
+                "totals": {"grand_total": "46.00"},
+                "tax": "9.34",
+                "shopify totals": {"grand_total": "46.10"},
+            },
+        )
+
+    code, out, err = run(capsys, "order-report")
+
+    assert code == 0, err
+    assert out.splitlines() == [
+        "Environment: staging",
+        "Compared: 1 (matching 0, differing 1)",
+        "Not comparable: 0",
+        "Blocked: 0",
+        "Differing:",
+        "  Order  Built total  Shopify total  Built tax  Shopify tax",
+        f"  {ORDER_NAME}  46.00        46.10          -          -",
+    ]
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_report_without_differences(capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _ = run(capsys, "order-report")
+
+    assert code == 0
+    assert out.splitlines()[-1] == "Differing: none"
+
+
 # Mutations
 
 
