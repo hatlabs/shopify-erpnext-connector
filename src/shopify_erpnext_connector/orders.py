@@ -1,10 +1,12 @@
 """Open Shopify orders that ERPNext has not mirrored as Sales Orders yet.
 
 Shopify lowers `available` at the sale; ERPNext reserves stock only once
-ecommerce-integrations has made the Sales Order. Until then the unmirrored
-quantity is subtracted from sellable, or a push would give the sold unit back.
-The match is per line: ecommerce-integrations maps lines through its own
-Ecommerce Item rows, which can name another Item than the SKU binding.
+the Sales Order exists: made by the connector for orders created after the
+order cutover, by ecommerce-integrations (or by hand) for those before it.
+Until then the unmirrored quantity is subtracted from sellable, or a push
+would give the sold unit back. The match is per line: ecommerce-integrations
+maps lines through its own Ecommerce Item rows, which can name another Item
+than the SKU binding.
 """
 
 import math

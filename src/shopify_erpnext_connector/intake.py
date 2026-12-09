@@ -483,8 +483,8 @@ def held_order_ids(connection: sqlite3.Connection) -> set[str]:
     """The orders whose Sales Orders are the connector's concern: those it
     books and the ERPNext-first ones it checks, outside dry-run. A blocked
     order is reported by its own problem, not as unmirrored; pre-cutover and
-    dry-run orders keep the unmirrored check, since ecommerce-integrations
-    makes their Sales Orders."""
+    dry-run orders keep the unmirrored check, since ecommerce-integrations or
+    the operator makes their Sales Orders."""
     rows = connection.execute(
         "SELECT order_id FROM orders WHERE dry_run = 0 AND classification IN (?, ?)",
         (Classification.CONNECTOR_OWNED.value, Classification.ERPNEXT_FIRST.value),

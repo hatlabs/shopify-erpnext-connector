@@ -126,8 +126,12 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "stock pushed to Shopify until this is fixed."
         ),
         what_to_do=(
-            "Check that ecommerce-integrations created the Sales Order and "
-            "that its lines name the right Items; create or correct it."
+            "If the order was created after the order cutover, the connector "
+            "makes its Sales Order but has not taken the order in yet: check "
+            "the connector's status for order mode off or order intake stopped. "
+            "If it was created before, check that ecommerce-integrations "
+            "created the Sales Order and that its lines name the right Items; "
+            "create or correct it."
         ),
     ),
     ProblemKind.OVERSELL: KindText(
