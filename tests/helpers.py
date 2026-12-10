@@ -148,7 +148,8 @@ Row = dict[str, object]
 
 
 class FakeErpNext:
-    """ERPNext's resource list as a mock transport, set up for `orders`.
+    """ERPNext's resource list as a mock transport, set up for `orders` and
+    the warehouse `WAREHOUSE`.
 
     Like Frappe v16, a list asking for a field the user cannot read, or one
     the doctype lacks, is refused with `unknown_field_status` (403); with
@@ -172,6 +173,7 @@ class FakeErpNext:
         }
         self.meta_status: dict[str, int] = {}
         self.records: dict[str, dict[str, Row]] = {
+            "Warehouse": {WAREHOUSE: {"is_group": 0, "disabled": 0}},
             "Company": {company: {}},
             "Cost Center": {
                 orders.cost_center: {"company": company, "is_group": 0, "disabled": 0}
@@ -256,6 +258,10 @@ class FakeErpNext:
 def _matches(name: str, condition: list[object]) -> bool:
     field_name, operator, value = condition
     assert field_name == "name"
+    if operator == "=":
+        # MariaDB's default collation ignores case and trailing spaces.
+        assert isinstance(value, str)
+        return name.rstrip().casefold() == value.rstrip().casefold()
     assert operator == "in"
     assert isinstance(value, list)
     return name in value

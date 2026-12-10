@@ -16,7 +16,7 @@ Give the user these roles:
 
 | Role | Needed for |
 |---|---|
-| Stock User | reading Bins, Items and Sales Orders for inventory sync |
+| Stock User | reading the warehouse, Bins, Items and Sales Orders for inventory sync |
 | Inbox User | sending problem emails, which are not filed against any document |
 | Sales User | with `[orders]`: creating Customers, Addresses and Sales Orders, and reading every Address |
 | Accounts User | with `[orders]`: creating Sales Invoices and Payment Entries |
@@ -67,7 +67,7 @@ Each Shopify variant to sync needs an ERPNext Item whose item code equals the va
 
 ### Records the configuration names
 
-Inventory sync needs one warehouse, `erpnext.warehouse`: the one whose stock is sold on Shopify. The connector does not check at start that it exists. A misspelt name finds no stock and computes zero for every variant, which the dry-run report shows before anything is pushed.
+Inventory sync needs one warehouse, `erpnext.warehouse`: the one whose stock is sold on Shopify. It must exist and be neither a group nor disabled, since Bins exist only on leaf warehouses. The connector checks this at start, with or without `[orders]`, and refuses to start otherwise, naming the warehouse; see [Start-up](reference.md#start-up).
 
 Order booking also needs these records, each named in the `[orders]` section. The start-up checks test each except the naming series.
 
