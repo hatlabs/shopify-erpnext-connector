@@ -47,8 +47,9 @@ port = 8080
 
 # Optional: booking Shopify orders in ERPNext. Leave the section out to run
 # inventory sync only. With it, the connector refuses to start unless every
-# account, item and master below exists in ERPNext, the connector's custom
-# fields are readable there, and Shopify grants customer data.
+# account and master below, and each item set, exists in ERPNext, the
+# connector's custom fields are readable there, and Shopify grants customer
+# data.
 [orders]
 company = "Example Company"
 cost_center = "Main - EX"
@@ -56,9 +57,11 @@ cost_center = "Main - EX"
 customer_group = "Shopify Customers"
 # The Customer of orders placed without a Shopify customer.
 default_customer = "Shopify Guest"
-# Non-stock service items for shipping and for refunds without item lines.
-shipping_item = "SHIPPING"
-adjustment_item = "ADJUSTMENT"
+# Optional, reserved for refund booking, which is not built yet: non-stock
+# service items for shipping and for refunds without item lines. Each one set
+# is checked at start; nothing else uses them.
+# shipping_item = "SHIPPING"
+# adjustment_item = "ADJUSTMENT"
 # Optional tunables; the defaults are shown. Without poll_interval_seconds,
 # orders are polled on every pass.
 # erpnext_first_tag_prefix = "erpnext:"

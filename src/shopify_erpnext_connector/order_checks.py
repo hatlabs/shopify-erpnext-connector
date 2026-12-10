@@ -185,11 +185,13 @@ def _master_problems(erpnext: ErpNextClient, orders: OrdersConfig) -> list[str]:
             f"Account '{role.account}', the {role.role}, has {actual}, "
             f"expected {wanted}"
         )
-    check(
-        "Item",
-        [orders.shipping_item, orders.adjustment_item],
-        ["disabled", "is_stock_item"],
-    )
+    items = [
+        item
+        for item in (orders.shipping_item, orders.adjustment_item)
+        if item is not None
+    ]
+    if items:
+        check("Item", items, ["disabled", "is_stock_item"])
     return problems
 
 

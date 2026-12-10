@@ -201,6 +201,7 @@ class FakeErpNext:
             "Item": {
                 item: {"disabled": 0, "is_stock_item": 0}
                 for item in (orders.shipping_item, orders.adjustment_item)
+                if item is not None
             },
         }
         for doctype, rows in self.records.items():

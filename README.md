@@ -59,7 +59,7 @@ shopify-erpnext-connector create-fields --erpnext-url https://erpnext.example.co
 
 Run it from an address the administrator account accepts, if the account has Restrict IP set. It creates the fields the site lacks, leaves existing ones as they are and names any property of theirs that differs from the table. It is safe to run again. It exits non-zero when ERPNext refused a create, when a create's outcome is unknown, which a timeout or a server error leaves, or when a field's column cannot be read yet; running it again shows whether the field is in place. It checks the columns only of doctypes the key may read. An `http://` URL to a host other than localhost needs `--allow-http`, since the key and secret would be sent unencrypted. Marking `connector_key` unique fails while two documents share a value.
 
-Order booking also needs the records the `[orders]` section names: the company, cost center, customer group, default customer, the shipping and adjustment items as non-stock items, a naming series for each document type, and the accounts. The table under [Orders](#orders) lists them; the start-up checks below it test each but the naming series.
+Order booking also needs the records the `[orders]` section names: the company, cost center, customer group, default customer, a naming series for each document type, and the accounts; the shipping and adjustment items, if set, as non-stock items. The table under [Orders](#orders) lists them; the start-up checks below it test each but the naming series.
 
 #### Shopify
 
@@ -87,7 +87,7 @@ Phase B books Shopify orders in ERPNext. It is configured in an optional `[order
 | `company`, `cost_center` | the company and cost center of every document the connector creates |
 | `customer_group` | the group of the Customers the connector creates |
 | `default_customer` | the Customer of orders placed without a Shopify customer |
-| `shipping_item`, `adjustment_item` | non-stock service items for shipping and for refunds without item lines |
+| `shipping_item`, `adjustment_item` | optional, reserved for refund booking, which is not built: non-stock service items for shipping and for refunds without item lines. Nothing uses them yet; each one set is checked at start |
 | `[orders.naming_series]` `sales_order`, `sales_invoice`, `delivery_note`, `payment_entry` | the naming series of each document type |
 | `[orders.accounts]` `debtors`, `income`, `shipping_income` | the receivable, sales income and shipping income accounts |
 | `[orders.vat_accounts]` | the VAT account of sales to each EU member state, keyed by ISO 3166 alpha-2 code with Greece as `GR`. All 27 member states are required; a missing one or a key that is not a member state is a configuration error naming it |
@@ -106,7 +106,7 @@ With the section present, the connector refuses to start, after the location che
   - **unique**: the unique index is what stops a write that ERPNext commits after the connector gave up on it from racing the next pass into a second document with the same key. Frappe stores an empty unique value as NULL, so documents created without a key do not collide; marking the field unique fails while two existing documents share a value, and an empty string saved before the field was unique counts as one;
   - **no_copy** (Frappe's "No Copy"): Amend after Cancel, and Duplicate, copy every other field, so the copy would carry the original's key and collide with it;
   - **permission level 0**: ERPNext silently drops a field above the levels the connector's role may write, so an insert would store a document without its key, which no lookup finds;
-- a configured company, cost center, customer group, default customer, account or item does not exist, or cannot be used: a disabled one, a group, an account or cost center of another company, or a stock item as the shipping or adjustment item;
+- a configured company, cost center, customer group, default customer, account or item (only an item that is set) does not exist, or cannot be used: a disabled one, a group, an account or cost center of another company, or a stock item as the shipping or adjustment item;
 - a configured account has the wrong type for its role: a VAT account needs account type `Tax`, the debtors account `Receivable`, a payment account `Bank` or `Cash`, and the income and shipping income accounts root type `Income`. An account configured in two roles must fit both.
 
 All problems found are named in one message. These refusals exit with `EX_CONFIG`; an ERPNext or Shopify failure during the checks exits with `EX_UNAVAILABLE`. The checks only read; [Setup](#setup) describes what they check for.

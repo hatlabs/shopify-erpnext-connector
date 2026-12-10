@@ -866,6 +866,34 @@ def test_tag_prefix_must_be_a_non_empty_string(
         load_config(config_path, secrets_dir)
 
 
+def test_refund_items_are_optional(config_path: Path, secrets_dir: Path) -> None:
+    config_path.write_text(
+        with_orders('shipping_item = "SHIPPING"\nadjustment_item = "ADJUSTMENT"\n')
+    )
+
+    orders = load_config(config_path, secrets_dir).orders
+
+    assert orders is not None
+    assert orders.shipping_item is None
+    assert orders.adjustment_item is None
+
+
+@pytest.mark.parametrize(
+    ("line", "field"),
+    [
+        ('shipping_item = "SHIPPING"', "orders.shipping_item"),
+        ('adjustment_item = "ADJUSTMENT"', "orders.adjustment_item"),
+    ],
+)
+def test_refund_item_must_be_a_non_empty_string_when_set(
+    config_path: Path, secrets_dir: Path, line: str, field: str
+) -> None:
+    config_path.write_text(with_orders(line, line.split(" = ")[0] + ' = ""'))
+
+    with pytest.raises(ConfigError, match=f"'{field}' must be a non-empty"):
+        load_config(config_path, secrets_dir)
+
+
 @pytest.mark.parametrize(
     ("removed_line", "field"),
     [
@@ -873,8 +901,6 @@ def test_tag_prefix_must_be_a_non_empty_string(
         ('cost_center = "Main - EX"\n', "orders.cost_center"),
         ('customer_group = "Shopify Customers"\n', "orders.customer_group"),
         ('default_customer = "Shopify Guest"\n', "orders.default_customer"),
-        ('shipping_item = "SHIPPING"\n', "orders.shipping_item"),
-        ('adjustment_item = "ADJUSTMENT"\n', "orders.adjustment_item"),
         ('sales_order = "SO-SHOP-.YYYY.-"\n', "orders.naming_series.sales_order"),
         ('sales_invoice = "SI-SHOP-.YYYY.-"\n', "orders.naming_series.sales_invoice"),
         ('delivery_note = "DN-SHOP-.YYYY.-"\n', "orders.naming_series.delivery_note"),

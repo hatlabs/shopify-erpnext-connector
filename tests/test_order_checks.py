@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 
 import httpx
@@ -196,6 +197,37 @@ def test_network_failure_reading_metadata_is_not_a_setup_refusal() -> None:
 
     with pytest.raises(ErpNextTransportError):
         check_order_setup(client, ORDERS)
+
+
+def item_requests(erpnext: FakeErpNext) -> list[httpx.Request]:
+    return [r for r in erpnext.requests if r.url.path == "/api/resource/Item"]
+
+
+def test_setup_without_refund_items_passes_without_reading_items() -> None:
+    orders = replace(ORDERS, shipping_item=None, adjustment_item=None)
+    erpnext = FakeErpNext(orders)
+    erpnext.records["Item"] = {}
+
+    check(erpnext, orders)
+
+    assert item_requests(erpnext) == []
+
+
+@pytest.mark.parametrize(
+    ("unset", "kept"),
+    [("shipping_item", "ADJUSTMENT"), ("adjustment_item", "SHIPPING")],
+)
+def test_only_the_refund_item_that_is_set_is_checked(unset: str, kept: str) -> None:
+    orders = replace(ORDERS, **{unset: None})
+    erpnext = FakeErpNext(orders)
+
+    check(erpnext, orders)
+
+    (request,) = item_requests(erpnext)
+    assert json.loads(request.url.params["filters"]) == [["name", "in", [kept]]]
+
+    del erpnext.records["Item"][kept]
+    assert f"Item '{kept}' does not exist in ERPNext" in refusal(erpnext, orders)
 
 
 @pytest.mark.parametrize(
