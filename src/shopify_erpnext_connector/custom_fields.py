@@ -66,7 +66,6 @@ CUSTOM_FIELDS: Mapping[str, tuple[str, ...]] = {
         "shopify_fulfillment_id",
     ),
     "Payment Entry": (CONNECTOR_KEY_FIELD,),
-    "Journal Entry": (CONNECTOR_KEY_FIELD,),
     "Customer": (CONNECTOR_KEY_FIELD, "shopify_customer_id"),
     "Address": (CONNECTOR_KEY_FIELD,),
 }

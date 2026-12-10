@@ -44,7 +44,7 @@ Inventory sync reads `shopify_order_id` on Sales Order. Order booking needs all 
 
 | Field | Doctypes | Type | Also |
 |---|---|---|---|
-| `connector_key` | Sales Order, Sales Invoice, Payment Entry, Journal Entry, Delivery Note, Customer, Address | Data | Unique and No Copy; the start-up checks under [Orders](#orders) say why these and permission level 0 matter |
+| `connector_key` | Sales Order, Sales Invoice, Payment Entry, Delivery Note, Customer, Address | Data | Unique and No Copy; the start-up checks under [Orders](#orders) say why these and permission level 0 matter |
 | `shopify_order_id`, `shopify_order_number` | Sales Order, Sales Invoice, Delivery Note | Small Text | |
 | `shopify_fulfillment_id` | Delivery Note | Small Text | |
 | `shopify_customer_id` | Customer | Data | |
@@ -101,7 +101,7 @@ With the section present, the connector refuses to start, after the location che
 
 - the Shopify token lacks `read_customers` (`write_customers` also counts), or lacks `read_orders`;
 - Shopify withholds customer fields of the newest order, returning them null with an `ACCESS_DENIED` error, because the app has no access to protected customer data (name, email, address). A guest order, whose customer is null without an error, passes, and so does a shop without orders;
-- the connector's ERPNext user cannot read one of the connector's custom fields: `connector_key` on Sales Order, Sales Invoice, Payment Entry, Journal Entry, Delivery Note, Customer and Address; `shopify_order_id` and `shopify_order_number` on Sales Order, Sales Invoice and Delivery Note; `shopify_fulfillment_id` on Delivery Note; `shopify_customer_id` on Customer. Frappe answers a field that does not exist like one the user may not read, so the message says the field is missing or unreadable, naming the doctype and field. A Frappe version that instead drops such a field from the rows it returns is caught only on a doctype that already has a document;
+- the connector's ERPNext user cannot read one of the connector's custom fields: `connector_key` on Sales Order, Sales Invoice, Payment Entry, Delivery Note, Customer and Address; `shopify_order_id` and `shopify_order_number` on Sales Order, Sales Invoice and Delivery Note; `shopify_fulfillment_id` on Delivery Note; `shopify_customer_id` on Customer. Frappe answers a field that does not exist like one the user may not read, so the message says the field is missing or unreadable, naming the doctype and field. A Frappe version that instead drops such a field from the rows it returns is caught only on a doctype that already has a document;
 - a `connector_key` field lacks one of three properties, read from each doctype's metadata as ERPNext's desk loads it (any logged-in user may read it, so no extra permission is needed):
   - **unique**: the unique index is what stops a write that ERPNext commits after the connector gave up on it from racing the next pass into a second document with the same key. Frappe stores an empty unique value as NULL, so documents created without a key do not collide; marking the field unique fails while two existing documents share a value, and an empty string saved before the field was unique counts as one;
   - **no_copy** (Frappe's "No Copy"): Amend after Cancel, and Duplicate, copy every other field, so the copy would carry the original's key and collide with it;
