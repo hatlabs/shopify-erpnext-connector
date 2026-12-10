@@ -131,9 +131,10 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "If the order was created after the order cutover, the connector "
             "makes its Sales Order but has not taken the order in yet: check "
             "the connector's status for order mode off or order intake stopped. "
-            "If it was created before, check that ecommerce-integrations "
-            "created the Sales Order and that its lines name the right Items; "
-            "create or correct it."
+            "If it was created before, or orders are not configured, check "
+            "that it has a submitted Sales Order, not Closed or On Hold, with "
+            "the order's ID in shopify_order_id and lines for the bound Items "
+            "in the connector's warehouse; create or correct it."
         ),
     ),
     ProblemKind.OVERSELL: KindText(
