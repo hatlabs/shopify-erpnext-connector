@@ -51,7 +51,7 @@ FIELD_DEFINITIONS: Mapping[str, FieldDefinition] = {
 }
 
 # The connector's own key field, and the ecommerce-integrations fields it also
-# fills so phase A's unmirrored-order match and operators' habits keep working.
+# fills so the unmirrored-order match and operators' habits keep working.
 CUSTOM_FIELDS: Mapping[str, tuple[str, ...]] = {
     "Sales Order": (CONNECTOR_KEY_FIELD, "shopify_order_id", "shopify_order_number"),
     "Sales Invoice": (
