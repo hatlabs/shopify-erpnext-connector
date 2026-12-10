@@ -525,6 +525,14 @@ def test_order_failed_email_warns_that_booking_by_hand_books_twice() -> None:
     assert "twice" in text.what_to_do
 
 
+def test_unmirrored_order_email_names_what_the_match_needs() -> None:
+    text = KIND_TEXTS[ProblemKind.UNMIRRORED_ORDER].what_to_do
+
+    assert "ecommerce-integrations" not in text
+    for needed in ("submitted", "shopify_order_id", "warehouse"):
+        assert needed in text
+
+
 @pytest.mark.parametrize(
     "kind", [ProblemKind.ORDER_DELIVERY_FAILED, ProblemKind.ORDER_STOCK_SHORTFALL]
 )
