@@ -14,6 +14,8 @@ from enum import StrEnum
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
+
 from shopify_erpnext_connector.numeric import is_integer, is_number
 
 OPERATOR_TOKEN_PREFIX = "operator_token_"
@@ -310,32 +312,16 @@ def load_config(config_path: Path, secrets_dir: Path) -> Config:
             "(gid://shopify/Location/<number>)"
         )
 
-    erpnext_url = document.string("erpnext.url")
-    not_a_base_url = document.error("'erpnext.url' must be an http(s) base URL")
     try:
-        parts = urlsplit(erpnext_url)
-        _ = parts.port  # raises on a port that is not a number in range
-    except ValueError:
-        raise not_a_base_url from None
-    if (
-        parts.scheme not in _ERPNEXT_SCHEMES
-        or not parts.hostname
-        or parts.path not in ("", "/")
-        or parts.query
-        or parts.fragment
-    ):
-        raise not_a_base_url
-    if parts.username is not None or parts.password is not None:
-        raise document.error(
-            "'erpnext.url' must not carry credentials; "
-            "they belong in the secrets directory"
-        )
+        erpnext_url = check_erpnext_url(document.string("erpnext.url"))
+    except ValueError as error:
+        raise document.error(f"'erpnext.url' {error}") from None
 
     return Config(
         environment=environment,
         shop_domain=shop_domain,
         location_id=location_id,
-        erpnext_url=erpnext_url.rstrip("/"),
+        erpnext_url=erpnext_url,
         warehouse=document.string("erpnext.warehouse"),
         email=EmailConfig(
             enabled=document.boolean("email.enabled"),
@@ -558,6 +544,30 @@ def _read_toml(path: Path) -> Mapping[str, object]:
         raise ConfigError(f"config file {path} is not valid UTF-8") from None
     except tomllib.TOMLDecodeError as error:
         raise ConfigError(f"{path}: invalid TOML: {error}") from None
+
+
+def check_erpnext_url(url: str) -> str:
+    """`url` without a trailing slash, or ValueError saying why it is not an
+    ERPNext base URL. The message never quotes the URL: it may hold a password.
+    """
+    not_a_base_url = ValueError("must be an http(s) base URL")
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # raises on a port that is not a number in range
+        _ = httpx.URL(url)  # stricter about hosts than urlsplit
+    except (ValueError, httpx.InvalidURL):
+        raise not_a_base_url from None
+    if (
+        parts.scheme not in _ERPNEXT_SCHEMES
+        or not parts.hostname
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise not_a_base_url
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("must not carry credentials; they belong in secret files")
+    return url.rstrip("/")
 
 
 def read_secret(path: Path) -> Secret:

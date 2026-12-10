@@ -139,7 +139,7 @@ def run_pass(
     )
     record_check(store, kind, found, now)
     http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(erpnext))
-    client = ErpNextClient(config, http, sleep=lambda _: None)
+    client = ErpNextClient.from_config(config, http, sleep=lambda _: None)
     send_pending(store, client, config, now)
 
 

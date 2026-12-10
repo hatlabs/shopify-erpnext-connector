@@ -24,8 +24,8 @@ from shopify_erpnext_connector.config import (
     Secrets,
     WorkerConfig,
 )
+from shopify_erpnext_connector.custom_fields import CUSTOM_FIELDS
 from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD
-from shopify_erpnext_connector.order_checks import CUSTOM_FIELDS
 from shopify_erpnext_connector.worker import PassResult
 
 SHOP_DOMAIN = "example.myshopify.com"

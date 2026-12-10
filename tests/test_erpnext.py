@@ -7,6 +7,7 @@ import httpx
 import pytest
 from helpers import ERPNEXT_API_KEY, ERPNEXT_API_SECRET, ERPNEXT_URL, make_config
 
+from shopify_erpnext_connector.config import Secret
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
     Document,
@@ -90,7 +91,7 @@ def make_client(
     handler: Handler, *, base_url: str = ERPNEXT_URL, sleep: Sleeps | None = None
 ) -> ErpNextClient:
     http = httpx.Client(base_url=base_url, transport=httpx.MockTransport(handler))
-    return ErpNextClient(make_config(), http, sleep=sleep or Sleeps())
+    return ErpNextClient.from_config(make_config(), http, sleep=sleep or Sleeps())
 
 
 def test_get_list_sends_filters_fields_order_and_limit() -> None:
@@ -447,7 +448,7 @@ def redirecting_client(status: int, requests: list[httpx.Request]) -> ErpNextCli
         follow_redirects=True,
         transport=httpx.MockTransport(redirect),
     )
-    return ErpNextClient(make_config(), http, sleep=Sleeps())
+    return ErpNextClient.from_config(make_config(), http, sleep=Sleeps())
 
 
 @pytest.mark.parametrize("status", [301, 302, 307])
@@ -1211,3 +1212,37 @@ def test_delete_is_not_retried_after_a_server_error() -> None:
     with pytest.raises(ErpNextHTTPError):
         make_client(recorder).delete("Delivery Note", "DN-0001")
     assert len(recorder.requests) == 1
+
+
+def test_insert_posts_the_document_and_returns_erpnext_answer() -> None:
+    stored = {"name": "Customer-connector_key", "dt": "Customer"}
+    recorder = Recorder(httpx.Response(200, json={"data": stored}))
+
+    doc = make_client(recorder).insert("Custom Field", {"dt": "Customer"})
+
+    assert doc == stored
+    (request,) = recorder.requests
+    assert request.method == "POST"
+    assert request.url.raw_path == b"/api/resource/Custom%20Field"
+    assert json.loads(request.content) == {"dt": "Customer"}
+
+
+def test_insert_is_not_retried_after_a_server_error() -> None:
+    recorder = Recorder(httpx.Response(500, json=SERVER_ERROR_BODY))
+
+    with pytest.raises(ErpNextHTTPError):
+        make_client(recorder).insert("Custom Field", {"dt": "Customer"})
+    assert len(recorder.requests) == 1
+
+
+def test_a_client_built_from_keys_sends_those_keys() -> None:
+    recorder = Recorder(httpx.Response(200, json={"data": []}))
+    http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(recorder))
+    client = ErpNextClient(
+        ERPNEXT_URL, Secret("test-admin-key"), Secret("test-admin-secret"), http
+    )
+
+    client.get_list("Custom Field", fields=["name"])
+
+    expected = "token test-admin-key:test-admin-secret"
+    assert recorder.requests[0].headers.get("Authorization") == expected

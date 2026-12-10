@@ -444,7 +444,7 @@ class World:
             ),
             sleep=lambda _: None,
         )
-        self.erpnext_client = ErpNextClient(
+        self.erpnext_client = ErpNextClient.from_config(
             self.config,
             httpx.Client(
                 base_url=ERPNEXT_URL, transport=httpx.MockTransport(self.erpnext)
@@ -1166,7 +1166,7 @@ def test_a_server_error_ends_the_booking_pass_and_keeps_its_result(
     def down(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(503, json={})
 
-    erpnext = ErpNextClient(
+    erpnext = ErpNextClient.from_config(
         world.config,
         httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(down)),
         sleep=lambda _: None,
@@ -1205,7 +1205,7 @@ def test_a_transport_error_ends_the_booking_pass_without_failing(
         requests.append(request)
         raise httpx.ConnectError("connection refused", request=request)
 
-    erpnext = ErpNextClient(
+    erpnext = ErpNextClient.from_config(
         world.config,
         httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(unreachable)),
         sleep=lambda _: None,
@@ -2018,7 +2018,7 @@ def test_a_server_error_on_a_delivery_read_ends_the_pass(world: World) -> None:
             return httpx.Response(503, json={})
         return world.erpnext(request)
 
-    erpnext = ErpNextClient(
+    erpnext = ErpNextClient.from_config(
         world.config,
         httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(down)),
         sleep=lambda _: None,

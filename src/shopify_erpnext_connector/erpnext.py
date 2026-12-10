@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import httpx
 
-from shopify_erpnext_connector.config import Config
+from shopify_erpnext_connector.config import Config, Secret
 from shopify_erpnext_connector.pinning import describe, require_pinned
 from shopify_erpnext_connector.retry import MAX_ATTEMPTS, backoff_seconds
 
@@ -163,16 +163,37 @@ TotalsCheck = Callable[[Document], bool]
 class ErpNextClient:
     def __init__(
         self,
-        config: Config,
+        url: str,
+        api_key: Secret,
+        api_secret: Secret,
         http: httpx.Client,
         *,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        self._pinned = httpx.URL(config.erpnext_url)
-        self._api_key = config.secrets.erpnext_api_key
-        self._api_secret = config.secrets.erpnext_api_secret
+        """A client of the ERPNext at `url` as the user the key and secret
+        name; every request must go to `url`'s scheme, host and port."""
+        self._pinned = httpx.URL(url)
+        self._api_key = api_key
+        self._api_secret = api_secret
         self._http = http
         self._sleep = sleep
+
+    @classmethod
+    def from_config(
+        cls,
+        config: Config,
+        http: httpx.Client,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> "ErpNextClient":
+        """A client of the configured ERPNext as the connector's own user."""
+        return cls(
+            config.erpnext_url,
+            config.secrets.erpnext_api_key,
+            config.secrets.erpnext_api_secret,
+            http,
+            sleep=sleep,
+        )
 
     def get_list(
         self,
@@ -338,7 +359,7 @@ class ErpNextClient:
                 return found
             raise
         except ErpNextError as error:
-            if not _ambiguous(error):
+            if not may_have_committed(error):
                 raise
             found = self._lookup_after_failure(doctype, key, action)
             if found is not None and done(found):
@@ -373,6 +394,15 @@ class ErpNextClient:
         caller re-reads the order's status before trying again.
         """
         self.call_method(_UPDATE_SALES_ORDER_STATUS, {"status": "Closed", "name": name})
+
+    def insert(self, doctype: str, body: Document) -> Document:
+        """Insert a document without a connector key, as ERPNext answered it.
+
+        Not retried after an unknown outcome: nothing finds the document
+        by key, so the caller looks for it before trying again.
+        """
+        request = self._build("POST", f"/api/resource/{_segment(doctype)}", json=body)
+        return self._document(request, doctype)
 
     def delete(self, doctype: str, name: str) -> None:
         """Delete the document; Frappe refuses to delete a submitted one.
@@ -465,7 +495,7 @@ def _live(rows: Sequence[Document], doctype: str) -> Document | None:
     return live[0] if live else None
 
 
-def _ambiguous(error: ErpNextError) -> bool:
+def may_have_committed(error: ErpNextError) -> bool:
     """Whether a failed write may have committed: ERPNext can commit and then
     answer 5xx, and a lost or timed-out answer says nothing either way."""
     if isinstance(error, ErpNextTransportError):

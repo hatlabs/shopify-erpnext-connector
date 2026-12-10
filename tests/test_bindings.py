@@ -484,7 +484,7 @@ def test_fetch_variants_rejects_a_cursor_that_does_not_advance() -> None:
 
 def erpnext_client(handler: Handler) -> ErpNextClient:
     http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(handler))
-    return ErpNextClient(make_config(), http, sleep=lambda _: None)
+    return ErpNextClient.from_config(make_config(), http, sleep=lambda _: None)
 
 
 def test_fetch_items_reads_the_rule_fields_of_every_item() -> None:

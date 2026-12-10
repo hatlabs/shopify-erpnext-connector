@@ -329,7 +329,10 @@ def test_shop_domain_must_be_a_bare_myshopify_host(
         load_config(config_path, secrets_dir)
 
 
-@pytest.mark.parametrize("url", ["erpnext.example.com", "ftp://erpnext.example.com"])
+@pytest.mark.parametrize(
+    "url",
+    ["erpnext.example.com", "ftp://erpnext.example.com", "https://[v1.example]"],
+)
 def test_erpnext_url_must_be_http_or_https(
     config_path: Path, secrets_dir: Path, url: str
 ) -> None:

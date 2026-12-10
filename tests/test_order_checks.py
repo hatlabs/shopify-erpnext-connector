@@ -5,6 +5,7 @@ import pytest
 from helpers import ERPNEXT_URL, FakeErpNext, make_config, make_orders_config
 
 from shopify_erpnext_connector.config import OrdersConfig
+from shopify_erpnext_connector.custom_fields import CUSTOM_FIELDS
 from shopify_erpnext_connector.erpnext import (
     ErpNextClient,
     ErpNextHTTPError,
@@ -12,7 +13,6 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.order_checks import (
     CONNECTOR_KEY_FIELD,
-    CUSTOM_FIELDS,
     OrderSetupError,
     check_order_setup,
 )
@@ -26,7 +26,7 @@ KEYED_DOCTYPES = 7
 
 def check(erpnext: FakeErpNext, orders: OrdersConfig = ORDERS) -> None:
     http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(erpnext))
-    client = ErpNextClient(make_config(), http, sleep=lambda _seconds: None)
+    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
     check_order_setup(client, orders)
 
 
@@ -192,7 +192,7 @@ def test_network_failure_reading_metadata_is_not_a_setup_refusal() -> None:
     http = httpx.Client(
         base_url=ERPNEXT_URL, transport=httpx.MockTransport(unreachable_meta)
     )
-    client = ErpNextClient(make_config(), http, sleep=lambda _seconds: None)
+    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
 
     with pytest.raises(ErpNextTransportError):
         check_order_setup(client, ORDERS)
@@ -350,7 +350,7 @@ def test_server_error_is_not_a_setup_refusal() -> None:
         return httpx.Response(500)
 
     http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(failing))
-    client = ErpNextClient(make_config(), http, sleep=lambda _seconds: None)
+    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
 
     with pytest.raises(ErpNextHTTPError) as raised:
         check_order_setup(client, ORDERS)

@@ -46,7 +46,7 @@ def fake_erpnext(config: Config, documents: "FakeDocuments") -> ErpNextClient:
     http = httpx.Client(
         base_url=config.erpnext_url, transport=httpx.MockTransport(documents)
     )
-    return ErpNextClient(config, http, sleep=lambda _: None)
+    return ErpNextClient.from_config(config, http, sleep=lambda _: None)
 
 
 @dataclass
