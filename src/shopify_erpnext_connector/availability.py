@@ -14,7 +14,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
-from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
+from shopify_erpnext_connector.erpnext import (
+    ErpNextClient,
+    ErpNextError,
+    ErpNextPermissionError,
+)
 from shopify_erpnext_connector.numeric import is_number
 
 # Item codes per Bin request, keeping the `in` filter's URL short.
@@ -112,6 +116,46 @@ def compute_sellable(bin: BinQuantities, unmirrored: int) -> Sellable:
         # ecommerce-integrations pushes cint(actual) - cint(reserved).
         old_formula=int(bin.actual) - int(bin.reserved),
     )
+
+
+class WarehouseError(Exception):
+    """The configured warehouse is missing, unreadable or holds no stock."""
+
+
+def check_warehouse(client: ErpNextClient, warehouse: str) -> None:
+    """Raise `WarehouseError` unless `warehouse` is an enabled leaf warehouse.
+
+    `fetch_bins` filters by the name alone, so a misspelt, group or disabled
+    warehouse would read as no stock: Bins exist only on leaf warehouses, and
+    ERPNext refuses stock transactions in a disabled one. The name must match
+    exactly: ERPNext's filter ignores case, but Sales Order lines are matched
+    against the configured name as written. ERPNext errors other than a
+    refused read propagate: they say nothing about the warehouse.
+    """
+    key = "erpnext.warehouse"
+    try:
+        rows = client.get_list(
+            "Warehouse",
+            fields=["name", "is_group", "disabled"],
+            filters=[("name", "=", warehouse)],
+        )
+    except ErpNextPermissionError:
+        raise WarehouseError(
+            f"{key}: the connector's ERPNext user cannot read Warehouse"
+        ) from None
+    what = f"{key}: Warehouse '{warehouse}'"
+    if not rows:
+        raise WarehouseError(f"{what} does not exist in ERPNext")
+    row = rows[0]
+    if row.get("name") != warehouse:
+        raise WarehouseError(f"{what} is named '{row.get('name')}' in ERPNext")
+    reasons = [
+        reason
+        for field, reason in (("is_group", "is a group"), ("disabled", "is disabled"))
+        if row.get(field)
+    ]
+    if reasons:
+        raise WarehouseError(f"{what} {' and '.join(reasons)}")
 
 
 def fetch_bins(

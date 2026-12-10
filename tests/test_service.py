@@ -3,11 +3,18 @@ import os
 import signal
 import socket
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import pytest
-from helpers import LOCATION_ID, SHOP_DOMAIN, FakeErpNext, make_orders_config
+from helpers import (
+    LOCATION_ID,
+    SHOP_DOMAIN,
+    WAREHOUSE,
+    FakeErpNext,
+    make_orders_config,
+)
 
 from shopify_erpnext_connector import erpnext as erpnext_module
 from shopify_erpnext_connector import service
@@ -42,6 +49,11 @@ def shopify_location(location: dict[str, object] | None) -> httpx.MockTransport:
 
 def active_location() -> httpx.MockTransport:
     return shopify_location({"id": LOCATION_ID, "isActive": True})
+
+
+def erpnext_site() -> httpx.MockTransport:
+    """An ERPNext that holds the configured warehouse."""
+    return httpx.MockTransport(FakeErpNext(make_orders_config()))
 
 
 def stopped() -> threading.Event:
@@ -107,7 +119,14 @@ def test_valid_config_opens_the_store_and_reports_the_pinned_environment(
     store_path = tmp_path / "connector.sqlite3"
     write_config(tmp_path, monkeypatch, store_path, api_port)
 
-    assert serve(stopped(), shopify_transport=active_location()) == os.EX_OK
+    assert (
+        serve(
+            stopped(),
+            shopify_transport=active_location(),
+            erpnext_transport=erpnext_site(),
+        )
+        == os.EX_OK
+    )
 
     err = capsys.readouterr().err
     assert "staging" in err
@@ -150,7 +169,14 @@ def test_api_serves_while_the_worker_runs_and_stops_with_it(
 
     monkeypatch.setattr(Worker, "run", run)
 
-    assert serve(stopped(), shopify_transport=active_location()) == os.EX_OK
+    assert (
+        serve(
+            stopped(),
+            shopify_transport=active_location(),
+            erpnext_transport=erpnext_site(),
+        )
+        == os.EX_OK
+    )
 
     assert statuses == [200]
     with pytest.raises(httpx.ConnectError):
@@ -168,7 +194,14 @@ def test_api_port_in_use_exits_with_an_error(
         taken.bind(("", api_port))
         taken.listen()
 
-        assert serve(stopped(), shopify_transport=active_location()) == os.EX_OSERR
+        assert (
+            serve(
+                stopped(),
+                shopify_transport=active_location(),
+                erpnext_transport=erpnext_site(),
+            )
+            == os.EX_OSERR
+        )
 
     assert str(api_port) in capsys.readouterr().err
 
@@ -180,7 +213,14 @@ def test_active_location_lets_the_worker_run(
     runs: list[Worker] = []
     monkeypatch.setattr(Worker, "run", lambda self, stop: runs.append(self))
 
-    assert serve(stopped(), shopify_transport=active_location()) == os.EX_OK
+    assert (
+        serve(
+            stopped(),
+            shopify_transport=active_location(),
+            erpnext_transport=erpnext_site(),
+        )
+        == os.EX_OK
+    )
 
     assert len(runs) == 1
 
@@ -307,7 +347,11 @@ def test_client_credentials_fetch_the_token_for_the_location_check(
 
     transport = httpx.MockTransport(handler)
 
-    assert serve(stopped(), shopify_transport=transport) == os.EX_OK
+    result = serve(
+        stopped(), shopify_transport=transport, erpnext_transport=erpnext_site()
+    )
+
+    assert result == os.EX_OK
 
     assert paths[0] == "/admin/oauth/access_token"
     assert len(paths) == 2
@@ -400,18 +444,117 @@ def test_order_setup_in_place_lets_the_worker_run(
     assert erpnext.requests
 
 
-def test_without_orders_section_erpnext_is_not_checked(
+@pytest.fixture
+def inventory_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api_port: int
-) -> None:
+) -> tuple[FakeShopify, FakeErpNext, list[Worker]]:
+    """A config without orders, a Shopify and ERPNext that pass, and worker runs."""
     write_config(tmp_path, monkeypatch, tmp_path / "connector.sqlite3", api_port)
-    monkeypatch.setattr(Worker, "run", lambda self, stop: None)
-    erpnext = FakeErpNext(make_orders_config())
+    runs: list[Worker] = []
+    monkeypatch.setattr(Worker, "run", lambda self, stop: runs.append(self))
     shopify = FakeShopify()
     shopify.scopes = []
+    return shopify, FakeErpNext(make_orders_config()), runs
+
+
+def test_without_orders_section_only_the_warehouse_is_checked(
+    inventory_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+) -> None:
+    shopify, erpnext, runs = inventory_setup
 
     assert serve_orders(shopify, erpnext) == os.EX_OK
 
-    assert erpnext.requests == []
+    assert len(runs) == 1
+    assert erpnext.requests
+    assert {request.url.path for request in erpnext.requests} == {
+        "/api/resource/Warehouse"
+    }
+
+
+def missing_warehouse(erpnext: FakeErpNext) -> None:
+    del erpnext.records["Warehouse"][WAREHOUSE]
+
+
+def group_warehouse(erpnext: FakeErpNext) -> None:
+    erpnext.records["Warehouse"][WAREHOUSE]["is_group"] = 1
+
+
+def disabled_warehouse(erpnext: FakeErpNext) -> None:
+    erpnext.records["Warehouse"][WAREHOUSE]["disabled"] = 1
+
+
+def unreadable_warehouse(erpnext: FakeErpNext) -> None:
+    erpnext.unreadable.add("Warehouse")
+
+
+def miscased_warehouse(erpnext: FakeErpNext) -> None:
+    warehouses = erpnext.records["Warehouse"]
+    warehouses[WAREHOUSE.upper()] = warehouses.pop(WAREHOUSE)
+
+
+@pytest.mark.parametrize("orders", [False, True], ids=["inventory", "orders"])
+@pytest.mark.parametrize(
+    ("break_warehouse", "expected"),
+    [
+        (missing_warehouse, f"Warehouse '{WAREHOUSE}' does not exist in ERPNext"),
+        (group_warehouse, f"Warehouse '{WAREHOUSE}' is a group"),
+        (disabled_warehouse, f"Warehouse '{WAREHOUSE}' is disabled"),
+        (unreadable_warehouse, "the connector's ERPNext user cannot read Warehouse"),
+        (
+            miscased_warehouse,
+            f"Warehouse '{WAREHOUSE}' is named '{WAREHOUSE.upper()}' in ERPNext",
+        ),
+    ],
+    ids=["missing", "group", "disabled", "unreadable", "miscased"],
+)
+def test_unusable_warehouse_refuses_naming_it_and_the_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api_port: int,
+    orders: bool,
+    break_warehouse: Callable[[FakeErpNext], None],
+    expected: str,
+) -> None:
+    config_path = write_config(
+        tmp_path, monkeypatch, tmp_path / "connector.sqlite3", api_port, orders=orders
+    )
+    runs: list[Worker] = []
+    monkeypatch.setattr(Worker, "run", lambda self, stop: runs.append(self))
+    erpnext = FakeErpNext(
+        load_config(config_path, tmp_path).orders or make_orders_config()
+    )
+    break_warehouse(erpnext)
+
+    assert serve_orders(FakeShopify(), erpnext) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert err.splitlines()[-1].startswith("configuration error: ")
+    assert expected in err
+    assert "erpnext.warehouse" in err
+    assert runs == []
+
+
+def test_erpnext_outage_at_the_warehouse_check_exits_unavailable(
+    inventory_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, _erpnext, runs = inventory_setup
+    # Not retried, so the test does not wait out the retry backoff.
+    missing = httpx.MockTransport(lambda request: httpx.Response(404))
+
+    result = serve(
+        threading.Event(),
+        shopify_transport=httpx.MockTransport(shopify),
+        erpnext_transport=missing,
+    )
+
+    assert result == os.EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "cannot check the warehouse" in err
+    assert "404" in err
+    assert "placeholder" not in err
+    assert runs == []
 
 
 def test_missing_custom_field_refuses_naming_doctype_and_field(
@@ -517,18 +660,23 @@ def test_upstream_failure_at_the_order_setup_check_exits_unavailable(
     orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    shopify, _erpnext, runs = orders_setup
-    # Not retried, so the test does not wait out the retry backoff.
-    missing = httpx.MockTransport(lambda request: httpx.Response(404))
+    shopify, erpnext, runs = orders_setup
+
+    def missing_but_the_warehouse(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/resource/Warehouse":
+            return erpnext(request)
+        # Not retried, so the test does not wait out the retry backoff.
+        return httpx.Response(404)
 
     result = serve(
         threading.Event(),
         shopify_transport=httpx.MockTransport(shopify),
-        erpnext_transport=missing,
+        erpnext_transport=httpx.MockTransport(missing_but_the_warehouse),
     )
 
     assert result == os.EX_UNAVAILABLE
     err = capsys.readouterr().err
+    assert "cannot check the order setup" in err
     assert "404" in err
     assert "placeholder" not in err
     assert runs == []

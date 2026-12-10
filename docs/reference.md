@@ -95,7 +95,8 @@ The connector checks a request in this order and answers with the first status t
    - two operators with the same token, or an operator token equal to the metrics token.
 2. **Store.** It opens the store and applies pending migrations; see [Store compatibility](upgrade-and-rollback.md#store-compatibility). Failing that, it prints `cannot open the store ...`.
 3. **Shopify location.** It reads `shopify.location_id` from the configured shop. It refuses with a configuration error if the location is missing or inactive, if Shopify rejects the token, the token lacks `read_locations`, or Shopify refuses the client credentials. If Shopify cannot be reached or answers unexpectedly, it prints `cannot check the Shopify location: ...`.
-4. **Order setup**, only with an `[orders]` section. It refuses with a configuration error if:
+4. **ERPNext warehouse**, with or without an `[orders]` section. It reads `erpnext.warehouse` from ERPNext and refuses with a configuration error naming `erpnext.warehouse` and the warehouse if the warehouse does not exist, is named differently in ERPNext (the name must match exactly, letter case included), is a group or is disabled, or if the connector's ERPNext user cannot read Warehouse. Stock User can read it. Bins exist only on leaf warehouses, so without this check a misspelt or group warehouse would read as zero stock for every variant. If ERPNext cannot be reached or answers with another error, it prints `cannot check the warehouse: ...`; a wrong ERPNext URL or API key stops the start here.
+5. **Order setup**, only with an `[orders]` section. It refuses with a configuration error if:
    - the Shopify token lacks `read_orders` or `read_customers` (`write_orders` and `write_customers` also count);
    - Shopify withholds the newest order's customer fields with an `ACCESS_DENIED` error, because the app has no access to protected customer data. A guest order, whose customer is empty without an error, passes, and so does a shop without orders;
    - the connector's ERPNext user cannot read one of the order doctypes or one of the [custom fields](install.md#custom-fields). Frappe answers a field that does not exist like one the user may not read, so the message says the field is missing or unreadable, naming the doctype and field. A Frappe version that instead drops such a field from the rows it returns is caught only on a doctype that already has a document;
@@ -104,9 +105,9 @@ The connector checks a request in this order and answers with the first status t
    - a configured account has the wrong type for its role: a VAT account needs account type `Tax`, the debtors account `Receivable`, a payment account `Bank` or `Cash`, and the income and shipping income accounts root type `Income`.
 
    The Shopify checks stop at the first problem. The ERPNext checks name every problem they find in one message. If Shopify or ERPNext fails during the checks, it prints `cannot check the order setup: ...`. The checks only read.
-5. **API.** It opens the API port. Failing that, it prints `cannot serve the API on port N: ...`.
+6. **API.** It opens the API port. Failing that, it prints `cannot serve the API on port N: ...`.
 
-Without an `[orders]` section the connector does not contact ERPNext at start: a wrong ERPNext URL, key or warehouse shows up as failed passes or, for the warehouse, as zero stock. The naming series are not checked either.
+The naming series are not checked at start.
 
 The connector then runs until SIGTERM or SIGINT, finishes its current pass and exits.
 
@@ -122,7 +123,7 @@ The connector then runs until SIGTERM or SIGINT, finishes its current pass and e
 | 69 | `EX_UNAVAILABLE` | Shopify or ERPNext failed during a start-up check |
 | 71 | `EX_OSERR` | the API port could not be opened |
 | 74 | `EX_IOERR` | the store could not be opened or migrated, or its schema is newer than this version |
-| 78 | `EX_CONFIG` | the configuration, a secret file, the Shopify location or the order setup is wrong |
+| 78 | `EX_CONFIG` | the configuration, a secret file, the Shopify location, the ERPNext warehouse or the order setup is wrong |
 
 Docker's restart policy restarts the container after any of them; the last log line says which.
 
