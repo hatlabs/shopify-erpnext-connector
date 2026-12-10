@@ -235,6 +235,8 @@ class OrdersConfig:
     `vat_accounts` maps every EU member state (ISO 3166 alpha-2) to the VAT
     account of sales to it; `payment_accounts` maps a Shopify gateway name
     to the account its payments go to. `poll_interval` None polls every pass.
+    `shipping_item` and `adjustment_item` are reserved for refund booking,
+    which is not built; nothing reads them but the start-up checks.
     """
 
     company: str
@@ -247,8 +249,8 @@ class OrdersConfig:
     shipping_income_account: str
     vat_accounts: Mapping[str, str]
     payment_accounts: Mapping[str, str]
-    shipping_item: str
-    adjustment_item: str
+    shipping_item: str | None
+    adjustment_item: str | None
     erpnext_first_tag_prefix: str
     poll_interval: timedelta | None
     settle_time: timedelta
@@ -385,8 +387,8 @@ def _orders(document: "_Document") -> OrdersConfig:
         shipping_income_account=document.string("orders.accounts.shipping_income"),
         vat_accounts=vat_accounts,
         payment_accounts=document.string_map("orders.payment_accounts"),
-        shipping_item=document.string("orders.shipping_item"),
-        adjustment_item=document.string("orders.adjustment_item"),
+        shipping_item=document.optional_string("orders.shipping_item"),
+        adjustment_item=document.optional_string("orders.adjustment_item"),
         erpnext_first_tag_prefix=(
             document.string("orders.erpnext_first_tag_prefix")
             if document.has("orders.erpnext_first_tag_prefix")
@@ -495,6 +497,9 @@ class _Document:
         if not isinstance(value, str) or not value:
             raise self.error(f"'{dotted}' must be a non-empty string")
         return value
+
+    def optional_string(self, dotted: str) -> str | None:
+        return self.string(dotted) if self.has(dotted) else None
 
     def string_map(self, dotted: str) -> dict[str, str]:
         """A table of non-empty strings; its keys are data, not field names."""

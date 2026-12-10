@@ -1,0 +1,179 @@
+# Operations
+
+This page is for running a live connector: what its problems mean, the operator CLI, its metrics, backups, credentials and what it keeps.
+
+## Terms
+
+- **Pass:** one round of the worker. It reads the ERPNext Bins changed since the last pass, recomputes the bound variants of those Items and pushes each value that differs from Shopify's. With order booking on, it first reads Shopify's changed orders and books what is pending. Passes run `worker.poll_interval_seconds` apart (5 by default). A pass that an ERPNext or Shopify error stops **ends early**; the work it did not do waits for the next one.
+- **Full pass:** a pass that also re-reads every Shopify variant and ERPNext Item to refresh the bindings, recomputes every bound variant, purges old data and, with orders not off, reconciles orders. It runs at start, hourly, on the first pass after dry-run is turned off, and when `rerun` or `bindings accept-sku-change` asks for one. Until a full pass has succeeded since the connector started, passes only poll ERPNext and nothing is pushed or booked: the stored bindings may predate SKU changes made while it was down.
+- **Bound, unbound, ambiguous, held:** a variant is **bound** to the Item whose item code equals its SKU. It is **unbound** if no usable Item has that code, **ambiguous** if the match is not to exactly one enabled, non-template stock Item, and **held** if its SKU changed after it was bound. Only bound variants are pushed; the Shopify quantity of any other is left alone.
+- **Push lag:** how long the oldest value not yet pushed has waited, counted from when its Item was found changed.
+- **Dry-run:** the connector computes and records what it would push but writes nothing to Shopify. Order mode `dry-run` is the same for orders.
+- **Event ledger:** the connector's record of each Shopify order's events: its placement, each payment, fulfillment, later agreement (an edit or a refund) and cancellation. Each event is `pending`, `applied`, `failed`, `skipped` or `manual` (emailed for handling by hand).
+- **Halt:** an event that failed in a way where a retry could write a second ERPNext document. The connector does not retry it, and none of the order's later events is booked until an operator acts.
+- **Divergence:** a difference reconciliation found between what the connector booked and what ERPNext now holds.
+- **Ownership period** and **cutover:** see [Going live](go-live.md#which-orders-the-connector-books).
+
+## Problems and notices
+
+Everything that needs a person is a **problem**, keyed by its kind and subject as `kind:subject`, such as `unbound_sku:gid://shopify/ProductVariant/123`. The subject is a Shopify variant GID, a Shopify order ID or GID, an order event's key, a Sales Order name, the location GID or the shop domain, as the tables say.
+
+- A problem is emailed when it opens, when it reopens, and when what it reports changes. Figures that move with every order, such as how many units an oversell is short, are shown but do not send a new email.
+- A problem closes by itself once the check that found it no longer does. No email is sent when it closes.
+- A **notice** reports something done or noticed that needs no fix in the connector. It closes once its email is delivered. With `email.enabled = false` notices never close.
+
+`problems` lists the open ones; `problems show <kind:subject>` shows one, open or resolved, with its email state. Problem emails name the command that shows them, for the connector's environment.
+
+### Problems
+
+| Kind | Subject | What it means | What to do |
+|---|---|---|---|
+| `unbound_sku` | variant | The variant has no SKU, its SKU matches no ERPNext Item, or Items differ from it only in case or spacing. Its stock is not synced. | Set the SKU in Shopify to the item code of its Item, or create the Item. |
+| `ambiguous_sku` | variant | Another variant has the same SKU, or the matching Item is a template, disabled or not a stock item. Its stock is not synced. | Give each variant a unique SKU equal to the item code of one enabled stock Item. |
+| `changed_sku` | variant | The variant's SKU changed after it was bound, so the binding was dropped. | Restore the old SKU, or accept the new one with `bindings accept-sku-change`. |
+| `unmirrored_order` | order | An open Shopify order still has lines with no matching Sales Order lines 15 minutes after it was created. Their units stay subtracted from the stock pushed to Shopify. Orders the connector books or checks are not reported here: they have their own problems. | For an order created before the cutover, create or correct its Sales Order, with the order's ID in `shopify_order_id` and lines naming the bound Items. For a later one, check that order mode is on and order intake is not stopped. |
+| `oversell` | variant | Open orders need more units than stock and planned production cover, after Work Orders' reservations. Variants Shopify keeps selling at zero are not reported. | Build or receive the missing units, or tell the affected customers about the delay. |
+| `stale_push` | location GID | One or more bound variants have gone unpushed for `worker.push_stale_after_minutes`. One problem covers them all. Not checked in dry-run. | Check that Shopify and ERPNext are reachable, the connector's log, and the variants' `record`. |
+| `order_access` | shop domain | Shopify returned orders without their customer fields, so the connector stopped reading orders. Inventory sync continues. | Check the app's access scopes and its access to protected customer data. |
+| `erpnext_first_order` | order | The order is tagged as created in ERPNext first, but the Sales Order its tag names is missing or belongs to another Shopify order, or the order has more than one such tag or has lost its tag. | Correct the tag to name the order's Sales Order, or set the Sales Order's `shopify_order_id`. |
+| `order_unreadable` | order GID | The connector could not read the order whole: it has more than 50 transactions, 20 fulfillments or 50 lines in one fulfillment, or Shopify answered in an unexpected shape. It recorded nothing for it and read on. It retries on every poll. | Handle the order in ERPNext by hand. Report an unexpected response to the maintainers. |
+| `order_event_failed` | order | A placement or payment could not be booked: the order is blocked (an unbound SKU, an item that is not an enabled sales item, a gift card, tip or duty, a custom item, tax on an order outside the EU, several currencies, a payment gateway without an account, totals that differ from Shopify's) or ERPNext refused it, or ERPNext gave no answer eight passes in a row. The order's later payments wait. It is retried at growing intervals, up to every 15 minutes. | Fix what the reason names. Do not book the order by hand while this is open: the connector would book it twice. `order-rerun` retries at once. |
+| `order_event_halted` | order | An event failed so that a retry could write a second document: ERPNext stored the document without its key, only cancelled documents carry the key, or ERPNext refused the key as a duplicate. The connector will not retry it, and none of the order's later events is booked. | Compare the order's documents with `order <order>`. If the cause can be fixed in ERPNext, fix it and run `order-rerun`. Otherwise book the event by hand and run `order-skip` for it; never `order-rerun` after booking by hand. Skipping the placement skips the order's other events too, now and later: book them by hand. |
+| `order_delivery_failed` | order | A fulfillment's Delivery Note could not be made. The order's later fulfillments wait; its payments are still booked. It is retried at growing intervals. | Fix what the reason names, or submit the Delivery Note by hand with the fulfillment's ID in `shopify_fulfillment_id`: the connector then makes none. Never leave two live Delivery Notes for one fulfillment. |
+| `order_stock_shortfall` | order | ERPNext refused a fulfillment's Delivery Note for too little stock in the warehouse. The connector keeps the draft and retries; later fulfillments wait. It is emailed only once it has been open for `orders.shortfall_email_delay_hours`. | Book the missing stock, such as a finished build. If the goods shipped from elsewhere, submit a Delivery Note carrying the fulfillment's ID by hand; the connector then deletes its draft. |
+| `order_diverged` | order | Reconciliation found that documents the connector booked are missing, cancelled or not submitted in ERPNext, or that a Sales Order's or Sales Invoice's totals no longer equal those booked, or those accepted. | Restore what was changed by mistake. If a document was changed on purpose, accept the documents as they stand with `order-accept`. |
+| `orphaned_sales_order` | Sales Order | An open Sales Order carries the connector's key, but its Shopify order is not one the connector booked or no longer exists in Shopify. Its undelivered lines still reserve stock. | Check it against Shopify. If the order is gone, close the Sales Order and settle its invoice and payments by hand. |
+
+### Notices
+
+| Kind | Subject | What it reports |
+|---|---|---|
+| `manual_order_event` | event key | A connector-owned order was edited, refunded or cancelled in Shopify. Apply the change to its ERPNext documents by hand. |
+| `pre_cutover_order_event` | event key | An order placed before the cutover was fulfilled, edited, refunded or cancelled inside an ownership period. Apply the change by hand. |
+| `order_vat_id` | order | A zero-VAT order to an EU country has no VAT ID, or one that fails the format check. It was booked as Shopify charged it. If VAT was due, correct it with a credit note and a new invoice. |
+| `order_payment_failed` | event key | A payment failed or was voided in Shopify, so no Payment Entry was booked for it. |
+| `order_fulfillment_cancelled` | event key | A fulfillment was cancelled in Shopify after its Delivery Note was submitted. If the goods did not leave, cancel the Delivery Note; if a new fulfillment replaces it, cancel it too and the connector books the new one. Do not amend it: the copy keeps the key, which ERPNext refuses as a duplicate. |
+
+In order dry-run no notices are emailed and no problem is opened for an event that could not be booked.
+
+### Problem email
+
+Problem emails go to `email.recipient` through ERPNext, as described in [Installation](install.md#outgoing-email). The subject is `[<environment>] <title>: <subject>`; the body lists the details, what is wrong, what to do and the CLI commands that show the problem, rerun the order, skip its halted event or accept its documents.
+
+- Unsent emails are sent, and sent ones checked, at most once a minute, at the end of a pass.
+- An email counts as delivered once its ERPNext Communication is Sent or Read. If ERPNext gives up on it (Error or Expired), it is sent again.
+- Each version of a problem gets at most three send attempts, at least an hour apart. After the third, the email stays unsent until the problem closes or changes; `connector_unsent_emails` counts it meanwhile.
+- A send whose outcome is unknown is retried, so an email can arrive twice.
+- While ERPNext is unreachable, emails wait for a later pass.
+- With `email.enabled = false` nothing is sent and every email stays unsent.
+
+## Operator CLI
+
+The CLI reads and changes a connector through its API. [Installation](install.md#the-operator-cli) sets it up.
+
+- `--env staging` or `--env production` selects the environment; without it, `CONNECTOR_ENV` does, and then staging. Every answer names the connector's environment, and the CLI fails when it is not the one selected.
+- A command that changes production runs only with `--env production` on the command line; `CONNECTOR_ENV=production` alone is refused before the token is read.
+- `--json` prints the API's JSON answer instead of text.
+- An error starts with the environment asked, as in `shopify-erpnext-connector: production: the connector answered 404: ...`.
+- An order is named by its numeric Shopify ID or by its name, such as `'#1001'`; quote a name, since the shell reads an unquoted `#` as the start of a comment.
+
+### Reading
+
+| Command | Shows |
+|---|---|
+| `status` | dry-run, order mode, the last pass (full or incremental) and the last full pass, push lag, open problems and unsent emails |
+| `problems` | the open problems |
+| `problems show <kind:subject>` | one problem, open or resolved, its details and email state |
+| `bindings` | unbound and ambiguous variants, and variants held after their SKU changed with the new SKU |
+| `record <variant GID>` | a variant's binding, the explanation of its sellable stock and when it was computed, and its last ten push attempts |
+| `report` | the inventory dry-run comparison: per bound variant, Shopify's value, the computed one and the quantities it comes from |
+| `order <order>` | an order's classification, Sales Order and Sales Invoice, its events in ledger order with their status and whether they are halted, the ERPNext documents the connector wrote for it, its record entries with the operator who ran each command, and its problems, open and resolved. Problem emails about an order name this command |
+| `order-report` | the order dry-run comparison: how many placements were compared with Shopify's totals and how many match to the cent, how many could not be compared because they were read before Shopify's totals were recorded, and how many would be blocked; then each differing order with its built and Shopify's grand total and tax |
+
+### Changing
+
+| Command | Does |
+|---|---|
+| `dry-run on` or `dry-run off` | turns dry-run on or off from the next pass, even while a pass is running. After turning it off the next pass is a full pass, unless a full pass failed recently and waits to be retried; it pushes each bound variant whose value differs from Shopify's. Setting the state it already has changes nothing and says so |
+| `bindings accept-sku-change <variant GID> <sku>` | accepts the new SKU that `bindings` shows for a variant held after its SKU changed. If a pass has since recorded a different SKU, the command is refused as a conflict; run `bindings` again. Otherwise it asks for a full pass now, even if the last full pass failed recently. That pass binds the variant by that SKU if it still has it, and otherwise keeps it held and reports its newer SKU. An accepted SKU that cannot bind yet, for example because no usable Item has it, keeps the variant held with its acceptance and the reason; it binds once it can, provided the variant still has that SKU. A variant without a held change is reported as not found, and one with no SKU in Shopify, or no changed-SKU problem recorded yet, as a conflict |
+| `push <variant GID>` | computes the variant in a pass run now, even if its last push failed recently, and pushes its value if it differs from Shopify's; a value that would raise a level that fell below the last pushed one waits up to 60 seconds, as in every pass. Shows the resulting decision and newest push attempt. In dry-run it shows the computed value and pushes nothing. A variant that is not bound is refused; `record` shows why |
+| `push --all` | the same for every bound variant; shows how many items were marked and how many still wait to be pushed after the pass, such as a failed or held push. Refused as a conflict when no variant is bound |
+| `rerun <kind:subject>` | runs a full pass now and shows whether the problem is still open or cleared. A pass in dry-run does not check stale pushes, so rerunning a `stale_push` problem in dry-run is refused as a conflict |
+| `order-rerun <order>` | lets the connector book an order again: clears its halt and closes the halt's problem, forgets its retry wait, and books it in a pass run now. Its failed events are retried; in order dry-run they are set back to pending first, since a dry run otherwise records a blocked event once and moves on. Shows the order's events after the pass and whether the order cleared: no event failed or halted and no problem open but a notice. Refused as a conflict without an `[orders]` section, while orders are off, or for an order the connector does not own |
+| `order-skip <order> <event key> --reason <text>` | marks a failed event handled outside the connector, so booking moves past it: the order's later events are booked in the next pass. Skipping the order's placement skips all its open events and those Shopify records later, since none can be booked without the connector's Sales Order: book them by hand. Closes the problems the skip settles. The event key is as `order` shows it; an event that has not failed is refused as a conflict |
+| `order-accept <order>` | accepts an order's documents as corrected in ERPNext and closes its divergence. For each document reconciliation checks it records what now stands for it: the live document carrying its connector key, or its name for one made by hand; else the live amendment of the cancelled one, followed through up to ten amendments; else none, and a document accepted as none is no longer checked. A Sales Order, Sales Invoice or Payment Entry is never accepted as none, and a Sales Invoice other than the one booked is accepted only once every Payment Entry booked for the order is allocated to it. A Sales Order's or Sales Invoice's totals are recorded too, and later reconciliation compares with them; the order names the accepted ones as its Sales Order and Sales Invoice, so later payments and deliveries are booked against them. Prints, per document, the name and totals accepted, or none. Refused as a conflict, writing nothing, without an `[orders]` section, for an order without an open divergence, outside order mode `on`, when more than one live document stands for one, none stands for a Sales Order, Sales Invoice or Payment Entry, or a Payment Entry is not allocated to the accepted Sales Invoice, or when the documents would still diverge as accepted, such as an amendment left a draft. Fails without accepting anything when ERPNext cannot be read |
+| `order-mode off`, `order-mode dry-run` or `order-mode on [--cutover <time>]` | sets the order mode. The first `on` records the cutover, the `--cutover` time or else now, as the start of the first ownership period, and deletes what the dry run recorded, so orders are read again from the cutover. `off` ends the period. A later `on` after `off` starts a new period at the `--cutover` time, which may not be earlier than the current cutover, or without it extends the last period over the time orders were off; orders already read keep their classification. The command shows the latest cutover; if the answer shows another cutover than the one given, as a connector older than the CLI gives, the command fails. The time is ISO 8601 with a UTC offset, such as `2026-12-01T09:30:00+02:00`, and may not be in the future. Refused as conflicts: a time while orders are on, or with `off` or `dry-run`; `dry-run` after the cutover; `dry-run` or `on` without an `[orders]` section. The audit log records a given time |
+
+Each command that changes something records the operator's name in the connector's audit log, and one that changes an order also writes it to the order's record.
+
+`push`, `rerun` and `order-rerun` wait up to two minutes for the pass they ask for. If it does not end in time, the command says so and exits 0: the request was accepted and the connector still runs the pass, so check `record`, `problems show` or `order` later. If the pass ended early, the command says the push may not have happened, or that the problem may not have been rechecked, and points to the connector's log and `status`.
+
+If a running pass holds the connector for more than 90 seconds before a command can start, every command that changes the connector except `dry-run` fails with a 503 and changes nothing; run it again.
+
+### Other commands
+
+- `serve` runs the connector service; the container image runs it. It takes its environment from the configuration and refuses `--env` and `--json`.
+- `create-fields` creates the custom fields in ERPNext; see [Installation](install.md#custom-fields). It talks to ERPNext, not to a connector, and takes no `--env` or `--json`.
+
+## Metrics
+
+`GET /metrics` answers in the Prometheus text format and takes only the metrics token as a bearer token. Every metric is a gauge.
+
+| Metric | Value |
+|---|---|
+| `connector_info` | always 1; its `environment` label names the connector's environment |
+| `connector_last_pass_timestamp_seconds` | the start of the last completed pass, in Unix time; 0 before the first |
+| `connector_last_pass_full` | 1 if the last completed pass was a full pass, else 0 |
+| `connector_last_full_pass_timestamp_seconds` | the start of the last completed full pass, in Unix time; 0 before the first |
+| `connector_pass_stale` | 1 if no pass completed in the last 5 minutes, counted from start before the first pass, else 0 |
+| `connector_push_lag_seconds` | the age of the oldest value waiting to be pushed to Shopify; 0 if none waits |
+| `connector_open_problems` | open problems and notices, by their `kind` label; every kind is present |
+| `connector_unsent_emails` | open problems whose email is due and not confirmed sent. With email off no email is ever sent, so it stays above 0 while any problem is open |
+| `connector_dry_run` | 1 if the connector pushes nothing to Shopify, else 0 |
+| `connector_last_backup_timestamp_seconds` | when the newest store backup was taken, in Unix time; 0 if there is none |
+
+A pass counts as completed only once a full pass has succeeded since start, so `connector_pass_stale` also turns 1 while full passes keep failing. Order mode has no metric; `status` shows it.
+
+Worth alerting on in production: `connector_pass_stale` at 1; `connector_push_lag_seconds` above `worker.push_stale_after_minutes`; `connector_unsent_emails` above 0 for more than a few hours; `connector_dry_run` at 1 after going live; `connector_last_backup_timestamp_seconds` more than two days old; and `connector_open_problems{kind="order_event_halted"}` above 0.
+
+## Logs
+
+The connector logs to standard error. Each API request is logged with the client address, the operator's name, the method, the path and the status, never headers or the query string. Behind Caddy the client address is Caddy's; Caddy's own access log has the real one. Passes that end early, failed bookings and failed backups are logged as warnings.
+
+## Backups
+
+Once a day, between passes, the connector copies the store with SQLite's online backup into `backups/` beside it, as `connector-<UTC time>.sqlite3`, and keeps the newest seven. Each copy is complete and consistent, so a backup of the volume always holds a usable store even if it catches the live file mid-write. A failed backup is logged and retried an hour later. `connector_last_backup_timestamp_seconds` is the time of the newest copy.
+
+Copy the backups off the host with whatever backs up the Docker volume.
+
+To restore a backup:
+
+1. Stop the connector: `docker compose stop connector`.
+2. In the store volume, replace `connector.sqlite3` with the backup copy, and delete `connector.sqlite3-wal` and `connector.sqlite3-shm` if they exist: they belong to the replaced file, and a daily backup is a single file with no `-wal` of its own. Keep the owner uid 10001.
+3. Start the connector.
+
+The restored store has forgotten what happened after the backup. Its first full pass recomputes every variant, and order intake reads again the orders changed since. Documents the connector booked in ERPNext meanwhile are found by their `connector_key` and not booked again. Operator commands since the backup are lost and must be repeated: dry-run and order mode changes, accepted SKU changes, skipped events and accepted documents. Repeat an `order-mode on` that set a cutover as `order-mode on --cutover <that cutover>`, with the time recorded when going live: a plain `on` on a store that has no cutover yet sets it at the moment it runs, and the orders created since the original cutover would become pre-cutover, with their payments and fulfillments no longer booked.
+
+An `order-mode off` ends its period at the moment it runs, so a copy made before an `off` cannot be brought back to the same ownership periods with the CLI, whether or not an `on` followed it: an `off` repeated now ends the period now, and the orders created between the original `off` and now become the connector's, although the other system handled them. The connector books or reports them once orders are on again. It reports those whose Sales Order from the other system carries their `shopify_order_id` and books the others a second time. Prefer a copy made after the last order-mode change, and record every cutover and every `off` time when they happen, as [Going live](go-live.md#cutover) describes. No CLI command shows past order-mode changes; the replaced store's `audit_log` table, if it can still be read, holds each with its time.
+
+## Credential rotation
+
+Secrets are read only at start, so each change needs a restart: `docker compose restart connector` after replacing a file's content, or `docker compose up -d` after changing the Compose file.
+
+- **ERPNext API key and secret:** generate new keys for the connector's user in ERPNext, which replaces the secret, write the key and the new secret to `erpnext_api_key` and `erpnext_api_secret`, and restart. The connector fails its passes between the two steps.
+- **Shopify access token or client secret:** write the new value to `shopify_access_token` or `shopify_client_secret` and restart. With client credentials the connector fetches access tokens itself.
+- **Switching to client credentials:** put `shopify_client_id` and `shopify_client_secret` in the secrets directory and in the Compose file's secrets, in both places, remove `shopify_access_token` from both, and run `docker compose up -d`. The start-up location check confirms that Shopify accepts the credentials; refused credentials stop the connector with a configuration error.
+- **An operator's token:** write a new token to `operator_token_<name>` and restart; give the operator the new token for their token file.
+- **The metrics token:** write it to `metrics_token`, restart, and update the scraper.
+- **Adding an operator:** add the name to `operators`, create `operator_token_<name>`, list it under the connector service's `secrets` and in the top-level `secrets` block of the Compose file, and run `docker compose up -d`. Removing one is the reverse.
+
+## Retention
+
+| What | Kept |
+|---|---|
+| Push history | 90 days |
+| Raw Shopify order payloads and ERPNext's refusal messages, which hold personal data | 90 days |
+| Bindings, decision records, the audit log, problems, the order ledger and each order's record | for good |
+| Store backups | the newest seven daily copies |
+
+Old rows are purged on full passes. The store overwrites deleted data, so purged personal data does not linger in the file or in later backups. The order ledger and records hold identifiers and amounts, not names or addresses.

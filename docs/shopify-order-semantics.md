@@ -124,7 +124,7 @@ The second agreement is created later than the first, but carries the first's `h
 
 ## Customer fields
 
-To the development app's token (which has `read_customers`), the order's customer returned first and last name, email and default address, and the order its billing and shipping addresses. `customer.taxSettings.taxId` returned `null` for these customers. The Admin API has no mutation that sets a customer's tax ID (`customerUpdate` takes tax exemptions only), so a non-null value was not produced on the development store. The production app's access (it has no `read_customers`) was not tested.
+To the development app's token (which has `read_customers`), the order's customer returned first and last name, email and default address, and the order its billing and shipping addresses. `customer.taxSettings.taxId` returned `null` for these customers. The Admin API has no mutation that sets a customer's tax ID (`customerUpdate` takes tax exemptions only), so a non-null value was not produced on the development store. The production app had no `read_customers` when these observations were made; the scope was added on 2026-12-09, and what its token returns for customer fields was not read for these notes.
 
 ## ERPNext-first tag
 

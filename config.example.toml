@@ -1,4 +1,5 @@
 # Copy to config.toml (gitignored) and fill in the environment's values.
+# docs/install.md describes every key. An unknown key is an error.
 # Secrets do not go here: each is one file in the secrets directory, named
 # erpnext_api_key, erpnext_api_secret, shopify_access_token, metrics_token,
 # and operator_token_<name> for each operator below. In place of
@@ -12,6 +13,7 @@ environment = "staging"
 # store_path = "/var/lib/shopify-erpnext-connector/connector.sqlite3"
 
 # Operators allowed to use the CLI; each needs an operator_token_<name> file.
+# Names are lowercase letters, digits, '_' and '-'.
 operators = ["alice"]
 
 [shopify]
@@ -20,12 +22,14 @@ location_id = "gid://shopify/Location/1234567890"
 
 [erpnext]
 url = "https://erpnext.example.com"
-# The one warehouse whose stock is sold on Shopify.
+# The one warehouse whose stock is sold on Shopify. Not checked at start: a
+# misspelt name finds no stock, which the dry-run report shows as zeros.
 warehouse = "Stores - TEST"
 
 [email]
 # Problem emails go out through ERPNext's outgoing email account. Staging
-# keeps this false: problems are still recorded and shown by the CLI.
+# keeps this false: problems are still recorded and shown by the CLI, but
+# notices never close. All three keys are required even when sending is off.
 enabled = false
 # Who receives problem emails.
 recipient = "operator@example.com"
@@ -34,7 +38,7 @@ sender = "notifications@example.com"
 
 # Optional worker tunables; the defaults are shown.
 [worker]
-# How often ERPNext is polled for Bin changes.
+# The pause between passes, each of which polls ERPNext for Bin changes.
 poll_interval_seconds = 5
 # A variant whose stock has gone unpushed this long becomes a problem.
 push_stale_after_minutes = 30
@@ -46,9 +50,12 @@ push_stale_after_minutes = 30
 port = 8080
 
 # Optional: booking Shopify orders in ERPNext. Leave the section out to run
-# inventory sync only. With it, the connector refuses to start unless every
-# account, item and master below exists in ERPNext, the connector's custom
-# fields are readable there, and Shopify grants customer data.
+# inventory sync only. With it, the connector refuses to start unless Shopify
+# grants the order and customer scopes and protected customer data, the
+# connector's custom fields are readable in ERPNext with the properties
+# connector_key needs, and every account and master below, and each item
+# set, exists there and fits its role (docs/reference.md, Start-up). The
+# naming series are not checked.
 [orders]
 company = "Example Company"
 cost_center = "Main - EX"
@@ -56,15 +63,18 @@ cost_center = "Main - EX"
 customer_group = "Shopify Customers"
 # The Customer of orders placed without a Shopify customer.
 default_customer = "Shopify Guest"
-# Non-stock service items for shipping and for refunds without item lines.
-shipping_item = "SHIPPING"
-adjustment_item = "ADJUSTMENT"
-# Optional tunables; the defaults are shown. Without poll_interval_seconds,
-# orders are polled on every pass.
+# Optional, reserved for refund booking, which is not built yet: non-stock
+# service items for shipping and for refunds without item lines. Each one set
+# is checked at start; nothing else uses them.
+# shipping_item = "SHIPPING"
+# adjustment_item = "ADJUSTMENT"
+# Optional tunables; the defaults are shown.
 # erpnext_first_tag_prefix = "erpnext:"
-# poll_interval_seconds = 5
 # settle_seconds = 120
 # shortfall_email_delay_hours = 24
+# How often Shopify's changed orders are read, in seconds. Unset by default:
+# orders are read on every pass.
+# poll_interval_seconds = 60
 
 [orders.naming_series]
 sales_order = "SAL-ORD-.YYYY.-"
@@ -109,7 +119,9 @@ SI = "VAT SI - EX"
 SK = "VAT SK - EX"
 
 # The account each Shopify payment gateway's payments go to, by the gateway
-# name Shopify reports. A payment through a gateway not listed is flagged.
+# name Shopify reports; quote a name with spaces. The table is required but
+# may be empty. A payment through a gateway not listed is not booked and is
+# reported.
 [orders.payment_accounts]
 shopify_payments = "Shopify Payments - EX"
 paypal = "PayPal - EX"

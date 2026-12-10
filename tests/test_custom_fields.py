@@ -70,6 +70,15 @@ def test_a_fresh_site_gets_every_field_with_its_properties() -> None:
     assert [(b["dt"], b["fieldname"]) for b in site.inserts] == ALL_FIELDS
 
 
+def test_journal_entry_gets_no_field() -> None:
+    site = FakeSite()
+
+    outcomes = run(site)
+
+    assert "Journal Entry" not in {outcome.doctype for outcome in outcomes}
+    assert "Journal Entry" not in {body["dt"] for body in site.inserts}
+
+
 def test_existing_fields_are_looked_up_in_one_list() -> None:
     site = FakeSite()
 

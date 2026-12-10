@@ -6,6 +6,9 @@
 #
 #   chown 10001 secrets/* && chmod 400 secrets/*
 #
+# Each secret is listed twice: under the connector's secrets, and in the
+# top-level secrets block with its file. docs/install.md describes them.
+#
 # The store lives in the `store` volume, and the connector writes a daily
 # backup of it to backups/ in the same volume. The connector starts in
 # dry-run, so it pushes nothing to Shopify until an operator turns dry-run off.
@@ -14,9 +17,12 @@
 # only service that publishes a port; the connector publishes none.
 services:
   connector:
-    image: ghcr.io/hatlabs/shopify-erpnext-connector:latest
+    # Pin a sha- tag, not latest; docs/upgrade-and-rollback.md describes the
+    # tags and how to change the pin.
+    image: ghcr.io/hatlabs/shopify-erpnext-connector:sha-<commit>
     restart: unless-stopped
-    # A pass retrying a slow upstream can outlast Docker's default 10 s.
+    # On SIGTERM the connector finishes its current pass before it exits; a
+    # pass retrying a slow upstream can outlast Docker's default 10 s.
     stop_grace_period: 2m
     volumes:
       - ./config.toml:/etc/shopify-erpnext-connector/config.toml:ro

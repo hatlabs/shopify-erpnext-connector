@@ -34,7 +34,8 @@
 		max_size 64KiB
 	}
 
-	# No write timeout: /push and /rerun can wait up to four minutes before
-	# answering.
+	# No write timeout: /push, /rerun and /order/rerun can take three and a
+	# half minutes to answer, and /order/accept about six.
+	# The port is the connector's [api] port, 8080 unless configured.
 	reverse_proxy connector:8080
 }
