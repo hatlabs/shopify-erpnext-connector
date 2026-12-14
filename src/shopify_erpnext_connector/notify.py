@@ -259,18 +259,23 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         subject_label="Shopify order",
         what_is_wrong=(
             "The connector could not make the Delivery Note for the listed "
-            "fulfillment of this order, so the order's later fulfillments "
-            "wait. Its payments are still booked, possibly only at the "
-            "order's next retry. It tries again at growing intervals and "
-            "closes this problem once the Delivery Note is submitted."
+            "fulfillment of this order, or could not cancel its Delivery Note "
+            "after the fulfillment was cancelled in Shopify, so the order's "
+            "later fulfillments wait. Its payments are still booked, possibly "
+            "only at the order's next retry. It tries again at growing "
+            "intervals and closes this problem once the Delivery Note is "
+            "submitted, or cancelled."
         ),
         what_to_do=(
             "Fix what the reason names, or submit the Delivery Note by hand "
             "with the fulfillment's ID in its Shopify fulfillment ID field: "
-            "the connector then makes none. Never leave two live Delivery "
-            "Notes for one fulfillment. Once the cause is fixed, the re-run "
-            "command below retries the order at once instead of at its next "
-            "retry."
+            "the connector then makes none. If ERPNext refused to cancel the "
+            "Delivery Note of a cancelled fulfillment, reopen its Sales Order "
+            "if it is closed, since ERPNext cancels no Delivery Note against "
+            "a closed one, or cancel the Delivery Note by hand. Never leave "
+            "two live Delivery Notes for one fulfillment. Once the cause is "
+            "fixed, the re-run command below retries the order at once "
+            "instead of at its next retry."
         ),
         rerun=True,
     ),
