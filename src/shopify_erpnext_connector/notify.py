@@ -255,7 +255,7 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         skip=True,
     ),
     ProblemKind.ORDER_DELIVERY_FAILED: KindText(
-        title="Shopify fulfillment without a Delivery Note",
+        title="Shopify fulfillment's Delivery Note could not be made or cancelled",
         subject_label="Shopify order",
         what_is_wrong=(
             "The connector could not make the Delivery Note for the listed "
@@ -271,8 +271,9 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "with the fulfillment's ID in its Shopify fulfillment ID field: "
             "the connector then makes none. If ERPNext refused to cancel the "
             "Delivery Note of a cancelled fulfillment, reopen its Sales Order "
-            "if it is closed, since ERPNext cancels no Delivery Note against "
-            "a closed one, or cancel the Delivery Note by hand. Never leave "
+            "if it is Closed or resume it if it is On Hold, since ERPNext "
+            "cancels no Delivery Note against a Sales Order in either status, "
+            "or cancel the Delivery Note by hand. Never leave "
             "two live Delivery Notes for one fulfillment. Once the cause is "
             "fixed, the re-run command below retries the order at once "
             "instead of at its next retry."
