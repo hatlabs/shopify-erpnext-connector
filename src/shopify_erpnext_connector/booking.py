@@ -67,6 +67,7 @@ from shopify_erpnext_connector.intake import (
     ORDER_REASON,
     Classification,
     EventStatus,
+    RecordEntry,
     Source,
     StoredEvent,
     StoredOrder,
@@ -1423,7 +1424,8 @@ class _Booking:
         self, order: StoredOrder, placement: StoredEvent
     ) -> dict[str, Decimal]:
         """What dry-run would leave to deliver of each item: the placed
-        quantities less those its earlier fulfillments would deliver."""
+        quantities less those its earlier fulfillments would deliver, those
+        it would cancel given back."""
         left: dict[str, Decimal] = {}
 
         def count(lines: object, sign: int) -> None:
@@ -1431,10 +1433,17 @@ class _Booking:
                 code, qty = line[0], line[1]
                 left[code] = left.get(code, Decimal(0)) + sign * Decimal(qty)
 
+        def source_id(entry: RecordEntry) -> str:
+            return str(entry.detail.get("event")).rpartition("#")[0]
+
+        record = order_record(self._connection, order.order_id)
+        cancelled = {source_id(e) for e in record if e.action == "would cancel"}
         count(self._placed(order, placement).get("lines"), 1)
-        for entry in order_record(self._connection, order.order_id):
+        for entry in record:
             if entry.action == "would deliver":
                 count(entry.detail.get("lines"), -1)
+                if source_id(entry) in cancelled:
+                    count(entry.detail.get("lines"), 1)
         return left
 
     def _placed(

@@ -2227,6 +2227,35 @@ def test_dry_run_records_what_it_would_cancel(tmp_path: Path) -> None:
     world.store.close()
 
 
+@pytest.mark.parametrize(("first", "again"), [(2, 2), (1, 2)])
+def test_dry_run_delivers_a_refulfillment_of_a_cancelled_fulfillment(
+    tmp_path: Path, first: int, again: int
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", OrderMode.DRY_RUN)
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, first)])])
+    world.run()
+    world.shop.update(
+        1001,
+        AFTER,
+        fulfillments=[
+            shipped(1, [(1, first)], "CANCELLED", updated=AFTER),
+            shipped(2, [(1, again)], at=AFTER),
+        ],
+    )
+
+    world.run(AFTER + MINUTE)
+
+    assert world.erpnext.writes == []
+    assert world.actions()[-2:] == ["would cancel", "would deliver"]
+    delivered = order_record(world.store, ORDER_ID)[-1].detail
+    assert delivered["event"] == fulfillment_key(2)
+    assert delivered["lines"] == [[item(1), again]]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    world.store.close()
+
+
 def test_dry_run_blocks_a_fulfillment_beyond_the_placed_quantity(
     tmp_path: Path,
 ) -> None:
