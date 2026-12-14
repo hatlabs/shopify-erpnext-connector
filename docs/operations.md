@@ -51,7 +51,6 @@ Everything that needs a person is a **problem**, keyed by its kind and subject a
 | `manual_order_event` | event key | A connector-owned order was edited, refunded or cancelled in Shopify. Apply the change to its ERPNext documents by hand. |
 | `pre_cutover_order_event` | event key | An order placed before the cutover was fulfilled, edited, refunded or cancelled inside an ownership period. Apply the change by hand. |
 | `order_vat_id` | order | A zero-VAT order to an EU country has no VAT ID, or one that fails the format check. It was booked as Shopify charged it. If VAT was due, correct it with a credit note and a new invoice. |
-| `order_payment_failed` | event key | A payment failed or was voided in Shopify, so no Payment Entry was booked for it. |
 | `order_fulfillment_cancelled` | event key | A fulfillment was cancelled in Shopify after its Delivery Note was submitted. If the goods did not leave, cancel the Delivery Note; if a new fulfillment replaces it, cancel it too and the connector books the new one. Do not amend it: the copy keeps the key, which ERPNext refuses as a duplicate. |
 
 In order dry-run no notices are emailed and no problem is opened for an event that could not be booked.

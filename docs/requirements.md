@@ -54,7 +54,7 @@ Built means the code does what the requirement says; partly built says what is m
 |---|---|
 | R1 | Built. Discounts are folded into net item rates. An order is not booked, and is flagged, when a line has an unbound SKU, is a custom item or an Item that is not an enabled sales item, when it sells a gift card or carries a tip or duty, when it carries tax to a destination outside the EU, or when its amounts are in more than one currency. |
 | R2 | Not built. Edits, refunds and cancellations are emailed for manual handling. Step B2: [issue 38](https://github.com/hatlabs/shopify-erpnext-connector/issues/38), [issue 42](https://github.com/hatlabs/shopify-erpnext-connector/issues/42). |
-| R3 | Built. |
+| R3 | Built. A failed, errored or voided payment is recorded as applied, books nothing and raises no notice: it is between the buyer and Shopify. |
 | R4 | Built. A customer is matched by `shopify_customer_id`; an order without a Shopify customer is booked for a configured default Customer. |
 | R5–R7 | Not built (phase E). |
 | R8, R9 | Not built (phase C). |
@@ -67,7 +67,7 @@ Built means the code does what the requirement says; partly built says what is m
 | R16 | Not built (phase D). |
 | R17 | Built. A Delivery Note short of stock is retried and emailed only once it has lasted the configured delay. |
 | R18 | Not built (later). |
-| R19 | Partly built: each email names the order or item, what went wrong, what to do and the CLI command. Emails carry no documents links, which come with phase E. An email is tried 3 times, an hour apart. Notices (events for manual handling, a missing VAT ID, a failed payment, a cancelled fulfillment) close once emailed. The shortfall delay is removed by [issue 44](https://github.com/hatlabs/shopify-erpnext-connector/issues/44) once phase D builds R16. |
+| R19 | Partly built: each email names the order or item, what went wrong, what to do and the CLI command. Emails carry no documents links, which come with phase E. An email is tried 3 times, an hour apart. Notices (events for manual handling, a missing VAT ID, a cancelled fulfillment) close once emailed. The shortfall delay is removed by [issue 44](https://github.com/hatlabs/shopify-erpnext-connector/issues/44) once phase D builds R16. |
 | R20 | Built: a record per variant (sellable explanation and push history) and per order. |
 | R21 | Built in the connector: each environment pins its environment name, Shopify shop, location and ERPNext URL, and reads its own credentials. Disabling a restored staging ERPNext's integrations is a procedure outside the connector. |
 | R22 | Built. Order events for pre-cutover orders that change the order are emailed; their captures, and events from before the cutover, are not. |

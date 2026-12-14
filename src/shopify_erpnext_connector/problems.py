@@ -64,7 +64,6 @@ class ProblemKind(StrEnum):
     PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
     MANUAL_ORDER_EVENT = "manual_order_event"
     ORDER_VAT_ID = "order_vat_id"
-    ORDER_PAYMENT_FAILED = "order_payment_failed"
     ORDER_FULFILLMENT_CANCELLED = "order_fulfillment_cancelled"
 
 
@@ -72,7 +71,6 @@ NOTICE_KINDS = (
     ProblemKind.PRE_CUTOVER_ORDER_EVENT,
     ProblemKind.MANUAL_ORDER_EVENT,
     ProblemKind.ORDER_VAT_ID,
-    ProblemKind.ORDER_PAYMENT_FAILED,
     ProblemKind.ORDER_FULFILLMENT_CANCELLED,
 )
 

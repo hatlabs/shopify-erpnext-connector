@@ -175,7 +175,7 @@ def test_order_problems_include_those_under_its_gid_and_event_keys(
     add_event(store, LATER_PAYMENT, order_id=OTHER_ORDER_ID)
     open_problem(store, ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{ORDER_ID}")
     open_problem(store, ProblemKind.MANUAL_ORDER_EVENT, PAYMENT, NOW + SECOND)
-    open_problem(store, ProblemKind.ORDER_PAYMENT_FAILED, LATER_PAYMENT)
+    open_problem(store, ProblemKind.ORDER_FULFILLMENT_CANCELLED, LATER_PAYMENT)
     open_problem(
         store, ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{OTHER_ORDER_ID}"
     )
