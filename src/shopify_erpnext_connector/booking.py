@@ -1250,7 +1250,7 @@ class _Booking:
             if event.state == _SUCCESS:
                 action = withdraw if event.source_id in cancelled else deliver
             elif event.state == CANCELLED_STATE:
-                action = self._flag_cancelled
+                action = self._note_cancelled
             else:
                 action = _not_shipped
             outcome = self._apply(order, event, action)
@@ -1367,13 +1367,13 @@ class _Booking:
             "skipped", detail | self._delete_drafts(ours), status=EventStatus.SKIPPED
         )
 
-    def _flag_cancelled(self, order: StoredOrder, event: StoredEvent) -> _Done:
-        """A fulfillment cancelled after its Delivery Note is flagged; the
-        Delivery Note is left for the operator."""
+    def _note_cancelled(self, order: StoredOrder, event: StoredEvent) -> _Done:
+        """A fulfillment cancelled after its Delivery Note is recorded; the
+        Delivery Note is left as it is."""
         detail: dict[str, object] = {"event": event.key}
         if self._dry:
             if self._status(event.source_id, _SUCCESS) is EventStatus.APPLIED:
-                return _Done("would flag", detail)
+                return _Done("would note", detail)
             return _Done("skipped", detail, status=EventStatus.SKIPPED)
         names = [
             _text(note.get("name"), _DELIVERY_NOTE)
@@ -1383,17 +1383,7 @@ class _Booking:
         if not names:
             detail["outcome"] = "no Delivery Note was submitted for it"
             return _Done("skipped", detail, status=EventStatus.SKIPPED)
-        notice = Problem(
-            ProblemKind.ORDER_FULFILLMENT_CANCELLED,
-            event.key,
-            {
-                "Order": order.name,
-                "Order ID": order.order_id,
-                "Fulfillment": event.describe(),
-                "Delivery Note": ", ".join(names),
-            },
-        )
-        return _Done("flagged", detail | {"delivery notes": names}, notices=(notice,))
+        return _Done("noted", detail | {"delivery notes left": names})
 
     def _fulfilled_lines(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent

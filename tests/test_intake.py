@@ -43,9 +43,7 @@ from shopify_erpnext_connector.intake import (
 from shopify_erpnext_connector.problems import (
     ProblemKind,
     StoredProblem,
-    get_problem,
     open_problems,
-    record_delivered,
 )
 from shopify_erpnext_connector.shopify import ShopifyClient, ShopifyError
 from shopify_erpnext_connector.store import (
@@ -435,28 +433,31 @@ def test_later_changes_to_a_connector_owned_order_are_manual(world: World) -> No
         ("gid://shopify/RefundAgreement/2", EventStatus.MANUAL),
         ("gid://shopify/OrderTransaction/3#SUCCESS", EventStatus.MANUAL),
     ]
-    (problem,) = world.open_of(ProblemKind.MANUAL_ORDER_EVENT)
-    assert problem.subject == "gid://shopify/RefundAgreement/2"
-    assert problem.details["Order"] == "#1001"
-    assert "gid://shopify/OrderTransaction/3#SUCCESS" in problem.details
+    assert open_problems(world.store) == []
+    manual = [e for e in order_record(world.store, "1001") if e.action == "manual"]
+    assert [e.detail for e in manual] == [
+        {
+            "events": [
+                "gid://shopify/RefundAgreement/2",
+                "gid://shopify/OrderTransaction/3#SUCCESS",
+            ]
+        }
+    ]
 
     world.shop.update(1001, refunded + MINUTE)
     world.poll(NOW + 2 * SECOND)
-    assert len(world.open_of(ProblemKind.MANUAL_ORDER_EVENT)) == 1
+    assert open_problems(world.store) == []
+    assert [e.action for e in order_record(world.store, "1001")].count("manual") == 1
 
 
-def test_a_manual_event_notice_resolves_once_its_email_is_delivered(
+def test_a_cancellation_is_recorded_as_manual_without_a_problem(
     world: World,
 ) -> None:
     at = CUTOVER + MINUTE
     world.shop.add(placed(1001, at, cancelled_at=at + MINUTE))
     world.poll()
-    (problem,) = world.open_of(ProblemKind.MANUAL_ORDER_EVENT)
 
-    record_delivered(world.store, problem)
-    world.poll(NOW + SECOND)
-
-    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) == []
+    assert open_problems(world.store) == []
     entries = order_record(world.store, "1001")
     assert [e.action for e in entries] == ["classified", "manual"]
     assert entries[1].detail["events"] == ["gid://shopify/Order/1001#CANCELLED"]
@@ -486,7 +487,9 @@ def test_a_pre_cutover_order_stores_its_events_without_problems(world: World) ->
     assert open_problems(world.store) == []
 
 
-def test_a_refund_on_a_pre_cutover_order_is_one_problem(world: World) -> None:
+def test_a_refund_on_a_pre_cutover_order_is_manual_without_a_problem(
+    world: World,
+) -> None:
     before = CUTOVER - timedelta(days=1)
     world.shop.add(placed(1001, before, updated_at=CUTOVER + MINUTE))
     world.poll()
@@ -508,12 +511,11 @@ def test_a_refund_on_a_pre_cutover_order_is_one_problem(world: World) -> None:
         world.shop.update(1001, refunded + i * MINUTE)
         world.poll(NOW + i * SECOND)
 
-    (problem,) = world.open_of(ProblemKind.PRE_CUTOVER_ORDER_EVENT)
-    assert problem.subject == "gid://shopify/RefundAgreement/2"
+    assert open_problems(world.store) == []
     assert dict(world.statuses("1001"))["gid://shopify/RefundAgreement/2"] is (
         EventStatus.MANUAL
     )
-    # The refund's money needs no separate notice: the agreement carries it.
+    # Its payments were the old sync's.
     assert dict(world.statuses("1001"))["gid://shopify/OrderTransaction/3#SUCCESS"] is (
         EventStatus.SKIPPED
     )
@@ -970,7 +972,7 @@ def test_personal_data_stays_in_the_raw_payload_only(world: World) -> None:
     assert not any(value in kept for value in personal)
 
 
-def test_dry_run_marks_its_rows_and_emails_nothing(tmp_path: Path) -> None:
+def test_dry_run_marks_its_rows(tmp_path: Path) -> None:
     world = World(tmp_path / "dry.sqlite3")
     world.store.execute(
         "UPDATE settings SET order_mode = 'dry-run', order_dry_run_started_at = ?",
@@ -982,23 +984,7 @@ def test_dry_run_marks_its_rows_and_emails_nothing(tmp_path: Path) -> None:
     world.poll()
 
     assert world.store.execute("SELECT dry_run FROM orders").fetchall() == [(1,)]
-    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) == []
     world.store.close()
-
-
-def test_get_problem_by_event_key(world: World) -> None:
-    at = CUTOVER + MINUTE
-    world.shop.add(placed(1001, at, cancelled_at=at + MINUTE))
-    world.poll()
-
-    assert (
-        get_problem(
-            world.store,
-            ProblemKind.MANUAL_ORDER_EVENT,
-            "gid://shopify/Order/1001#CANCELLED",
-        )
-        is not None
-    )
 
 
 def test_held_orders_are_those_the_connector_books_or_leaves_to_erpnext(
@@ -1109,7 +1095,6 @@ def test_a_change_made_while_orders_were_on_stays_manual_after_a_re_cutover(
     assert dict(world.statuses("1001"))["gid://shopify/Fulfillment/5#SUCCESS"] is (
         EventStatus.MANUAL
     )
-    assert len(world.open_of(ProblemKind.PRE_CUTOVER_ORDER_EVENT)) == 1
 
 
 def test_a_change_made_while_orders_were_off_is_left_to_the_old_sync(
@@ -1127,7 +1112,6 @@ def test_a_change_made_while_orders_were_off_is_left_to_the_old_sync(
     assert dict(world.statuses("1001"))["gid://shopify/Fulfillment/5#SUCCESS"] is (
         EventStatus.SKIPPED
     )
-    assert world.open_of(ProblemKind.PRE_CUTOVER_ORDER_EVENT) == []
 
 
 def test_orders_are_owned_by_when_they_were_created_not_when_read(

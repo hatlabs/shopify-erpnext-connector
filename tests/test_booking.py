@@ -1727,7 +1727,7 @@ def test_a_fulfillment_beyond_the_undelivered_quantity_is_flagged(
     )
 
 
-def test_a_fulfillment_cancelled_after_its_delivery_note_is_flagged(
+def test_a_fulfillment_cancelled_after_its_delivery_note_is_noted_only(
     world: World,
 ) -> None:
     world.bind(1)
@@ -1740,11 +1740,11 @@ def test_a_fulfillment_cancelled_after_its_delivery_note_is_flagged(
     world.run(AFTER + MINUTE)
 
     (note,) = world.erpnext.submitted("Delivery Note")
-    (notice,) = world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED)
-    assert notice.subject == fulfillment_key(1, "CANCELLED")
-    assert notice.details["Delivery Note"] == note["name"]
     assert world.statuses()[fulfillment_key(1, "CANCELLED")] is EventStatus.APPLIED
-    assert world.actions()[-1] == "flagged"
+    noted = order_record(world.store, ORDER_ID)[-1]
+    assert noted.action == "noted"
+    assert noted.detail["delivery notes left"] == [note["name"]]
+    assert open_problems(world.store) == []
 
 
 def test_a_refulfillment_names_the_cancelled_fulfillments_delivery_note(
@@ -1805,13 +1805,13 @@ def test_a_fulfillment_cancelled_while_short_withdraws_its_draft(
     assert statuses[fulfillment_key(1)] is EventStatus.SKIPPED
     assert statuses[fulfillment_key(1, "CANCELLED")] is EventStatus.SKIPPED
     assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
-    assert world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED) == []
+    assert open_problems(world.store) == []
     withdrawn = order_record(world.store, ORDER_ID)[-2]
     assert withdrawn.action == "skipped"
     assert withdrawn.detail["deleted draft"] == "DN-0001"
 
 
-def test_a_cancellation_behind_a_shortfall_is_flagged_at_once(world: World) -> None:
+def test_a_cancellation_behind_a_shortfall_is_noted_at_once(world: World) -> None:
     world.bind(1)
     world.bind(2)
     delivered = shipped(1, [(1, 1)])
@@ -1831,8 +1831,7 @@ def test_a_cancellation_behind_a_shortfall_is_flagged_at_once(world: World) -> N
     statuses = world.statuses()
     assert statuses[fulfillment_key(2)] is EventStatus.FAILED
     assert statuses[fulfillment_key(1, "CANCELLED")] is EventStatus.APPLIED
-    (notice,) = world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED)
-    assert notice.subject == fulfillment_key(1, "CANCELLED")
+    assert "noted" in world.actions()
     assert len(world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL)) == 1
 
 
@@ -1886,9 +1885,9 @@ def test_a_short_fulfillment_settled_by_hand_then_cancelled_is_delivered(
     assert delivered.detail["delivery note"] == "DN-HAND"
     assert delivered.detail["made by hand"] is True
     assert delivered.detail["deleted draft"] == "DN-0001"
-    (notice,) = world.open_of(ProblemKind.ORDER_FULFILLMENT_CANCELLED)
-    assert notice.details["Delivery Note"] == "DN-HAND"
-    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    noted = order_record(world.store, ORDER_ID)[-1]
+    assert noted.detail["delivery notes left"] == ["DN-HAND"]
+    assert open_problems(world.store) == []
 
 
 def test_a_hand_made_draft_after_a_shortfall_replaces_it_with_a_failure(

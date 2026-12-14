@@ -167,15 +167,12 @@ def test_order_problems_are_those_of_the_order_open_or_resolved(
     ]
 
 
-def test_order_problems_include_those_under_its_gid_and_event_keys(
+def test_order_problems_include_those_under_its_gid(
     store: sqlite3.Connection,
 ) -> None:
     add_order(store)
-    add_event(store, PAYMENT)
-    add_event(store, LATER_PAYMENT, order_id=OTHER_ORDER_ID)
     open_problem(store, ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{ORDER_ID}")
-    open_problem(store, ProblemKind.MANUAL_ORDER_EVENT, PAYMENT, NOW + SECOND)
-    open_problem(store, ProblemKind.ORDER_FULFILLMENT_CANCELLED, LATER_PAYMENT)
+    open_problem(store, ProblemKind.ORDER_VAT_ID, ORDER_ID, NOW + SECOND)
     open_problem(
         store, ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{OTHER_ORDER_ID}"
     )
@@ -184,7 +181,7 @@ def test_order_problems_include_those_under_its_gid_and_event_keys(
 
     assert [(p.kind, p.subject) for p in found] == [
         (ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{ORDER_ID}"),
-        (ProblemKind.MANUAL_ORDER_EVENT, PAYMENT),
+        (ProblemKind.ORDER_VAT_ID, ORDER_ID),
     ]
 
 

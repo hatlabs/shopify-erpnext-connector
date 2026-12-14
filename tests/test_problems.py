@@ -8,6 +8,7 @@ from helpers import make_orders_config
 
 from shopify_erpnext_connector.config import Environment
 from shopify_erpnext_connector.problems import (
+    NOTICE_KINDS,
     Problem,
     ProblemKind,
     count_open_problems,
@@ -435,14 +436,7 @@ def test_open_problems_are_counted_by_kind_with_every_kind_present(
     assert counts == {kind: 0 for kind in ProblemKind} | {ProblemKind.UNBOUND_SKU: 2}
 
 
-@pytest.mark.parametrize(
-    "kind",
-    [
-        ProblemKind.MANUAL_ORDER_EVENT,
-        ProblemKind.ORDER_VAT_ID,
-        ProblemKind.ORDER_FULFILLMENT_CANCELLED,
-    ],
-)
+@pytest.mark.parametrize("kind", NOTICE_KINDS)
 def test_a_notice_resolves_once_its_email_is_delivered(
     store: sqlite3.Connection, kind: ProblemKind
 ) -> None:

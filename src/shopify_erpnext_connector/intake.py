@@ -23,7 +23,7 @@ connector owned new orders: from a cutover to when orders were turned off.
 Pre-cutover orders, created outside every period (before the first cutover
 or while orders were off), are not booked: their events inside a period that
 change the order (edits, refunds, cancellations, fulfillments) are recorded
-as manual and emailed once; the rest are skipped. Orders and events keep
+as manual; the rest are skipped. Orders and events keep
 this treatment whenever intake reads them. ERPNext-first orders, tagged with
 the configured prefix and a Sales Order name, are skipped entirely; the tag's
 Sales Order is checked after each read of the order, by a later poll if this
@@ -33,11 +33,8 @@ tag before any of its events was applied becomes ERPNext-first: the tag can
 be added after the order is created. A connector-owned order's placement,
 payments and fulfillments wait as pending for booking. Edits, refunds and
 cancellations of connector-owned orders are not applied automatically: they
-are recorded as manual and emailed once.
-
-Manual events are emailed as notices: one problem per order read that found
-new manual events, resolved once its email is delivered. In dry-run nothing
-is emailed.
+are recorded as manual, in the ledger and the order's record, and raise no
+problem.
 
 Raw payloads hold customer data and are kept beside the ledger for
 `ORDER_PAYLOAD_RETENTION`. Event data, the per-order record and problems
@@ -880,20 +877,8 @@ def _record_order(
         if inserted and status is EventStatus.MANUAL:
             manual.append(event)
     if manual:
-        kind = (
-            ProblemKind.PRE_CUTOVER_ORDER_EVENT
-            if classification is Classification.PRE_CUTOVER
-            else ProblemKind.MANUAL_ORDER_EVENT
-        )
-        if not dry:
-            record_found(connection, [_notice(kind, read, manual)], now)
-        append_record(
-            connection,
-            read.order_id,
-            now,
-            "manual",
-            {"events": [e.key for e in manual], "emailed": not dry},
-        )
+        keys = [event.key for event in manual]
+        append_record(connection, read.order_id, now, "manual", {"events": keys})
 
 
 def _classify(
@@ -940,12 +925,6 @@ def _owned(periods: Sequence[OrderPeriod], moment: datetime) -> bool:
 
 def is_later_agreement(event: Event) -> bool:
     return event.source is Source.AGREEMENT and event.kind != ORDER_REASON
-
-
-def _notice(kind: ProblemKind, read: _OrderRead, events: Sequence[Event]) -> Problem:
-    details = {"Order": read.name, "Order ID": read.order_id}
-    details |= {event.key: event.describe() for event in events}
-    return Problem(kind, events[0].key, details)
 
 
 def _tagged_sales_orders(tags: Sequence[str], prefix: str) -> tuple[str, ...]:
