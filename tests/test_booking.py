@@ -674,14 +674,14 @@ def test_a_pending_payment_waits_for_its_final_state(world: World) -> None:
     world.run()
 
     assert world.erpnext.of("Payment Entry") == []
-    assert world.open_of(ProblemKind.ORDER_PAYMENT_FAILED) == []
+    assert open_problems(world.store) == []
     assert set(world.statuses().values()) == {EventStatus.APPLIED}
 
 
 @pytest.mark.parametrize(
     ("kind", "status"), [("SALE", "FAILURE"), ("SALE", "ERROR"), ("VOID", "SUCCESS")]
 )
-def test_a_failed_or_voided_payment_is_flagged(
+def test_a_failed_or_voided_payment_books_nothing_and_raises_nothing(
     world: World, kind: str, status: str
 ) -> None:
     world.bind(1)
@@ -690,9 +690,11 @@ def test_a_failed_or_voided_payment_is_flagged(
     world.run()
 
     assert world.erpnext.of("Payment Entry") == []
-    (notice,) = world.open_of(ProblemKind.ORDER_PAYMENT_FAILED)
-    assert notice.subject == f"gid://shopify/OrderTransaction/1#{status}"
-    assert notice.details["Order"] == "#1001"
+    assert open_problems(world.store) == []
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    last = order_record(world.store, ORDER_ID)[-1]
+    assert last.action == "noted"
+    assert last.detail["outcome"] == "no document"
 
 
 def test_a_gateway_without_an_account_fails_the_payment(world: World) -> None:

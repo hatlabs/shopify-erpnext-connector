@@ -999,7 +999,6 @@ _NEGATIVE_STOCK = "NegativeStockError"
 _DELIVERY_NOTE = "Delivery Note"
 _SUBMITTED = 1
 _SALE_KINDS = ("SALE", "CAPTURE")
-_PAYMENT_KINDS = ("SALE", "CAPTURE", "AUTHORIZATION")
 _VOID = "VOID"
 _SUCCESS = "SUCCESS"
 _FAILED_STATES = ("FAILURE", "ERROR")
@@ -1665,19 +1664,10 @@ class _Booking:
     def _pay(self, order: StoredOrder, event: StoredEvent) -> _Done:
         kind, status = event.kind, event.state
         detail: dict[str, object] = {"event": event.key}
+        # A failed or voided payment is between the buyer and Shopify.
         if status in _FAILED_STATES or (kind == _VOID and status == _SUCCESS):
-            flagged = kind in _PAYMENT_KINDS or kind == _VOID
-            notice = Problem(
-                ProblemKind.ORDER_PAYMENT_FAILED,
-                event.key,
-                {
-                    "Order": order.name,
-                    "Order ID": order.order_id,
-                    "Payment": event.describe(),
-                },
-            )
-            detail["outcome"] = "flagged" if flagged else "no document"
-            return _Done("noted", detail, notices=(notice,) if flagged else ())
+            detail["outcome"] = "no document"
+            return _Done("noted", detail)
         if status != _SUCCESS or kind not in _SALE_KINDS:
             detail["outcome"] = (
                 "waits for the payment's final state"
