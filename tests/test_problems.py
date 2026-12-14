@@ -440,7 +440,7 @@ def test_open_problems_are_counted_by_kind_with_every_kind_present(
     [
         ProblemKind.MANUAL_ORDER_EVENT,
         ProblemKind.ORDER_VAT_ID,
-        ProblemKind.ORDER_PAYMENT_FAILED,
+        ProblemKind.ORDER_FULFILLMENT_CANCELLED,
     ],
 )
 def test_a_notice_resolves_once_its_email_is_delivered(

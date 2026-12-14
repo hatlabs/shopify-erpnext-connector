@@ -257,6 +257,11 @@ MIGRATIONS: tuple[str, ...] = (
         FROM settings WHERE order_cutover_at IS NOT NULL;
     ALTER TABLE settings DROP COLUMN order_cutover_at;
     """,
+    """
+    -- Failed and voided payments raise no notice any more, and a stored row
+    -- of the kind would not parse.
+    DELETE FROM problems WHERE kind = 'order_payment_failed';
+    """,
 )
 
 # Every table holding rows of one order, keyed by `order_id`.

@@ -1982,13 +1982,13 @@ def test_order_shows_the_problems_under_its_gid_and_event_keys(
 ) -> None:
     failed_payment(store)
     open_problem(store, ProblemKind.ORDER_UNREADABLE, f"{ORDER_GID_PREFIX}{ORDER_ID}")
-    open_problem(store, ProblemKind.ORDER_PAYMENT_FAILED, PAYMENT)
+    open_problem(store, ProblemKind.MANUAL_ORDER_EVENT, PAYMENT)
 
     problems = get_order(client, ORDER_ID).json()["problems"]
 
     assert sorted(p["key"] for p in problems) == [
+        f"manual_order_event:{PAYMENT}",
         f"order_event_failed:{ORDER_ID}",
-        f"order_payment_failed:{PAYMENT}",
         f"order_unreadable:{ORDER_GID_PREFIX}{ORDER_ID}",
     ]
 

@@ -351,19 +351,6 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "once it has been emailed."
         ),
     ),
-    ProblemKind.ORDER_PAYMENT_FAILED: KindText(
-        title="Shopify payment failed or voided",
-        subject_label="Shopify event",
-        what_is_wrong=(
-            "A payment of this order failed or was voided in Shopify, so the "
-            "connector booked no payment for it and the order's invoice may "
-            "stay unpaid."
-        ),
-        what_to_do=(
-            "Check the order's payment in Shopify and follow up with the "
-            "buyer. This notice closes once it has been emailed."
-        ),
-    ),
     ProblemKind.ORDER_FULFILLMENT_CANCELLED: KindText(
         title="Shopify fulfillment cancelled after its Delivery Note",
         subject_label="Shopify event",
