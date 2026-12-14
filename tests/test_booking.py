@@ -1831,7 +1831,8 @@ def test_a_cancellation_behind_a_shortfall_is_noted_at_once(world: World) -> Non
     statuses = world.statuses()
     assert statuses[fulfillment_key(2)] is EventStatus.FAILED
     assert statuses[fulfillment_key(1, "CANCELLED")] is EventStatus.APPLIED
-    assert "noted" in world.actions()
+    (noted,) = [e for e in order_record(world.store, ORDER_ID) if e.action == "noted"]
+    assert noted.detail["event"] == fulfillment_key(1, "CANCELLED")
     assert len(world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL)) == 1
 
 

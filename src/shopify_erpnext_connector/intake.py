@@ -214,7 +214,7 @@ class EventStatus(StrEnum):
     APPLIED = "applied"
     FAILED = "failed"
     SKIPPED = "skipped"
-    # Emailed for manual handling and never applied.
+    # Left for handling by hand and never applied.
     MANUAL = "manual"
 
 

@@ -16,7 +16,7 @@ This page is for running a live connector: what its problems mean, the operator 
 
 ## Problems and notices
 
-Everything that needs a person is a **problem**, keyed by its kind and subject as `kind:subject`, such as `unbound_sku:gid://shopify/ProductVariant/123`. The subject is a Shopify variant GID, a Shopify order ID or GID, a Sales Order name, the location GID or the shop domain, as the tables say.
+Everything that needs a person is a **problem**, except the order edits, refunds and cancellations left for handling by hand: those are only recorded as `manual` in the order's events, which `order <order>` shows. A problem is keyed by its kind and subject as `kind:subject`, such as `unbound_sku:gid://shopify/ProductVariant/123`. The subject is a Shopify variant GID, a Shopify order ID or GID, a Sales Order name, the location GID or the shop domain, as the tables say.
 
 - A problem is emailed when it opens, when it reopens, and when what it reports changes. Figures that move with every order, such as how many units an oversell is short, are shown but do not send a new email.
 - A problem closes by itself once the check that found it no longer does. No email is sent when it closes.
