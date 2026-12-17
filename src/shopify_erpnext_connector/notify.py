@@ -38,12 +38,15 @@ from shopify_erpnext_connector.intake import (
 from shopify_erpnext_connector.problems import (
     CLI_NAME,
     EVENT_KEY_DETAIL,
+    ORDER_SUBJECT_KINDS,
+    VARIANT_SUBJECT_KINDS,
     ProblemKind,
     StoredProblem,
     email_waits,
     forget_communication,
     order_command,
     problem_key,
+    record_command,
     record_communication,
     record_delivered,
     record_send_attempt,
@@ -447,6 +450,8 @@ def render_body(problem: StoredProblem, environment: Environment) -> str:
         for label, value in rows
     )
     commands = [("Details", show_command(problem.kind, problem.subject, environment))]
+    if problem.kind in VARIANT_SUBJECT_KINDS:
+        commands.append(("Record", record_command(problem.subject, environment)))
     if text.rerun:
         rerun = order_command("order-rerun", problem.subject, environment)
         commands.append(("Re-run", rerun))
@@ -477,10 +482,27 @@ def render_body(problem: StoredProblem, environment: Environment) -> str:
         f"<p><strong>How it resolves:</strong> {text.how_it_resolves}</p>\n"
         f"{lines}"
         f"<p>{text.closing}</p>\n"
-        "<p>The Details command prints the connector's full record of this "
-        f"{text.subject_label}. Every problem kind is described at "
+        f"<p>{_commands_shown(problem.kind)} Every problem kind is described at "
         f'<a href="{OPERATIONS_URL}">{OPERATIONS_URL}</a>.</p>'
     )
+
+
+def _commands_shown(kind: ProblemKind) -> str:
+    if kind in ORDER_SUBJECT_KINDS:
+        return (
+            "The Details command prints the connector's full record of this "
+            "Shopify order."
+        )
+    shown = (
+        "The Details command shows this problem, open or resolved, with its "
+        "email state."
+    )
+    if kind in VARIANT_SUBJECT_KINDS:
+        shown += (
+            " The Record command shows the variant's sellable stock explanation "
+            "and push history."
+        )
+    return shown
 
 
 def _advance(

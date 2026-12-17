@@ -28,6 +28,8 @@ from shopify_erpnext_connector.notify import (
     send_pending,
 )
 from shopify_erpnext_connector.problems import (
+    ORDER_SUBJECT_KINDS,
+    VARIANT_SUBJECT_KINDS,
     Problem,
     ProblemKind,
     StoredProblem,
@@ -587,7 +589,6 @@ def test_every_email_gives_context_how_it_resolves_and_its_commands(
     assert "books Shopify orders in ERPNext" in body
     assert "keeps Shopify's stock in line with ERPNext" in body
     assert f'<a href="{OPERATIONS_URL}">' in body
-    assert "The Details command prints the connector's full record" in body
     assert f"<strong>How it resolves:</strong> {text.how_it_resolves}" in body
     assert "What to do" not in body
     assert ("order-rerun" in body) == text.rerun
@@ -596,6 +597,52 @@ def test_every_email_gives_context_how_it_resolves_and_its_commands(
     for command in ("order-rerun", "order-skip", "order-accept"):
         if command in body:
             assert command in text.how_it_resolves
+
+
+ORDER_DETAILS = "The Details command prints the connector's full record of this "
+PROBLEM_DETAILS = (
+    "The Details command shows this problem, open or resolved, with its email state."
+)
+RECORD_SHOWN = "The Record command shows the variant's sellable stock explanation"
+
+
+@pytest.mark.parametrize("kind", sorted(ORDER_SUBJECT_KINDS))
+def test_an_order_email_says_details_prints_the_order_record(
+    kind: ProblemKind,
+) -> None:
+    body = render_body(stored(kind, "1001", {}), Environment.PRODUCTION)
+
+    assert f"<code>{CLI} order 1001</code>" in body
+    assert f"{ORDER_DETAILS}Shopify order." in body
+    assert PROBLEM_DETAILS not in body
+    assert "<p>Record: " not in body
+
+
+@pytest.mark.parametrize("kind", sorted(VARIANT_SUBJECT_KINDS))
+def test_a_variant_email_names_the_problem_and_the_variant_record(
+    kind: ProblemKind,
+) -> None:
+    body = render_body(stored(kind, VARIANT, {}), Environment.PRODUCTION)
+
+    assert f"<code>{CLI} problems show {kind}:{VARIANT}</code>" in body
+    assert f"<p>Record: <code>{CLI} record {VARIANT}</code></p>" in body
+    assert PROBLEM_DETAILS in body
+    assert RECORD_SHOWN in body
+    assert ORDER_DETAILS not in body
+
+
+@pytest.mark.parametrize(
+    "kind",
+    sorted(set(ProblemKind) - ORDER_SUBJECT_KINDS - VARIANT_SUBJECT_KINDS),
+)
+def test_other_emails_say_details_shows_the_problem(kind: ProblemKind) -> None:
+    body = render_body(stored(kind, "SUBJECT-1", {}), Environment.PRODUCTION)
+
+    assert f"<code>{CLI} problems show {kind}:SUBJECT-1</code>" in body
+    assert PROBLEM_DETAILS in body
+    assert ORDER_DETAILS not in body
+    assert "<p>Record: " not in body
+    assert RECORD_SHOWN not in body
 
 
 def test_order_failed_email_says_booking_outside_the_connector_books_twice() -> None:
@@ -710,7 +757,8 @@ def test_halted_order_email_without_the_event_key_names_a_placeholder() -> None:
 
 
 @pytest.mark.parametrize(
-    "kind", [ProblemKind.ORDER_EVENT_FAILED, ProblemKind.ORDER_DELIVERY_FAILED]
+    "kind",
+    [ProblemKind.ORDER_EVENT_FAILED, ProblemKind.ORDER_DELIVERY_FAILED],
 )
 def test_failed_order_email_names_the_rerun_command(kind: ProblemKind) -> None:
     problem = stored(kind, "1001", {"Order": "#1001"})
