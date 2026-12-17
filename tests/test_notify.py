@@ -591,9 +591,10 @@ def test_every_email_gives_context_how_it_resolves_and_its_commands(
     assert f'<a href="{OPERATIONS_URL}">' in body
     assert f"<strong>How it resolves:</strong> {text.how_it_resolves}" in body
     assert "What to do" not in body
-    assert ("order-rerun" in body) == text.rerun
-    assert ("order-skip" in body) == text.skip
-    assert ("order-accept" in body) == text.accept
+    rerun = "<p>Re-run: <code>shopify-erpnext-connector --env staging order-rerun 1001"
+    assert (rerun in body) == text.rerun
+    assert ("<p>Skip the halted event: <code>" in body) == text.skip
+    assert ("<p>Accept a deliberate correction: <code>" in body) == text.accept
     for command in ("order-rerun", "order-skip", "order-accept"):
         if command in body:
             assert command in text.how_it_resolves
@@ -758,7 +759,11 @@ def test_halted_order_email_without_the_event_key_names_a_placeholder() -> None:
 
 @pytest.mark.parametrize(
     "kind",
-    [ProblemKind.ORDER_EVENT_FAILED, ProblemKind.ORDER_DELIVERY_FAILED],
+    [
+        ProblemKind.ORDER_EVENT_FAILED,
+        ProblemKind.ORDER_DELIVERY_FAILED,
+        ProblemKind.ORDER_STOCK_SHORTFALL,
+    ],
 )
 def test_failed_order_email_names_the_rerun_command(kind: ProblemKind) -> None:
     problem = stored(kind, "1001", {"Order": "#1001"})
