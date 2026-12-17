@@ -1,3 +1,4 @@
+import html
 from collections.abc import Collection, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,7 @@ from shopify_erpnext_connector.booking import (
     ADDRESS_TITLE_LENGTH,
     CUSTOMER_NAME_LENGTH,
     FRAPPE_DATA_LENGTH,
+    HALTED_ON_CONTEXT,
     UNANSWERED_ALERT_AFTER,
     BookingBlocked,
     BookingPass,
@@ -39,6 +41,7 @@ from shopify_erpnext_connector.booking import (
     Totals,
     address_body,
     book_orders,
+    document_key,
     plan_placement,
     read_buyer,
     sales_invoice_body,
@@ -46,14 +49,19 @@ from shopify_erpnext_connector.booking import (
     split_rate,
     totals_match,
 )
-from shopify_erpnext_connector.config import Config
-from shopify_erpnext_connector.erpnext import Document, ErpNextClient
+from shopify_erpnext_connector.config import Config, Environment
+from shopify_erpnext_connector.erpnext import (
+    CONNECTOR_KEY_FIELD,
+    Document,
+    ErpNextClient,
+)
 from shopify_erpnext_connector.intake import (
     EventStatus,
     order_events,
     order_record,
     poll_orders,
 )
+from shopify_erpnext_connector.notify import render_body
 from shopify_erpnext_connector.order_actions import skip_event
 from shopify_erpnext_connector.order_report import (
     Difference,
@@ -758,6 +766,10 @@ def test_a_zero_vat_eu_order_without_a_vat_id_is_flagged_and_booked(
     (notice,) = world.open_of(ProblemKind.ORDER_VAT_ID)
     assert notice.subject == ORDER_ID
     assert notice.details["Reason"] == "The order has no VAT ID"
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    assert_emailed(
+        notice, {"Sales Order": "SO-0001", "Sales Invoice": str(invoice["name"])}
+    )
 
 
 def test_a_returning_customer_keeps_the_customer_and_address(world: World) -> None:
@@ -1051,8 +1063,105 @@ def test_a_halted_problem_names_its_event_without_fingerprinting_it(
 
     (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
     assert problem.details["Event key"] == "gid://shopify/OrderAgreement/1001"
-    unkeyed = {k: v for k, v in problem.details.items() if k != "Event key"}
-    assert problem.fingerprint == Problem(problem.kind, ORDER_ID, unkeyed).fingerprint
+    assert_emailed(problem, {HALTED_ON_CONTEXT: "Sales Order SO-0001"})
+    assert_identifiers_not_fingerprinted(problem)
+
+
+def test_a_halt_on_a_cancelled_document_names_it_in_the_email(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    key = document_key("gid://shopify/OrderAgreement/1001", "Sales Order")
+    world.erpnext.docs["Sales Order"] = [
+        {"name": "SO-CANCELLED", CONNECTOR_KEY_FIELD: key, "docstatus": 2}
+    ]
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
+    assert_emailed(problem, {HALTED_ON_CONTEXT: "Sales Order SO-CANCELLED"})
+    assert_identifiers_not_fingerprinted(problem)
+
+
+def test_a_halt_on_a_customer_names_no_document(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.drops_key.add("Customer")
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
+    (customer,) = world.erpnext.of("Customer")
+    body = render_body(problem, Environment.PRODUCTION)
+    assert HALTED_ON_CONTEXT not in problem.details
+    assert HALTED_ON_CONTEXT not in body
+    assert str(customer["name"]) not in body
+
+
+# The details an order event's problem is fingerprinted by; the identifiers
+# shown after them are context, so adding one re-sends no open problem.
+FINGERPRINTED = ("Order", "Event", "Reason", "In ERPNext so far")
+
+
+def assert_identifiers_not_fingerprinted(problem: StoredProblem) -> None:
+    kept = {k: v for k, v in problem.details.items() if k in FINGERPRINTED}
+    assert problem.fingerprint == Problem(problem.kind, ORDER_ID, kept).fingerprint
+
+
+def assert_emailed(problem: StoredProblem, identifiers: dict[str, str]) -> None:
+    body = render_body(problem, Environment.PRODUCTION)
+    for label, value in identifiers.items():
+        assert problem.details[label] == value
+        assert f'<th align="left">{label}</th><td>{html.escape(value)}</td>' in body
+
+
+def failed_event(world: World) -> str:
+    (key,) = (
+        e.key
+        for e in order_events(world.store, ORDER_ID)
+        if e.status is EventStatus.FAILED
+    )
+    return key
+
+
+def test_a_failed_payment_email_names_its_event_and_documents(world: World) -> None:
+    world.bind(1)
+    payment = sale_event(1)
+    payment["gateway"] = "gift_card"
+    world.place(1001, DOMESTIC, transactions=[payment])
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    assert_emailed(
+        problem,
+        {
+            "Event key": failed_event(world),
+            "Sales Order": "SO-0001",
+            "Sales Invoice": str(invoice["name"]),
+        },
+    )
+    assert_identifiers_not_fingerprinted(problem)
+
+
+def test_a_failed_payment_names_no_delivery_note_of_an_earlier_order(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    payment = sale_event(2)
+    payment["gateway"] = "gift_card"
+    world.place(1002, DOMESTIC, transactions=[payment])
+
+    result = world.run()
+
+    assert result.failed == ("1002",)
+    assert len(world.erpnext.submitted("Delivery Note")) == 1
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.subject == "1002"
+    assert "Delivery Note" not in problem.details
 
 
 def test_a_repeated_failure_is_recorded_and_reported_once(world: World) -> None:
@@ -1541,6 +1650,14 @@ def test_a_shortfall_keeps_the_draft_until_stock_is_booked(world: World) -> None
         "ERPNext has too little stock to submit the Delivery Note"
         f" {draft['name']} (NegativeStockError)"
     )
+    assert_emailed(
+        problem,
+        {
+            "Event key": fulfillment_key(1),
+            "Delivery Note": str(draft["name"]),
+            "Warehouse": WAREHOUSE,
+        },
+    )
     assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
     assert world.actions() == ["classified", "booked", "failed"]
@@ -1856,8 +1973,8 @@ def test_a_refulfillment_names_a_cancelled_fulfillments_note_left_submitted(
     assert problem.details["Reason"] == (
         f"Item {item(1)}: 2 fulfilled, 0 left to deliver on Sales Order SO-0001;"
         f" Delivery Note {old['name']} still delivers cancelled fulfillment 1:"
-        f" if this fulfillment replaces it, cancel {old['name']} and the"
-        " connector then makes this fulfillment's Delivery Note"
+        " if this fulfillment replaces it, the connector makes this"
+        f" fulfillment's Delivery Note once {old['name']} is cancelled"
     )
 
     world.erpnext.cancel("Delivery Note", old["name"])
@@ -1899,6 +2016,17 @@ def test_a_refused_delivery_note_cancel_fails_and_holds_back_fulfillments(
     assert problem.details["Reason"] == (
         "ERPNext refused the Delivery Note cancel (417 InvalidStatusError)"
     )
+    assert_emailed(
+        problem,
+        {
+            "Event key": fulfillment_key(1, "CANCELLED"),
+            "Shopify fulfillment ID": "1",
+            "Delivery Note": str(note["name"]),
+            "Sales Order": "SO-0001",
+            "Warehouse": WAREHOUSE,
+        },
+    )
+    assert_identifiers_not_fingerprinted(problem)
 
     order["status"] = "To Deliver and Bill"
     result = world.run(AFTER + 60 * MINUTE)
@@ -2114,6 +2242,16 @@ def test_a_delivery_note_submit_refused_for_another_reason_is_emailed_at_once(
     )
     assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
     assert count_unsent_emails(world.store, ORDERS, SETTLED) == 1
+    assert_emailed(
+        problem,
+        {
+            "Event key": fulfillment_key(1),
+            "Shopify fulfillment ID": "1",
+            "Delivery Note": str(draft["name"]),
+            "Sales Order": "SO-0001",
+            "Warehouse": WAREHOUSE,
+        },
+    )
 
 
 def test_a_delivery_note_submit_committed_unanswered_is_delivered_next_pass(

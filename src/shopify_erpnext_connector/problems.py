@@ -132,6 +132,17 @@ ORDER_SUBJECT_KINDS = frozenset(
 )
 
 
+# Kinds whose subject is a Shopify variant GID, so `record` explains it.
+VARIANT_SUBJECT_KINDS = frozenset(
+    {
+        ProblemKind.UNBOUND_SKU,
+        ProblemKind.AMBIGUOUS_SKU,
+        ProblemKind.CHANGED_SKU,
+        ProblemKind.OVERSELL,
+    }
+)
+
+
 def show_command(kind: ProblemKind, subject: str, environment: Environment) -> str:
     """The CLI command showing the problem, asking this environment's connector:
     the order's record for a problem of an order, else the problem itself.
@@ -143,6 +154,11 @@ def show_command(kind: ProblemKind, subject: str, environment: Environment) -> s
         return order_command("order", subject, environment)
     key = shlex.quote(problem_key(kind, subject))
     return f"{CLI_NAME} --env {environment} problems show {key}"
+
+
+def record_command(variant_id: str, environment: Environment) -> str:
+    """The CLI command showing a variant's record in this environment."""
+    return f"{CLI_NAME} --env {environment} record {shlex.quote(variant_id)}"
 
 
 def order_command(

@@ -736,6 +736,7 @@ def test_insert_that_did_not_store_the_key_raises_without_submitting(
         )
 
     assert "connector_key" in str(excinfo.value)
+    assert (excinfo.value.doctype, excinfo.value.names) == ("Sales Order", ("SO-0001",))
     assert [r.method for r in recorder.requests] == ["GET", "POST"]
 
 

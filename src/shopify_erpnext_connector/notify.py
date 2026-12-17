@@ -12,6 +12,10 @@ Communication before answering, so a retry may duplicate the email; that is
 accepted. Attempts are bounded per problem version and spaced apart, so a
 broken mail account does not repeat the email every pass. A stock shortfall
 is not emailed until its delay is over (`email_waits`).
+
+An email is read by someone who may not know the connector, such as a support
+service, so it says what the connector is and states how the problem resolves
+as facts about ERPNext, Shopify and the connector, never as manual steps.
 """
 
 import html
@@ -26,15 +30,23 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextError,
     ErpNextTransportError,
 )
+from shopify_erpnext_connector.intake import (
+    FULFILLMENT_LIMIT,
+    FULFILLMENT_LINE_LIMIT,
+    TRANSACTION_LIMIT,
+)
 from shopify_erpnext_connector.problems import (
     CLI_NAME,
     EVENT_KEY_DETAIL,
+    ORDER_SUBJECT_KINDS,
+    VARIANT_SUBJECT_KINDS,
     ProblemKind,
     StoredProblem,
     email_waits,
     forget_communication,
     order_command,
     problem_key,
+    record_command,
     record_communication,
     record_delivered,
     record_send_attempt,
@@ -51,6 +63,9 @@ DELIVERED = frozenset({"Sent", "Read"})
 GIVEN_UP = frozenset({"Error", "Expired"})
 MAX_EMAIL_ATTEMPTS = 3
 EMAIL_RETRY_INTERVAL = timedelta(hours=1)
+OPERATIONS_URL = (
+    "https://github.com/hatlabs/shopify-erpnext-connector/blob/main/docs/operations.md"
+)
 
 _log = logging.getLogger(__name__)
 
@@ -61,19 +76,25 @@ _CLOSES_BY_ITSELF = (
 )
 _EVENT_KEY_PLACEHOLDER = "EVENT-KEY"
 _REASON_PLACEHOLDER = "TEXT"
+_FULL_PASS = (
+    "The connector checks on every full pass, hourly or when rerun asks for one"
+)
+_LEFT_AS_IT_IS = "Until it binds, the variant's Shopify quantity is left as it is."
 
 
 @dataclass(frozen=True)
 class KindText:
-    """A kind's email texts. `rerun`, `skip` and `accept` add the order
-    commands that retry the order, skip its halted event and accept its
-    documents as they stand in ERPNext; the problem's subject is then the
-    order ID."""
+    """A kind's email texts. `how_it_resolves` states what in ERPNext or
+    Shopify lets the connector go on, what it then does by itself, the
+    commands it accepts and what would make things worse. `rerun`, `skip` and
+    `accept` add the order commands that retry the order, skip its halted
+    event and accept its documents as they stand in ERPNext; the problem's
+    subject is then the order ID."""
 
     title: str
     subject_label: str
     what_is_wrong: str
-    what_to_do: str
+    how_it_resolves: str
     closing: str = _CLOSES_BY_ITSELF
     rerun: bool = False
     skip: bool = False
@@ -88,9 +109,11 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "The variant's SKU matches no ERPNext Item, so the connector does "
             "not sync its stock and leaves its Shopify quantity as it is."
         ),
-        what_to_do=(
-            "Set the variant's SKU in Shopify to the item code of its ERPNext "
-            "Item, or create the Item."
+        how_it_resolves=(
+            "The variant binds once its SKU in Shopify equals the item code of "
+            "exactly one enabled, non-template stock Item in ERPNext. "
+            f"{_FULL_PASS}, and from then on syncs the variant's stock. "
+            f"{_LEFT_AS_IT_IS}"
         ),
     ),
     ProblemKind.AMBIGUOUS_SKU: KindText(
@@ -102,9 +125,11 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "code only in case or spacing, or the matching Item is a template, "
             "disabled or not a stock item. Its stock is not synced."
         ),
-        what_to_do=(
-            "Give each variant a unique SKU equal to the item code of one "
-            "enabled stock Item."
+        how_it_resolves=(
+            "The variant binds once no other variant has its SKU and the SKU "
+            "equals the item code of exactly one enabled, non-template stock "
+            f"Item. {_FULL_PASS}, and from then on syncs the variant's stock. "
+            f"{_LEFT_AS_IT_IS}"
         ),
     ),
     ProblemKind.CHANGED_SKU: KindText(
@@ -114,9 +139,13 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "The variant's SKU changed since it was bound, so the connector "
             "dropped the binding and stopped syncing its stock."
         ),
-        what_to_do=(
-            "Restore the old SKU, or confirm that the new SKU is the item code "
-            "of the right ERPNext Item."
+        how_it_resolves=(
+            "The binding returns once the variant's SKU equals the bound "
+            "Item's code again. A new SKU binds once bindings "
+            "accept-sku-change accepts it and it equals the item code of "
+            "exactly one enabled, non-template stock Item. The connector "
+            "checks on every full pass, hourly or when rerun or bindings "
+            f"accept-sku-change asks for one. {_LEFT_AS_IT_IS}"
         ),
     ),
     ProblemKind.UNMIRRORED_ORDER: KindText(
@@ -125,16 +154,18 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_is_wrong=(
             "Lines of this order have no matching ERPNext Sales Order lines "
             "after the grace period. Their units stay subtracted from the "
-            "stock pushed to Shopify until this is fixed."
+            "stock pushed to Shopify until they match."
         ),
-        what_to_do=(
-            "If the order was created after the order cutover, the connector "
-            "makes its Sales Order but has not taken the order in yet: check "
-            "the connector's status for order mode off or order intake stopped. "
-            "If it was created before, or orders are not configured, check "
-            "that it has a submitted Sales Order, not Closed or On Hold, with "
-            "the order's ID in shopify_order_id and lines for the bound Items "
-            "in the connector's warehouse; create or correct it."
+        how_it_resolves=(
+            "The problem closes once each listed line is matched by a line of "
+            "a submitted Sales Order, not Closed or On Hold, with the order's "
+            "ID in shopify_order_id, for the bound Item, in the connector's "
+            "warehouse. For an order created after the order cutover, the "
+            "connector makes that Sales Order itself while order mode is on "
+            "and order intake is running. status shows the order mode, and "
+            "an open order_access problem means order intake has stopped. For "
+            "an order created before the cutover, or when orders are not "
+            "configured, the connector makes no Sales Order."
         ),
     ),
     ProblemKind.OVERSELL: KindText(
@@ -143,9 +174,15 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_is_wrong=(
             "Open orders need more units than are in stock or planned in production."
         ),
-        what_to_do=(
-            "Build or receive the missing units, or tell the affected "
-            "customers about the delay."
+        how_it_resolves=(
+            "The problem closes once stock and planned production cover the "
+            "open orders: when stock of the Item is booked in the connector's "
+            "warehouse, a Work Order for it is planned, or open orders are "
+            "fulfilled or cancelled. The connector recomputes the Item when "
+            "its Bin in the connector's warehouse changes in ERPNext, and on "
+            "every full pass, hourly or when rerun asks for one. The connector "
+            "does not contact customers; the Newest "
+            "Shopify orders detail lists orders waiting for the missing units."
         ),
     ),
     ProblemKind.STALE_PUSH: KindText(
@@ -158,9 +195,13 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "as of when it was sent and the problem stays open until every "
             "variant is pushed."
         ),
-        what_to_do=(
-            "Check whether Shopify and ERPNext are reachable and what the "
-            "connector's log and the variants' push history show."
+        how_it_resolves=(
+            "The connector retries a failed push after a wait that doubles "
+            "with each consecutive failure, up to 15 minutes, and closes the "
+            "problem once every variant is pushed. A push needs Shopify and ERPNext "
+            "reachable and the connector's Shopify token accepted with the "
+            "write_inventory scope. The connector's log names the failing "
+            "request, and record shows a variant's push history."
         ),
     ),
     ProblemKind.ORDER_ACCESS: KindText(
@@ -170,10 +211,12 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "Shopify returned orders without their customer fields, so the "
             "connector stopped reading orders. Inventory sync continues."
         ),
-        what_to_do=(
-            "Check the app's access scopes and its approval for protected "
-            "customer data (name, email, address) in the Shopify Partner "
-            "Dashboard."
+        how_it_resolves=(
+            "Order intake resumes by itself once Shopify returns orders with "
+            "their customer fields, which needs the app's read_orders and "
+            "read_customers access scopes and its access to protected customer "
+            "data (name, email and address). The connector tries again on "
+            "every poll and books no orders until then."
         ),
     ),
     ProblemKind.ERPNEXT_FIRST_ORDER: KindText(
@@ -186,9 +229,13 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "more than one such tag or has lost its tag. An order that lost "
             "its tag stays ERPNext-first: the connector will not book it."
         ),
-        what_to_do=(
-            "Correct the tag to name this order's Sales Order, or set the "
-            "Sales Order's Shopify order ID."
+        how_it_resolves=(
+            "The problem closes once the order carries exactly one "
+            "ERPNext-first tag and the Sales Order it names exists in ERPNext "
+            "with no other Shopify order's ID in shopify_order_id. The "
+            "connector checks again whenever the order changes in Shopify and "
+            "on every poll while the problem is open. It books nothing for an "
+            "ERPNext-first order either way."
         ),
     ),
     ProblemKind.ORDER_UNREADABLE: KindText(
@@ -196,13 +243,18 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         subject_label="Shopify order",
         what_is_wrong=(
             "The connector could not read this order whole, so it recorded "
-            "nothing for it and went on with later orders. It reads the order "
-            "again on every poll and closes this problem once a read succeeds."
+            "nothing for it and went on with later orders. Nothing of the "
+            "order is booked in ERPNext while it stays unreadable."
         ),
-        what_to_do=(
-            "Handle the order in ERPNext by hand. If the reason is a response "
-            "the connector did not expect, report it to the connector's "
-            "maintainers."
+        how_it_resolves=(
+            "The connector reads the order again on every poll and closes this "
+            "problem once a read succeeds; it then books the order as usual. "
+            "The reason says what stopped the read. An order with more than "
+            f"{TRANSACTION_LIMIT} transactions, {FULFILLMENT_LIMIT} fulfillments "
+            f"or {FULFILLMENT_LINE_LIMIT} lines in one fulfillment exceeds the "
+            "connector's limits and stays unreadable until they change. A "
+            "response in an unexpected shape is one the connector does not "
+            "support, a defect for its maintainers."
         ),
     ),
     ProblemKind.ORDER_EVENT_FAILED: KindText(
@@ -210,18 +262,20 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         subject_label="Shopify order",
         what_is_wrong=(
             "The connector could not book the listed event of this order in "
-            "ERPNext, so the order's later payments wait. It tries again at "
-            "growing intervals and closes this problem once the event is "
-            "booked."
+            "ERPNext, so the order's later payments wait."
         ),
-        what_to_do=(
-            "Fix what the reason names: bind the SKU to a sales Item, or "
-            "correct the draft or master data in ERPNext. The connector books "
-            "the order itself once the cause is gone. Do not book it by hand "
-            "while this problem is open: the connector would book it twice. "
-            "The connector's record of the order shows what it wrote so far. "
-            "Once the cause is fixed, the re-run command below retries the "
-            "order at once instead of at its next retry."
+        how_it_resolves=(
+            "The connector retries the event at growing intervals, up to "
+            "every 15 minutes, and books it once the cause the reason names "
+            "is gone: for example the SKU bound to an enabled sales Item, the "
+            "payment gateway given an account in the connector's "
+            "configuration, or the draft or master data ERPNext refused "
+            "corrected in ERPNext. It then books the order's later payments "
+            "and closes this problem. order-rerun retries at once instead of "
+            "at the next interval. The order's record lists what the "
+            "connector wrote so far. A document booked for this event outside "
+            "the connector while this problem is open is booked again by the "
+            "connector, so the order would be booked twice."
         ),
         rerun=True,
     ),
@@ -233,23 +287,21 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "ERPNext and will not retry it by itself, since a retry could write a "
             "second document. None of the order's later events is booked."
         ),
-        what_to_do=(
-            "Compare the order's documents in ERPNext with the connector's "
-            "record of the order, which shows what it wrote so far. If the "
-            "cause can be fixed in ERPNext, fix it and run the re-run command "
-            "below: the connector books the event from where it stopped. "
-            "Otherwise finish booking the event by hand in ERPNext, then run "
-            "the skip command below for the halted event, giving the reason; "
-            "the connector then books the order's later events. If the halted "
-            "event is the order's placement, the skip command skips the "
-            "order's other events too, now and later: book its payments and "
-            "deliveries by hand as well. After "
-            "booking the event by hand, use the skip command, never the "
-            "re-run command."
+        how_it_resolves=(
+            "order-rerun clears the halt and books the event from where it "
+            "stopped; it writes no second document once the condition the "
+            "reason names no longer holds in ERPNext. While a document written "
+            "for this event exists in ERPNext without the connector's key, "
+            "order-rerun writes a second one. order-skip, given the event key "
+            "and a reason, marks the event handled outside the connector, and "
+            "the connector then books the order's later events. Skipping the "
+            "order's placement skips all its events, now and later, so the "
+            "connector books none of them. The order's record lists what the "
+            "connector wrote so far."
         ),
         closing=(
-            "The problem closes once the re-run command books the event or the "
-            "skip command marks it skipped; no email is sent when it closes."
+            "The problem closes once order-rerun books the event or order-skip "
+            "marks it skipped; no email is sent when it closes."
         ),
         rerun=True,
         skip=True,
@@ -262,21 +314,18 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "fulfillment of this order, or could not cancel its Delivery Note "
             "after the fulfillment was cancelled in Shopify, so the order's "
             "later fulfillments wait. Its payments are still booked, possibly "
-            "only at the order's next retry. It tries again at growing "
-            "intervals and closes this problem once the Delivery Note is "
-            "submitted, or cancelled."
+            "only at the order's next retry."
         ),
-        what_to_do=(
-            "Fix what the reason names, or submit the Delivery Note by hand "
-            "with the fulfillment's ID in its Shopify fulfillment ID field: "
-            "the connector then makes none. If ERPNext refused to cancel the "
-            "Delivery Note of a cancelled fulfillment, reopen its Sales Order "
-            "if it is Closed or resume it if it is On Hold, since ERPNext "
-            "cancels no Delivery Note against a Sales Order in either status, "
-            "or cancel the Delivery Note by hand. Never leave "
-            "two live Delivery Notes for one fulfillment. Once the cause is "
-            "fixed, the re-run command below retries the order at once "
-            "instead of at its next retry."
+        how_it_resolves=(
+            "The connector retries at growing intervals and closes this "
+            "problem once the fulfillment's Delivery Note is submitted or, for "
+            "a cancelled fulfillment, cancelled. A Delivery Note is made once "
+            "the cause the reason names is gone. A Delivery Note is cancelled "
+            "once its Sales Order is neither Closed nor On Hold: ERPNext "
+            "cancels no Delivery Note against a Sales Order in either status. "
+            "Two live Delivery Notes carrying one fulfillment's ID deliver its "
+            "goods twice. order-rerun retries at once instead of at the next "
+            "interval."
         ),
         rerun=True,
     ),
@@ -286,17 +335,18 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         what_is_wrong=(
             "ERPNext refused the Delivery Note of a Shopify fulfillment of "
             "this order: the warehouse has too little stock booked for it. "
-            "The connector keeps its draft, tries again at growing intervals "
-            "and closes this problem once the Delivery Note is submitted. The "
-            "order's later fulfillments wait. Its payments are still booked, "
-            "possibly only at the order's next retry."
+            "The order's later fulfillments wait. Its payments are still "
+            "booked, possibly only at the order's next retry."
         ),
-        what_to_do=(
-            "Book the missing stock in ERPNext, such as a finished build. If "
-            "the goods were shipped from elsewhere, submit a Delivery Note "
-            "carrying the fulfillment's ID by hand; the connector then deletes "
-            "its draft."
+        how_it_resolves=(
+            "The connector keeps its draft Delivery Note and retries at "
+            "growing intervals. It submits the draft and closes this problem "
+            "once the warehouse holds enough stock of the draft's Items, such "
+            "as when a finished build is booked; the order's later "
+            "fulfillments follow. order-rerun retries at once instead of at "
+            "the next interval."
         ),
+        rerun=True,
     ),
     ProblemKind.ORDER_DIVERGED: KindText(
         title="Shopify order's ERPNext documents changed",
@@ -306,25 +356,23 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "order are missing, cancelled or not submitted in ERPNext, or that "
             "their totals no longer equal those the connector booked from "
             "Shopify or, after an operator accepted the order's documents, "
-            "those accepted. The listed documents say what differs. The "
-            "connector does not book an event again once it is booked."
+            "those accepted. The listed documents say what differs."
         ),
-        what_to_do=(
-            "Compare the listed documents with the Shopify order and the "
-            "connector's record of the order, and restore what was changed "
-            "by mistake. Correct an invoice with a credit note and a new "
-            "invoice rather than by cancelling it: that leaves the booked "
-            "documents as they were. If a booked document was changed on "
-            "purpose, accept the documents as they now stand with the "
-            "order-accept command below: "
-            "reconciliation then compares with them, and later payments and "
-            "deliveries are booked against the accepted Sales Order and Sales "
-            "Invoice."
+        how_it_resolves=(
+            "Reconciliation compares the order's documents again every hour "
+            "and closes this problem once each listed document is submitted "
+            "with the totals booked, or those accepted. order-accept accepts "
+            "the order's documents as they now stand: reconciliation then "
+            "compares with them, and later payments and deliveries are booked "
+            "against the accepted Sales Order and Sales Invoice. The connector "
+            "books no event a second time, so a document cancelled or deleted "
+            "in ERPNext stays missing. A credit note and a new invoice correct "
+            "an invoice without changing the booked documents."
         ),
         closing=(
             "The problem closes by itself once the connector's check passes, "
-            "or when the accept command accepts the documents; no email is "
-            "sent when it closes."
+            "or when order-accept accepts the documents; no email is sent "
+            "when it closes."
         ),
         accept=True,
     ),
@@ -336,10 +384,14 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "Shopify order is not one the connector booked, or no longer "
             "exists in Shopify. Its undelivered lines still reserve stock."
         ),
-        what_to_do=(
-            "Check the Sales Order against Shopify. If its order is gone, "
-            "close the Sales Order in ERPNext and settle its invoice and "
-            "payments by hand."
+        how_it_resolves=(
+            "The problem closes once the Sales Order is no longer open in "
+            "ERPNext (Completed, Closed or cancelled), or once its "
+            "shopify_order_id names an order the connector booked that still "
+            "exists in Shopify. Reconciliation checks it every hour. The "
+            "connector does not close or cancel the Sales Order and does not "
+            "change its invoice or payments; while it stays open, its "
+            "undelivered lines reserve stock."
         ),
     ),
     ProblemKind.ORDER_VAT_ID: KindText(
@@ -350,11 +402,16 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "VAT ID, or one that fails validation, to justify the reverse "
             "charge. The connector booked it as Shopify charged it."
         ),
-        what_to_do=(
-            "Check the buyer's VAT ID. If VAT should have been charged, "
-            "correct it in ERPNext with a credit note and a new invoice, "
-            "without cancelling the connector's invoice. This notice closes "
-            "once it has been emailed."
+        how_it_resolves=(
+            "The connector does nothing more about the order's VAT: its "
+            "invoice stays as Shopify charged it. A credit note and a new "
+            "invoice correct VAT due on the order without changing the booked "
+            "documents; cancelling the connector's invoice makes "
+            "reconciliation report the order as diverged."
+        ),
+        closing=(
+            "This notice closes once it has been emailed; no email is sent "
+            "when it closes."
         ),
     ),
 }
@@ -397,6 +454,8 @@ def render_body(problem: StoredProblem, environment: Environment) -> str:
         for label, value in rows
     )
     commands = [("Details", show_command(problem.kind, problem.subject, environment))]
+    if problem.kind in VARIANT_SUBJECT_KINDS:
+        commands.append(("Record", record_command(problem.subject, environment)))
     if text.rerun:
         rerun = order_command("order-rerun", problem.subject, environment)
         commands.append(("Re-run", rerun))
@@ -419,14 +478,35 @@ def render_body(problem: StoredProblem, environment: Environment) -> str:
         for label, command in commands
     )
     return (
-        f"<p>{CLI_NAME} ({environment}) found a problem: "
-        f"<strong>{text.title}</strong>.</p>\n"
+        f"<p>{CLI_NAME} found a problem in its {environment} environment: "
+        f"<strong>{text.title}</strong>. The connector books Shopify orders "
+        "in ERPNext and keeps Shopify's stock in line with ERPNext.</p>\n"
         f"<table>\n{table}\n</table>\n"
         f"<p><strong>What is wrong:</strong> {text.what_is_wrong}</p>\n"
-        f"<p><strong>What to do:</strong> {text.what_to_do}</p>\n"
+        f"<p><strong>How it resolves:</strong> {text.how_it_resolves}</p>\n"
         f"{lines}"
-        f"<p>{text.closing}</p>"
+        f"<p>{text.closing}</p>\n"
+        f"<p>{_commands_shown(problem.kind)} Every problem kind is described at "
+        f'<a href="{OPERATIONS_URL}">{OPERATIONS_URL}</a>.</p>'
     )
+
+
+def _commands_shown(kind: ProblemKind) -> str:
+    if kind in ORDER_SUBJECT_KINDS:
+        return (
+            "The Details command prints the connector's full record of this "
+            "Shopify order."
+        )
+    shown = (
+        "The Details command shows this problem, open or resolved, with its "
+        "email state."
+    )
+    if kind in VARIANT_SUBJECT_KINDS:
+        shown += (
+            " The Record command shows the variant's sellable stock explanation "
+            "and push history."
+        )
+    return shown
 
 
 def _advance(

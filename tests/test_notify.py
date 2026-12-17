@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import replace
@@ -22,10 +23,13 @@ from shopify_erpnext_connector.notify import (
     KIND_TEXTS,
     MAKE_METHOD,
     MAX_EMAIL_ATTEMPTS,
+    OPERATIONS_URL,
     render_body,
     send_pending,
 )
 from shopify_erpnext_connector.problems import (
+    ORDER_SUBJECT_KINDS,
+    VARIANT_SUBJECT_KINDS,
     Problem,
     ProblemKind,
     StoredProblem,
@@ -472,7 +476,8 @@ def test_email_names_what_is_wrong_and_the_action(
 
     content = str(erpnext.make_calls[0]["content"])
     assert "What is wrong" in content
-    assert "What to do" in content
+    assert "How it resolves" in content
+    assert "What to do" not in content
 
 
 def test_outcome_for_an_outdated_version_does_not_clear_the_update(
@@ -518,19 +523,155 @@ def test_every_problem_kind_has_email_texts() -> None:
     assert set(KIND_TEXTS) == set(ProblemKind)
 
 
-def test_order_failed_email_warns_that_booking_by_hand_books_twice() -> None:
-    text = KIND_TEXTS[ProblemKind.ORDER_EVENT_FAILED]
+# Phrases and sentence openings that would ask the reader to do work by hand.
+MANUAL_PHRASES = (
+    "by hand",
+    "manually",
+    "hand-made",
+    "you ",
+    "your ",
+    "please",
+    "make sure",
+    "should",
+)
+IMPERATIVES = (
+    "Book",
+    "Build",
+    "Cancel",
+    "Check",
+    "Close",
+    "Compare",
+    "Confirm",
+    "Correct",
+    "Create",
+    "Finish",
+    "Fix",
+    "Give",
+    "Handle",
+    "Reopen",
+    "Report",
+    "Restore",
+    "Resume",
+    "Run",
+    "Set",
+    "Settle",
+    "Submit",
+    "Tell",
+    "Use",
+)
 
-    assert "book the order by hand" not in text.what_to_do
-    assert "twice" in text.what_to_do
+
+def kind_texts(kind: ProblemKind) -> list[str]:
+    text = KIND_TEXTS[kind]
+    return [text.what_is_wrong, text.how_it_resolves, text.closing]
+
+
+@pytest.mark.parametrize("kind", list(ProblemKind))
+def test_no_email_text_asks_for_manual_work(kind: ProblemKind) -> None:
+    for text in kind_texts(kind):
+        for phrase in MANUAL_PHRASES:
+            assert phrase not in text.lower(), (kind, phrase)
+        sentences = re.split(r"(?<=[.:;])\s+", text)
+        for sentence in sentences:
+            assert sentence.split(" ", 1)[0] not in IMPERATIVES, (kind, sentence)
+
+
+@pytest.mark.parametrize("kind", list(ProblemKind))
+def test_every_email_gives_context_how_it_resolves_and_its_commands(
+    kind: ProblemKind,
+) -> None:
+    text = KIND_TEXTS[kind]
+    problem = stored(kind, "1001", {})
+
+    body = render_body(problem, Environment.STAGING)
+
+    assert "in its staging environment" in body
+    assert "books Shopify orders in ERPNext" in body
+    assert "keeps Shopify's stock in line with ERPNext" in body
+    assert f'<a href="{OPERATIONS_URL}">' in body
+    assert f"<strong>How it resolves:</strong> {text.how_it_resolves}" in body
+    assert "What to do" not in body
+    rerun = "<p>Re-run: <code>shopify-erpnext-connector --env staging order-rerun 1001"
+    assert (rerun in body) == text.rerun
+    assert ("<p>Skip the halted event: <code>" in body) == text.skip
+    assert ("<p>Accept a deliberate correction: <code>" in body) == text.accept
+    for command in ("order-rerun", "order-skip", "order-accept"):
+        if command in body:
+            assert command in text.how_it_resolves
+
+
+ORDER_DETAILS = "The Details command prints the connector's full record of this "
+PROBLEM_DETAILS = (
+    "The Details command shows this problem, open or resolved, with its email state."
+)
+RECORD_SHOWN = "The Record command shows the variant's sellable stock explanation"
+
+
+@pytest.mark.parametrize("kind", sorted(ORDER_SUBJECT_KINDS))
+def test_an_order_email_says_details_prints_the_order_record(
+    kind: ProblemKind,
+) -> None:
+    body = render_body(stored(kind, "1001", {}), Environment.PRODUCTION)
+
+    assert f"<code>{CLI} order 1001</code>" in body
+    assert f"{ORDER_DETAILS}Shopify order." in body
+    assert PROBLEM_DETAILS not in body
+    assert "<p>Record: " not in body
+
+
+@pytest.mark.parametrize("kind", sorted(VARIANT_SUBJECT_KINDS))
+def test_a_variant_email_names_the_problem_and_the_variant_record(
+    kind: ProblemKind,
+) -> None:
+    body = render_body(stored(kind, VARIANT, {}), Environment.PRODUCTION)
+
+    assert f"<code>{CLI} problems show {kind}:{VARIANT}</code>" in body
+    assert f"<p>Record: <code>{CLI} record {VARIANT}</code></p>" in body
+    assert PROBLEM_DETAILS in body
+    assert RECORD_SHOWN in body
+    assert ORDER_DETAILS not in body
+
+
+@pytest.mark.parametrize(
+    "kind",
+    sorted(set(ProblemKind) - ORDER_SUBJECT_KINDS - VARIANT_SUBJECT_KINDS),
+)
+def test_other_emails_say_details_shows_the_problem(kind: ProblemKind) -> None:
+    body = render_body(stored(kind, "SUBJECT-1", {}), Environment.PRODUCTION)
+
+    assert f"<code>{CLI} problems show {kind}:SUBJECT-1</code>" in body
+    assert PROBLEM_DETAILS in body
+    assert ORDER_DETAILS not in body
+    assert "<p>Record: " not in body
+    assert RECORD_SHOWN not in body
+
+
+def test_order_failed_email_says_booking_outside_the_connector_books_twice() -> None:
+    text = KIND_TEXTS[ProblemKind.ORDER_EVENT_FAILED].how_it_resolves
+
+    assert "booked twice" in text
 
 
 def test_unmirrored_order_email_names_what_the_match_needs() -> None:
-    text = KIND_TEXTS[ProblemKind.UNMIRRORED_ORDER].what_to_do
+    text = KIND_TEXTS[ProblemKind.UNMIRRORED_ORDER].how_it_resolves
 
     assert "ecommerce-integrations" not in text
     for needed in ("submitted", "shopify_order_id", "warehouse"):
         assert needed in text
+    assert "shows both" not in text
+    assert "status shows the order mode" in text
+    assert "open order_access problem means order intake has stopped" in text
+
+
+def test_inventory_emails_state_when_the_connector_checks_again() -> None:
+    oversell = KIND_TEXTS[ProblemKind.OVERSELL].how_it_resolves
+    stale = KIND_TEXTS[ProblemKind.STALE_PUSH].how_it_resolves
+
+    assert "every pass" not in oversell
+    assert "Bin in the connector's warehouse changes" in oversell
+    assert "every full pass, hourly" in oversell
+    assert "every pass" not in stale
+    assert "doubles with each consecutive failure, up to 15 minutes" in stale
 
 
 @pytest.mark.parametrize(
@@ -546,24 +687,42 @@ def test_delivery_emails_say_payments_may_wait_for_the_next_retry(
     assert "next retry" in text.what_is_wrong
 
 
-def test_halted_order_email_asks_to_finish_it_by_hand() -> None:
+def test_halted_order_email_names_rerun_and_skip_and_never_a_retry() -> None:
     text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
 
     assert "will not retry" in text.what_is_wrong
-    assert "by hand" in text.what_to_do
-    assert "twice" not in text.what_to_do
-    assert "books the order itself" not in text.what_to_do
+    assert "order-rerun" in text.how_it_resolves
+    assert "order-skip" in text.how_it_resolves
+    assert "second" in text.how_it_resolves
 
 
 def test_halted_order_email_says_skipping_the_placement_skips_the_rest() -> None:
-    text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
+    text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED].how_it_resolves
 
     assert (
-        "If the halted event is the order's placement, the skip command skips"
-        " the order's other events too, now and later: book its payments and"
-        " deliveries by hand as well."
-    ) in text.what_to_do
-    assert "goes on with the order's later events" not in text.what_to_do
+        "Skipping the order's placement skips all its events, now and later,"
+        " so the connector books none of them."
+    ) in text
+
+
+def test_delivery_email_says_two_delivery_notes_deliver_twice() -> None:
+    text = KIND_TEXTS[ProblemKind.ORDER_DELIVERY_FAILED].how_it_resolves
+
+    assert "neither Closed nor On Hold" in text
+    assert "deliver its goods twice" in text
+
+
+DOCS_ROW = re.compile(r"^\| `(\w+)` \|.*\| ([^|]+) \|$", re.MULTILINE)
+
+
+def test_operations_page_says_how_each_kind_resolves_as_its_email_does() -> None:
+    page = Path(__file__).parent.parent / "docs" / "operations.md"
+    rows = {
+        kind: cell.replace("`", "") for kind, cell in DOCS_ROW.findall(page.read_text())
+    }
+
+    for kind, text in KIND_TEXTS.items():
+        assert rows.get(kind.value) == text.how_it_resolves, kind
 
 
 def stored(kind: ProblemKind, subject: str, details: dict[str, str]) -> StoredProblem:
@@ -598,9 +757,10 @@ def test_halted_order_email_names_rerun_and_skip_for_the_halted_event() -> None:
     assert f"<code>{CLI} order-rerun 1001</code>" in body
     assert f"<code>{CLI} order-skip 1001 {EVENT_KEY} --reason TEXT</code>" in body
     assert "closes by itself" not in body
-    footer = body.rpartition("<p>")[2]
-    assert "re-run command" in footer
-    assert "skip command" in footer
+    closing = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED].closing
+    assert f"<p>{closing}</p>" in body
+    assert "order-rerun books the event" in closing
+    assert "order-skip marks it skipped" in closing
 
 
 def test_halted_order_email_without_the_event_key_names_a_placeholder() -> None:
@@ -611,16 +771,13 @@ def test_halted_order_email_without_the_event_key_names_a_placeholder() -> None:
     assert f"{CLI} order-skip 1001 EVENT-KEY --reason TEXT" in body
 
 
-def test_halted_order_email_says_rerun_or_skip_instead_of_closing_alone() -> None:
-    text = KIND_TEXTS[ProblemKind.ORDER_EVENT_HALTED]
-
-    assert "re-run" in text.what_to_do
-    assert "skip" in text.what_to_do
-    assert "does not book this order again" not in text.what_to_do
-
-
 @pytest.mark.parametrize(
-    "kind", [ProblemKind.ORDER_EVENT_FAILED, ProblemKind.ORDER_DELIVERY_FAILED]
+    "kind",
+    [
+        ProblemKind.ORDER_EVENT_FAILED,
+        ProblemKind.ORDER_DELIVERY_FAILED,
+        ProblemKind.ORDER_STOCK_SHORTFALL,
+    ],
 )
 def test_failed_order_email_names_the_rerun_command(kind: ProblemKind) -> None:
     problem = stored(kind, "1001", {"Order": "#1001"})
@@ -668,10 +825,9 @@ def test_diverged_order_email_names_the_accept_command_for_a_correction() -> Non
     body = render_body(problem, Environment.PRODUCTION)
 
     assert f"<code>{CLI} order-accept 1001</code>" in body
-    assert "order-accept" in text.what_to_do
-    assert "cannot tell it apart" not in text.what_to_do
+    assert "order-accept" in text.how_it_resolves
     assert "those accepted" in text.what_is_wrong
-    assert "accept command" in text.closing
+    assert "order-accept accepts the documents" in text.closing
 
 
 def test_other_order_emails_name_no_accept_command() -> None:
