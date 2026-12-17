@@ -351,50 +351,6 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "once it has been emailed."
         ),
     ),
-    ProblemKind.ORDER_FULFILLMENT_CANCELLED: KindText(
-        title="Shopify fulfillment cancelled after its Delivery Note",
-        subject_label="Shopify event",
-        what_is_wrong=(
-            "A fulfillment of this order was cancelled in Shopify after its "
-            "Delivery Note was submitted in ERPNext. The connector does not "
-            "cancel Delivery Notes."
-        ),
-        what_to_do=(
-            "Check whether the goods left the warehouse. If they did not, "
-            "cancel the listed Delivery Note in ERPNext by hand. If they did "
-            "and a new Shopify fulfillment replaces this one, cancel the "
-            "listed Delivery Note too: the connector then makes the new "
-            "fulfillment's Delivery Note. Do not amend it instead: the amended "
-            "copy of a Delivery Note the connector made keeps its key, which "
-            "ERPNext refuses as a duplicate. This notice closes once it has "
-            "been emailed."
-        ),
-    ),
-    ProblemKind.PRE_CUTOVER_ORDER_EVENT: KindText(
-        title="Change to an order placed before the cutover",
-        subject_label="Shopify event",
-        what_is_wrong=(
-            "An order placed before the connector took over orders was "
-            "edited, refunded, cancelled or fulfilled. The connector does not "
-            "change ERPNext for such orders."
-        ),
-        what_to_do=(
-            "Apply the listed changes to the order's ERPNext documents by "
-            "hand. This notice closes once it has been emailed."
-        ),
-    ),
-    ProblemKind.MANUAL_ORDER_EVENT: KindText(
-        title="Order change needs manual handling",
-        subject_label="Shopify event",
-        what_is_wrong=(
-            "The order was edited, refunded or cancelled in Shopify. The "
-            "connector does not yet apply such changes to ERPNext."
-        ),
-        what_to_do=(
-            "Apply the listed changes to the order's ERPNext documents by "
-            "hand. This notice closes once it has been emailed."
-        ),
-    ),
 }
 
 

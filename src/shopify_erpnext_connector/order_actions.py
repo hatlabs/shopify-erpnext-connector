@@ -138,15 +138,11 @@ def order_problems(
     connection: sqlite3.Connection, order_id: str
 ) -> list[StoredProblem]:
     """Every problem, open or resolved, of the order: those whose subject is
-    its ID, its GID (an unreadable order) or one of its events' keys (a
-    notice)."""
-    subjects = [order_id, f"{ORDER_GID_PREFIX}{order_id}"]
-    subjects += [event.key for event in order_events(connection, order_id)]
-    placeholders = ", ".join("?" * len(subjects))
+    its ID or its GID (an unreadable order)."""
     rows = connection.execute(
-        f"SELECT kind, subject FROM problems WHERE subject IN ({placeholders})"
+        "SELECT kind, subject FROM problems WHERE subject IN (?, ?)"
         " ORDER BY opened_at, kind, subject",
-        subjects,
+        (order_id, f"{ORDER_GID_PREFIX}{order_id}"),
     ).fetchall()
     found = (
         get_problem(connection, ProblemKind(kind), subject) for kind, subject in rows

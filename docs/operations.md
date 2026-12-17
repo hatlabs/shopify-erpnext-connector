@@ -9,14 +9,14 @@ This page is for running a live connector: what its problems mean, the operator 
 - **Bound, unbound, ambiguous, held:** a variant is **bound** to the Item whose item code equals its SKU. It is **unbound** if no usable Item has that code, **ambiguous** if the match is not to exactly one enabled, non-template stock Item, and **held** if its SKU changed after it was bound. Only bound variants are pushed; the Shopify quantity of any other is left alone.
 - **Push lag:** how long the oldest value not yet pushed has waited, counted from when its Item was found changed.
 - **Dry-run:** the connector computes and records what it would push but writes nothing to Shopify. Order mode `dry-run` is the same for orders.
-- **Event ledger:** the connector's record of each Shopify order's events: its placement, each payment, fulfillment, later agreement (an edit or a refund) and cancellation. Each event is `pending`, `applied`, `failed`, `skipped` or `manual` (emailed for handling by hand).
+- **Event ledger:** the connector's record of each Shopify order's events: its placement, each payment, fulfillment, later agreement (an edit or a refund) and cancellation. Each event is `pending`, `applied`, `failed`, `skipped` or `manual` (left for handling by hand, raising no problem).
 - **Halt:** an event that failed in a way where a retry could write a second ERPNext document. The connector does not retry it, and none of the order's later events is booked until an operator acts.
 - **Divergence:** a difference reconciliation found between what the connector booked and what ERPNext now holds.
 - **Ownership period** and **cutover:** see [Going live](go-live.md#which-orders-the-connector-books).
 
 ## Problems and notices
 
-Everything that needs a person is a **problem**, keyed by its kind and subject as `kind:subject`, such as `unbound_sku:gid://shopify/ProductVariant/123`. The subject is a Shopify variant GID, a Shopify order ID or GID, an order event's key, a Sales Order name, the location GID or the shop domain, as the tables say.
+Everything that needs a person is a **problem**, except the order edits, refunds and cancellations left for handling by hand: those are only recorded as `manual` in the order's events, which `order <order>` shows. A problem is keyed by its kind and subject as `kind:subject`, such as `unbound_sku:gid://shopify/ProductVariant/123`. The subject is a Shopify variant GID, a Shopify order ID or GID, a Sales Order name, the location GID or the shop domain, as the tables say.
 
 - A problem is emailed when it opens, when it reopens, and when what it reports changes. Figures that move with every order, such as how many units an oversell is short, are shown but do not send a new email.
 - A problem closes by itself once the check that found it no longer does. No email is sent when it closes.
@@ -48,10 +48,7 @@ Everything that needs a person is a **problem**, keyed by its kind and subject a
 
 | Kind | Subject | What it reports |
 |---|---|---|
-| `manual_order_event` | event key | A connector-owned order was edited, refunded or cancelled in Shopify. Apply the change to its ERPNext documents by hand. |
-| `pre_cutover_order_event` | event key | An order placed before the cutover was fulfilled, edited, refunded or cancelled inside an ownership period. Apply the change by hand. |
 | `order_vat_id` | order | A zero-VAT order to an EU country has no VAT ID, or one that fails the format check. It was booked as Shopify charged it. If VAT was due, correct it with a credit note and a new invoice. |
-| `order_fulfillment_cancelled` | event key | A fulfillment was cancelled in Shopify after its Delivery Note was submitted. If the goods did not leave, cancel the Delivery Note; if a new fulfillment replaces it, cancel it too and the connector books the new one. Do not amend it: the copy keeps the key, which ERPNext refuses as a duplicate. |
 
 In order dry-run no notices are emailed and no problem is opened for an event that could not be booked.
 

@@ -60,19 +60,11 @@ class ProblemKind(StrEnum):
     # ledger does not hold or Shopify no longer has; its subject is the
     # Sales Order's name.
     ORPHANED_SALES_ORDER = "orphaned_sales_order"
-    # Notices: opened once for new order events, resolved once emailed.
-    PRE_CUTOVER_ORDER_EVENT = "pre_cutover_order_event"
-    MANUAL_ORDER_EVENT = "manual_order_event"
+    # Notices: opened once, resolved once emailed.
     ORDER_VAT_ID = "order_vat_id"
-    ORDER_FULFILLMENT_CANCELLED = "order_fulfillment_cancelled"
 
 
-NOTICE_KINDS = (
-    ProblemKind.PRE_CUTOVER_ORDER_EVENT,
-    ProblemKind.MANUAL_ORDER_EVENT,
-    ProblemKind.ORDER_VAT_ID,
-    ProblemKind.ORDER_FULFILLMENT_CANCELLED,
-)
+NOTICE_KINDS = (ProblemKind.ORDER_VAT_ID,)
 
 
 @dataclass(frozen=True)

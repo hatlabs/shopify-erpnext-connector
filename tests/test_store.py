@@ -360,6 +360,7 @@ def test_order_events_survive_the_halted_migration_not_halted(
 
 
 STORES_WITH_PAYMENT_NOTICES = 9
+STORES_WITH_ORDER_CHANGE_NOTICES = 10
 
 
 def test_the_payment_notice_migration_deletes_only_payment_notices(
@@ -375,6 +376,31 @@ def test_the_payment_notice_migration_deletes_only_payment_notices(
             "INSERT INTO problems (kind, subject, fingerprint, opened_at,"
             " resolved_at, email_pending) VALUES (?, ?, 'abc',"
             " '2026-11-12T10:00:00.000000Z', '2026-11-12T10:05:00.000000Z', 0)",
+            (kind, subject),
+        )
+
+    migrate(connection, MIGRATIONS)
+
+    rows = connection.execute("SELECT kind, subject FROM problems").fetchall()
+    assert rows == [("order_vat_id", "1001")]
+    connection.close()
+
+
+def test_the_order_change_notice_migration_deletes_only_those_notices(
+    db_path: Path,
+) -> None:
+    connection = sqlite3.connect(db_path, isolation_level=None)
+    migrate(connection, MIGRATIONS[:STORES_WITH_ORDER_CHANGE_NOTICES])
+    for kind, subject in (
+        ("manual_order_event", "gid://shopify/Order/1001#CANCELLED"),
+        ("pre_cutover_order_event", "gid://shopify/RefundAgreement/2"),
+        ("order_fulfillment_cancelled", "gid://shopify/Fulfillment/5#CANCELLED"),
+        ("order_vat_id", "1001"),
+    ):
+        connection.execute(
+            "INSERT INTO problems (kind, subject, fingerprint, opened_at,"
+            " resolved_at, email_pending) VALUES (?, ?, 'abc',"
+            " '2026-11-12T10:00:00.000000Z', NULL, 1)",
             (kind, subject),
         )
 

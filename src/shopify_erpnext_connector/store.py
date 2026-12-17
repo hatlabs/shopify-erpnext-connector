@@ -262,6 +262,15 @@ MIGRATIONS: tuple[str, ...] = (
     -- of the kind would not parse.
     DELETE FROM problems WHERE kind = 'order_payment_failed';
     """,
+    """
+    -- Order edits, refunds, cancellations and cancelled fulfillments raise no
+    -- notice any more, and a stored row of these kinds would not parse.
+    DELETE FROM problems WHERE kind IN (
+        'manual_order_event',
+        'pre_cutover_order_event',
+        'order_fulfillment_cancelled'
+    );
+    """,
 )
 
 # Every table holding rows of one order, keyed by `order_id`.

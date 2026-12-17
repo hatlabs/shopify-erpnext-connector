@@ -398,7 +398,7 @@ def test_cancelling_the_documents_of_an_order_cancelled_in_shopify_raises_nothin
     booked_order(world)
     world.shop.update(1001, AFTER, cancelledAt=shopify_time(AFTER))
     world.run(AFTER + MINUTE)
-    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) != []
+    assert "manual" in world.actions()
     world.erpnext.cancel("Sales Invoice", "SI-0001")
     world.erpnext.cancel("Sales Order", "SO-0001")
 
@@ -418,7 +418,7 @@ def test_cancelling_an_edited_orders_invoice_raises_nothing(world: World) -> Non
         ],
     )
     world.run(AFTER + MINUTE)
-    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) != []
+    assert "manual" in world.actions()
     world.erpnext.cancel("Sales Invoice", "SI-0001")
 
     reconcile(world, AFTER + 2 * MINUTE)
@@ -436,7 +436,7 @@ def test_a_refunded_order_whose_payment_is_cancelled_is_still_flagged(
         transactions=[sale_event(1), transaction(2, "REFUND", "SUCCESS", AFTER)],
     )
     world.run(AFTER + MINUTE)
-    assert world.open_of(ProblemKind.MANUAL_ORDER_EVENT) != []
+    assert "manual" in world.actions()
     world.erpnext.cancel("Payment Entry", "PE-0001")
 
     reconcile(world, AFTER + 2 * MINUTE)
