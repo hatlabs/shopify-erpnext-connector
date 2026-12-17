@@ -1007,6 +1007,12 @@ _SUCCESS = "SUCCESS"
 _FAILED_STATES = ("FAILURE", "ERROR")
 # Errors after which a retry could write a second document.
 _HALTS = (ErpNextKeyNotStoredError, ErpNextKeyCancelledError, ErpNextDuplicateKeyError)
+# Doctypes whose names a halted event's email may show: Customer and Address
+# names are personal.
+_NAMED_ON_HALT = frozenset(
+    {"Sales Order", "Sales Invoice", "Payment Entry", _DELIVERY_NOTE}
+)
+HALTED_ON_CONTEXT = "Halted on"
 # An Address's identity first, then the fields that say where it is.
 _ADDRESS_FIELDS = (
     "name",
@@ -1560,7 +1566,12 @@ class _Booking:
             return _Outcome.FAILED
         except _HALTS as error:
             reason = f"{error}; the connector stopped and will not retry"
-            self._fail(order, event, [reason], halt=True)
+            halted_on = (
+                ", ".join(f"{error.doctype} {name}" for name in error.names)
+                if error.doctype in _NAMED_ON_HALT
+                else ""
+            )
+            self._fail(order, event, [reason], halt=True, halted_on=halted_on)
             return _Outcome.FAILED
         except ErpNextOutcomeUnknownError:
             _log.warning(
@@ -1986,10 +1997,12 @@ class _Booking:
         halt: bool = False,
         short: bool = False,
         detail: FrappeErrorDetail | None = None,
+        halted_on: str = "",
     ) -> None:
         """Fail the event. A halt replaces every failure the order had, which
         said the connector would retry; another failure replaces its stream's
-        failure of the other kind."""
+        failure of the other kind. `halted_on` names the documents a halt is
+        about."""
         action = "would block" if self._dry else "failed"
         entry: dict[str, object] = {
             "event": event.key,
@@ -2017,12 +2030,15 @@ class _Booking:
                         message,
                     ),
                 )
+            identifiers = self._identifiers(order, event)
+            if halted_on:
+                identifiers[HALTED_ON_CONTEXT] = halted_on
             problem = _problem(
                 order,
                 event,
                 reasons,
                 self._documents,
-                self._identifiers(order, event),
+                identifiers,
                 halt=halt,
                 short=short,
             )

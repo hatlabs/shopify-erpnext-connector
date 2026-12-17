@@ -116,8 +116,14 @@ class ErpNextKeyNotStoredError(ErpNextError):
 
     Stop and alert; never retry: no lookup finds the document, so each
     retry inserts another. ERPNext drops a field the API user's role may not
-    write, as when the key field is above permission level 0.
+    write, as when the key field is above permission level 0. `names` holds
+    the stored draft's name when ERPNext gave one.
     """
+
+    def __init__(self, doctype: str, names: Sequence[str]) -> None:
+        super().__init__(f"{doctype} insert did not store {CONNECTOR_KEY_FIELD}")
+        self.doctype = doctype
+        self.names = tuple(names)
 
 
 class ErpNextDuplicateKeyError(ErpNextError):
@@ -128,6 +134,7 @@ class ErpNextDuplicateKeyError(ErpNextError):
 
     def __init__(self, doctype: str, names: Sequence[str]) -> None:
         super().__init__(f"{len(names)} live {doctype} documents share a key")
+        self.doctype = doctype
         self.names = tuple(names)
 
 
@@ -140,6 +147,7 @@ class ErpNextKeyCancelledError(ErpNextError):
 
     def __init__(self, doctype: str, names: Sequence[str]) -> None:
         super().__init__(f"{len(names)} cancelled {doctype} documents hold a key")
+        self.doctype = doctype
         self.names = tuple(names)
 
 
@@ -294,8 +302,9 @@ class ErpNextClient:
         request = self._build("POST", f"/api/resource/{_segment(doctype)}", json=draft)
         doc = self._write_once(request, doctype, key, "insert", _is_any)
         if doc.get(CONNECTOR_KEY_FIELD) != key:
+            name = doc.get("name")
             raise ErpNextKeyNotStoredError(
-                f"{doctype} insert did not store {CONNECTOR_KEY_FIELD}"
+                doctype, [name] if isinstance(name, str) else []
             )
         return doc
 

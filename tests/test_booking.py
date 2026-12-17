@@ -31,6 +31,7 @@ from shopify_erpnext_connector.booking import (
     ADDRESS_TITLE_LENGTH,
     CUSTOMER_NAME_LENGTH,
     FRAPPE_DATA_LENGTH,
+    HALTED_ON_CONTEXT,
     UNANSWERED_ALERT_AFTER,
     BookingBlocked,
     BookingPass,
@@ -40,6 +41,7 @@ from shopify_erpnext_connector.booking import (
     Totals,
     address_body,
     book_orders,
+    document_key,
     plan_placement,
     read_buyer,
     sales_invoice_body,
@@ -48,7 +50,11 @@ from shopify_erpnext_connector.booking import (
     totals_match,
 )
 from shopify_erpnext_connector.config import Config, Environment
-from shopify_erpnext_connector.erpnext import Document, ErpNextClient
+from shopify_erpnext_connector.erpnext import (
+    CONNECTOR_KEY_FIELD,
+    Document,
+    ErpNextClient,
+)
 from shopify_erpnext_connector.intake import (
     EventStatus,
     order_events,
@@ -1058,6 +1064,38 @@ def test_a_halted_problem_names_its_event_without_fingerprinting_it(
     (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
     assert problem.details["Event key"] == "gid://shopify/OrderAgreement/1001"
     assert_identifiers_not_fingerprinted(problem)
+
+
+def test_a_halt_on_a_cancelled_document_names_it_in_the_email(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    key = document_key("gid://shopify/OrderAgreement/1001", "Sales Order")
+    world.erpnext.docs["Sales Order"] = [
+        {"name": "SO-CANCELLED", CONNECTOR_KEY_FIELD: key, "docstatus": 2}
+    ]
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
+    assert_emailed(problem, {HALTED_ON_CONTEXT: "Sales Order SO-CANCELLED"})
+    assert_identifiers_not_fingerprinted(problem)
+
+
+def test_a_halt_on_a_customer_names_no_document(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.drops_key.add("Customer")
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
+    (customer,) = world.erpnext.of("Customer")
+    body = render_body(problem, Environment.PRODUCTION)
+    assert HALTED_ON_CONTEXT not in problem.details
+    assert HALTED_ON_CONTEXT not in body
+    assert str(customer["name"]) not in body
 
 
 # The details an order event's problem is fingerprinted by; the identifiers
