@@ -1140,6 +1140,8 @@ class _Booking:
         # failure. Customer and Address names are personal, so those go by
         # what they are.
         self._documents: list[str] = []
+        # The Delivery Note the current fulfillment event submits or cancels.
+        self._delivery_note: str | None = None
 
     def open_orders(self) -> list[StoredOrder]:
         """Connector-owned orders with events to apply.
@@ -1342,6 +1344,7 @@ class _Booking:
         self._doing = _DELIVERY_NOTE
         draft = self._erpnext.insert_once(_DELIVERY_NOTE, key, body)
         name = _text(draft.get("name"), _DELIVERY_NOTE)
+        self._delivery_note = name
         try:
             self._submit(_DELIVERY_NOTE, key, body, {})
         except ErpNextValidationError as error:
@@ -1403,6 +1406,7 @@ class _Booking:
             name = _text(note.get("name"), _DELIVERY_NOTE)
             if _submitted(note):
                 self._doing = "Delivery Note cancel"
+                self._delivery_note = name
                 self._erpnext.cancel(_DELIVERY_NOTE, name)
                 return _Done("cancelled", detail | {"delivery note": name})
             if note.get("docstatus") == _CANCELLED:
@@ -1474,7 +1478,7 @@ class _Booking:
         )
 
     def _replaced_notes(self, order: StoredOrder) -> list[str]:
-        """What to do about the submitted Delivery Notes of the order's
+        """The reasons naming the submitted Delivery Notes of the order's
         cancelled fulfillments, which may hold the goods a replacement
         fulfillment ships: those made by hand, and the connector's own while
         its cancellation's event is skipped. Cancelling one returns its
@@ -1504,8 +1508,8 @@ class _Booking:
             reasons.append(
                 f"Delivery Note {name} still delivers cancelled fulfillment"
                 f" {note.get('shopify_fulfillment_id')}: if this fulfillment"
-                f" replaces it, cancel {name} and the connector then makes this"
-                " fulfillment's Delivery Note"
+                " replaces it, the connector makes this fulfillment's Delivery"
+                f" Note once {name} is cancelled"
             )
         return reasons
 
@@ -1545,6 +1549,7 @@ class _Booking:
     ) -> _Outcome:
         self._doing = ""
         self._documents = []
+        self._delivery_note = None
         try:
             done = action(order, event)
         except _Shortfall as short:
@@ -1608,7 +1613,9 @@ class _Booking:
         entry: dict[str, object] = {"event": event.key, "reasons": [reason]}
         if self._documents:
             entry["in ERPNext"] = list(self._documents)
-        problem = _problem(order, event, [reason], self._documents)
+        problem = _problem(
+            order, event, [reason], self._documents, self._identifiers(order, event)
+        )
         with transaction(self._connection):
             append_record(
                 self._connection, order.order_id, self._now, "unanswered", entry
@@ -1683,7 +1690,10 @@ class _Booking:
                 "Country": buyer.destination or "",
                 "Reason": placement.vat_notice,
             }
-            notices = (Problem(ProblemKind.ORDER_VAT_ID, order.order_id, details),)
+            documents = {"Sales Order": sales_order, "Sales Invoice": invoice}
+            notices = (
+                Problem(ProblemKind.ORDER_VAT_ID, order.order_id, details, documents),
+            )
         detail |= {"sales order": sales_order, "sales invoice": invoice}
         return _Done("booked", detail, sales_order, invoice, notices)
 
@@ -1940,6 +1950,24 @@ class _Booking:
             raise BookingBlocked(["The order's Shopify data has an unexpected shape"])
         return payload
 
+    def _identifiers(self, order: StoredOrder, event: StoredEvent) -> dict[str, str]:
+        """What names the failed event and the documents it concerns."""
+        identifiers = {EVENT_KEY_DETAIL: event.key}
+        fulfillment = event.stream is Stream.FULFILLMENT
+        if fulfillment:
+            identifiers["Shopify fulfillment ID"] = _fulfillment_id(event)
+        if self._delivery_note is not None:
+            identifiers[_DELIVERY_NOTE] = self._delivery_note
+        booked = stored_order(self._connection, order.order_id)
+        if booked is not None and booked.sales_order is not None:
+            identifiers["Sales Order"] = booked.sales_order
+        invoice = self._sales_invoice(order.order_id)
+        if invoice is not None:
+            identifiers["Sales Invoice"] = invoice
+        if fulfillment:
+            identifiers["Warehouse"] = self._warehouse
+        return identifiers
+
     def _sales_invoice(self, order_id: str) -> str | None:
         row = self._connection.execute(
             "SELECT sales_invoice FROM orders WHERE order_id = ?", (order_id,)
@@ -1990,7 +2018,13 @@ class _Booking:
                     ),
                 )
             problem = _problem(
-                order, event, reasons, self._documents, halt=halt, short=short
+                order,
+                event,
+                reasons,
+                self._documents,
+                self._identifiers(order, event),
+                halt=halt,
+                short=short,
             )
             if not self._dry:
                 record_found(self._connection, [problem], self._now)
@@ -2057,11 +2091,15 @@ def _problem(
     order: StoredOrder,
     event: StoredEvent,
     reasons: Sequence[str],
-    documents: Sequence[str] = (),
+    documents: Sequence[str],
+    identifiers: Mapping[str, str],
     *,
     halt: bool = False,
     short: bool = False,
 ) -> Problem:
+    """The failed event's problem. `identifiers` are shown, for the skip
+    command and the reader, but not fingerprinted: adding one emails no
+    problem again."""
     details = {
         "Order": order.name,
         "Event": event.describe(),
@@ -2070,13 +2108,12 @@ def _problem(
     if documents:
         details["In ERPNext so far"] = ", ".join(documents)
     if halt:
-        # Shown for the skip command, not fingerprinted: adding it emails no
-        # problem again.
-        context = {EVENT_KEY_DETAIL: event.key}
-        return Problem(ProblemKind.ORDER_EVENT_HALTED, order.order_id, details, context)
-    if short:
-        return Problem(ProblemKind.ORDER_STOCK_SHORTFALL, order.order_id, details)
-    return Problem(STREAM_FAILURES[event.stream][0], order.order_id, details)
+        kind = ProblemKind.ORDER_EVENT_HALTED
+    elif short:
+        kind = ProblemKind.ORDER_STOCK_SHORTFALL
+    else:
+        kind = STREAM_FAILURES[event.stream][0]
+    return Problem(kind, order.order_id, details, identifiers)
 
 
 def _worse(first: _Outcome, second: _Outcome) -> _Outcome:
