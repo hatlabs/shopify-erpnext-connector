@@ -45,6 +45,7 @@ _UPDATE_SALES_ORDER_STATUS = (
 )
 # Answers with the site's time zone; open to any user (read from code).
 _GET_TIME_ZONE = "frappe.client.get_time_zone"
+_CANCEL = "frappe.client.cancel"
 
 _log = logging.getLogger(__name__)
 
@@ -394,6 +395,14 @@ class ErpNextClient:
         caller re-reads the order's status before trying again.
         """
         self.call_method(_UPDATE_SALES_ORDER_STATUS, {"status": "Closed", "name": name})
+
+    def cancel(self, doctype: str, name: str) -> None:
+        """Cancel the submitted document; Frappe refuses any other.
+
+        Like any method call, not retried after an unknown outcome; the
+        caller looks the document up again before trying.
+        """
+        self.call_method(_CANCEL, {"doctype": doctype, "name": name})
 
     def insert(self, doctype: str, body: Document) -> Document:
         """Insert a document without a connector key, as ERPNext answered it.

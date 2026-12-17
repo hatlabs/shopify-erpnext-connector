@@ -4,7 +4,7 @@ Documents are kept per doctype. Inserts and submits compute what booking
 reads back, as ERPNext would for the connector's bodies: Sales Order and
 Sales Invoice totals, an invoice's outstanding amount and status, a Sales
 Order's delivered quantities and status after a Delivery Note, and after
-its cancellation. Names are
+its cancellation, by hand or through `frappe.client.cancel`. Names are
 synthetic; customer data comes from the synthetic order fixtures.
 """
 
@@ -39,6 +39,9 @@ _CANCELLED = 2
 _VALIDATION_BODY = {"exc_type": "ValidationError", "_server_messages": "[]"}
 # How Frappe answers a stock ledger that would go negative (read from code).
 _SHORTFALL_BODY = {"exc_type": "NegativeStockError", "_server_messages": "[]"}
+# How Frappe answers a document against a closed Sales Order (observed).
+_CLOSED_BODY = {"exc_type": "InvalidStatusError", "_server_messages": "[]"}
+_CANCEL = "frappe.client.cancel"
 
 
 def fake_erpnext(config: Config, documents: "FakeDocuments") -> ErpNextClient:
@@ -60,6 +63,9 @@ class FakeDocuments:
     `submit_refusals` answers the next submits of a doctype with a plain 417
     ValidationError; `lost_submits` answers them 500 and holds them until
     `commit_late`, as a submit ERPNext commits after the client gave up.
+    A cancel is refused for a document that is not submitted and for a
+    Delivery Note against a Closed Sales Order; `lost_cancels` commits the
+    next cancels of a doctype and answers them 500.
     With `down` every request answers 503. `requests` lists each request's
     method and doctype. `hold`, if set, runs once a request is listed and
     before it is answered, as a slow ERPNext would."""
@@ -83,6 +89,7 @@ class FakeDocuments:
     shortages: set[str] = field(default_factory=set)
     submit_refusals: dict[str, int] = field(default_factory=dict)
     lost_submits: dict[str, int] = field(default_factory=dict)
+    lost_cancels: dict[str, int] = field(default_factory=dict)
     held_submits: list[tuple[str, Document]] = field(default_factory=list)
     set_values: list[Document] = field(default_factory=list)
     writes: list[tuple[str, str]] = field(default_factory=list)
@@ -111,7 +118,7 @@ class FakeDocuments:
     def handles(request: httpx.Request) -> bool:
         path = request.url.path
         if path.startswith("/api/method/"):
-            return path.endswith(("get_time_zone", "set_value"))
+            return path.endswith(("get_time_zone", "set_value", _CANCEL))
         doctype = _doctype(path)
         return doctype in _PREFIXES or doctype in ("Country", "Item")
 
@@ -129,6 +136,8 @@ class FakeDocuments:
             self.set_values.append(body)
             self.doc(body["doctype"], body["name"])[body["fieldname"]] = body["value"]
             return _ok("message", {})
+        if path.endswith(_CANCEL):
+            return self._cancel_method(json.loads(request.content))
         doctype = _doctype(path)
         name = _name(path)
         if request.method == "GET" and name is None:
@@ -237,6 +246,26 @@ class FakeDocuments:
         """Cancel a submitted document by hand, as the operator would."""
         doc = self.doc(doctype, name)
         assert doc["docstatus"] == _SUBMITTED
+        self._cancel(doctype, doc)
+
+    def _cancel_method(self, body: Document) -> httpx.Response:
+        doctype = str(body["doctype"])
+        self.writes.append(("cancel", doctype))
+        doc = self.doc(doctype, body["name"])
+        if doc["docstatus"] != _SUBMITTED:
+            return httpx.Response(417, json=_VALIDATION_BODY)
+        if doctype == "Delivery Note" and any(
+            self.doc("Sales Order", row["against_sales_order"])["status"] == "Closed"
+            for row in _rows(doc)
+        ):
+            return httpx.Response(417, json=_CLOSED_BODY)
+        self._cancel(doctype, doc)
+        if self.lost_cancels.get(doctype):
+            self.lost_cancels[doctype] -= 1
+            return httpx.Response(500, json={})
+        return _ok("message", doc)
+
+    def _cancel(self, doctype: str, doc: Document) -> None:
         doc["docstatus"] = _CANCELLED
         if doctype == "Delivery Note":
             self._deliver(doc, sign=-1)

@@ -18,10 +18,12 @@ Delivery Note refused for too little stock keeps its draft and is retried
 with the order's backoff, as a stock shortfall whose email waits; it holds
 back the order's later fulfillments, never its payments, and never a
 cancellation, which makes no Delivery Note. A fulfillment cancelled after its
-Delivery Note is noted and the Delivery Note left; cancelled while its
-Delivery Note waits for stock, the draft is deleted. A fulfillment beyond
-what is left to deliver names the submitted Delivery Notes of the order's
-cancelled fulfillments, which a replacement fulfillment needs cancelled.
+Delivery Note has the connector's Delivery Note cancelled, which returns its
+quantities to the Sales Order, before the order's other fulfillments are
+booked; one made by hand is left. Cancelled while its Delivery Note waits for
+stock, the draft is deleted. A fulfillment beyond what is left to deliver
+names the submitted Delivery Notes of the order's cancelled fulfillments,
+which a replacement fulfillment needs cancelled.
 
 Building the documents from Shopify's data is kept apart from the I/O
 that looks up and writes them. Every write is keyed (`insert_once`), so a
@@ -65,6 +67,7 @@ from shopify_erpnext_connector.intake import (
     ORDER_REASON,
     Classification,
     EventStatus,
+    RecordEntry,
     Source,
     StoredEvent,
     StoredOrder,
@@ -1230,12 +1233,16 @@ class _Booking:
         self, order: StoredOrder, events: Sequence[StoredEvent], placement: StoredEvent
     ) -> _Outcome:
         """A successful fulfillment cancelled since is withdrawn instead of
-        delivered. A failed event holds back the later ones, except those
-        of cancelled fulfillments: a withdrawal or a note makes no new
+        delivered. The events of cancelled fulfillments come first, each
+        fulfillment's in their order, so that a replacement fulfillment read
+        in the same pass finds the cancelled one's quantities back on the
+        Sales Order. A failed event holds back the later ones, except those
+        of cancelled fulfillments: a withdrawal or a cancel makes no new
         Delivery Note, so it does not depend on the stream's order."""
         if self._dry and any(e.status is EventStatus.FAILED for e in events):
             return _Outcome.WAITING
         cancelled = {e.source_id for e in events if e.state == CANCELLED_STATE}
+        events = sorted(events, key=lambda e: e.source_id not in cancelled)
 
         def deliver(order: StoredOrder, event: StoredEvent) -> _Done:
             return self._deliver(order, event, placement)
@@ -1250,7 +1257,7 @@ class _Booking:
             if event.state == _SUCCESS:
                 action = withdraw if event.source_id in cancelled else deliver
             elif event.state == CANCELLED_STATE:
-                action = self._note_cancelled
+                action = self._cancel_delivery
             else:
                 action = _not_shipped
             outcome = self._apply(order, event, action)
@@ -1367,23 +1374,43 @@ class _Booking:
             "skipped", detail | self._delete_drafts(ours), status=EventStatus.SKIPPED
         )
 
-    def _note_cancelled(self, order: StoredOrder, event: StoredEvent) -> _Done:
-        """A fulfillment cancelled after its Delivery Note is recorded; the
-        Delivery Note is left as it is."""
+    def _cancel_delivery(self, order: StoredOrder, event: StoredEvent) -> _Done:
+        """A fulfillment cancelled after its Delivery Note: the connector's
+        own Delivery Note is cancelled, which returns its quantities to the
+        Sales Order. One made by hand is left as it is."""
         detail: dict[str, object] = {"event": event.key}
         if self._dry:
             if self._status(event.source_id, _SUCCESS) is EventStatus.APPLIED:
-                return _Done("would note", detail)
+                return _Done("would cancel", detail)
             return _Done("skipped", detail, status=EventStatus.SKIPPED)
-        names = [
+        key = document_key(f"{event.source_id}#{_SUCCESS}", _DELIVERY_NOTE)
+        self._doing = _DELIVERY_NOTE
+        # Cancelled ones too: a cancel whose answer was lost shows as one.
+        notes = self._erpnext.get_list(
+            _DELIVERY_NOTE,
+            fields=["name", "docstatus", CONNECTOR_KEY_FIELD],
+            filters=[("shopify_fulfillment_id", "=", _fulfillment_id(event))],
+        )
+        ours = [note for note in notes if note.get(CONNECTOR_KEY_FIELD) == key]
+        left = [
             _text(note.get("name"), _DELIVERY_NOTE)
-            for note in self._delivery_notes(event)
-            if _submitted(note)
+            for note in notes
+            if _submitted(note) and note.get(CONNECTOR_KEY_FIELD) != key
         ]
-        if not names:
-            detail["outcome"] = "no Delivery Note was submitted for it"
-            return _Done("skipped", detail, status=EventStatus.SKIPPED)
-        return _Done("noted", detail | {"delivery notes left": names})
+        if left:
+            detail["delivery notes left"] = left
+        for note in ours:
+            name = _text(note.get("name"), _DELIVERY_NOTE)
+            if _submitted(note):
+                self._doing = "Delivery Note cancel"
+                self._erpnext.cancel(_DELIVERY_NOTE, name)
+                return _Done("cancelled", detail | {"delivery note": name})
+            if note.get("docstatus") == _CANCELLED:
+                return _Done("cancelled", detail | {"delivery note": name})
+        if left:
+            return _Done("noted", detail)
+        detail["outcome"] = "no Delivery Note was submitted for it"
+        return _Done("skipped", detail, status=EventStatus.SKIPPED)
 
     def _fulfilled_lines(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
@@ -1397,7 +1424,8 @@ class _Booking:
         self, order: StoredOrder, placement: StoredEvent
     ) -> dict[str, Decimal]:
         """What dry-run would leave to deliver of each item: the placed
-        quantities less those its earlier fulfillments would deliver."""
+        quantities less those its earlier fulfillments would deliver, those
+        it would cancel given back."""
         left: dict[str, Decimal] = {}
 
         def count(lines: object, sign: int) -> None:
@@ -1405,10 +1433,17 @@ class _Booking:
                 code, qty = line[0], line[1]
                 left[code] = left.get(code, Decimal(0)) + sign * Decimal(qty)
 
+        def source_id(entry: RecordEntry) -> str:
+            return str(entry.detail.get("event")).rpartition("#")[0]
+
+        record = order_record(self._connection, order.order_id)
+        cancelled = {source_id(e) for e in record if e.action == "would cancel"}
         count(self._placed(order, placement).get("lines"), 1)
-        for entry in order_record(self._connection, order.order_id):
+        for entry in record:
             if entry.action == "would deliver":
                 count(entry.detail.get("lines"), -1)
+                if source_id(entry) in cancelled:
+                    count(entry.detail.get("lines"), 1)
         return left
 
     def _placed(
@@ -1441,9 +1476,10 @@ class _Booking:
     def _replaced_notes(self, order: StoredOrder) -> list[str]:
         """What to do about the submitted Delivery Notes of the order's
         cancelled fulfillments, which may hold the goods a replacement
-        fulfillment ships. Cancelling one returns its quantities to the Sales
-        Order; amending it instead would copy its connector key, which the
-        key's unique index refuses."""
+        fulfillment ships: those made by hand, and the connector's own while
+        its cancellation's event is skipped. Cancelling one returns its
+        quantities to the Sales Order; amending it instead would copy its
+        connector key, which the key's unique index refuses."""
         cancelled = sorted(
             {
                 _fulfillment_id(e)

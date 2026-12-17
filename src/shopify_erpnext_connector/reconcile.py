@@ -13,9 +13,10 @@ cover every one, read or not.
 Outside dry-run, which writes no documents, it then checks that every event
 the ledger has as applied still has its documents in ERPNext, submitted, and
 that the placement's Sales Order and Sales Invoice still carry the totals
-booked from Shopify, to the cent. Documents the operator may cancel by hand
-are not checked: those of an order whose cancellation or edit was recorded
-as manual, and the Delivery Note of a fulfillment cancelled in Shopify. And it
+booked from Shopify, to the cent. Documents meant to be cancelled are not
+checked: those of an order whose cancellation or edit was recorded as manual,
+which the operator corrects by hand, and the Delivery Note of a fulfillment
+cancelled in Shopify, which booking cancels if it is the connector's. And it
 lists the open Sales Orders carrying the connector's key: each must belong to
 an order in the ledger that Shopify still has.
 
@@ -555,10 +556,10 @@ def _rows(
 
 def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]:
     """The documents the order's applied events were booked with, as the
-    order's record names them, less those the operator may cancel by hand:
-    every document of an order whose cancellation or edit was recorded as
-    manual, and the Delivery Note of a fulfillment cancelled in Shopify. Each
-    as the order's latest acceptance names it, if one does."""
+    order's record names them, less those meant to be cancelled: every
+    document of an order whose cancellation or edit was recorded as manual,
+    and the Delivery Note of a fulfillment cancelled in Shopify. Each as the
+    order's latest acceptance names it, if one does."""
     events = order_events(connection, order.order_id)
     if any(e.status is EventStatus.MANUAL and _changes_order(e) for e in events):
         return []

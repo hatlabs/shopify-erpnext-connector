@@ -367,7 +367,7 @@ def test_a_draft_left_after_a_cancelled_document_flags_the_order(
     }
 
 
-def test_cancelling_a_refulfilled_orders_old_delivery_note_raises_nothing(
+def test_a_refulfilled_orders_cancelled_delivery_note_raises_nothing(
     world: World,
 ) -> None:
     world.bind(1)
@@ -382,12 +382,9 @@ def test_cancelling_a_refulfilled_orders_old_delivery_note_raises_nothing(
         ],
     )
     world.run(AFTER + MINUTE)
-    (old,) = world.erpnext.submitted("Delivery Note")
-    # As the connector's failure email says for a replacement fulfillment.
-    world.erpnext.cancel("Delivery Note", old["name"])
-    world.run(AFTER + 2 * MINUTE)
+    assert world.erpnext.doc("Delivery Note", "DN-0001")["docstatus"] == 2
 
-    reconcile(world, AFTER + 3 * MINUTE)
+    reconcile(world, AFTER + 2 * MINUTE)
 
     assert diverged(world) is None
 
