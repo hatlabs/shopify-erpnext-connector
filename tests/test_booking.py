@@ -1063,6 +1063,7 @@ def test_a_halted_problem_names_its_event_without_fingerprinting_it(
 
     (problem,) = world.open_of(ProblemKind.ORDER_EVENT_HALTED)
     assert problem.details["Event key"] == "gid://shopify/OrderAgreement/1001"
+    assert_emailed(problem, {HALTED_ON_CONTEXT: "Sales Order SO-0001"})
     assert_identifiers_not_fingerprinted(problem)
 
 
