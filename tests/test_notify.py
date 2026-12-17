@@ -658,6 +658,20 @@ def test_unmirrored_order_email_names_what_the_match_needs() -> None:
     assert "ecommerce-integrations" not in text
     for needed in ("submitted", "shopify_order_id", "warehouse"):
         assert needed in text
+    assert "shows both" not in text
+    assert "status shows the order mode" in text
+    assert "open order_access problem means order intake has stopped" in text
+
+
+def test_inventory_emails_state_when_the_connector_checks_again() -> None:
+    oversell = KIND_TEXTS[ProblemKind.OVERSELL].how_it_resolves
+    stale = KIND_TEXTS[ProblemKind.STALE_PUSH].how_it_resolves
+
+    assert "every pass" not in oversell
+    assert "Bin in the connector's warehouse changes" in oversell
+    assert "every full pass, hourly" in oversell
+    assert "every pass" not in stale
+    assert "doubles with each consecutive failure, up to 15 minutes" in stale
 
 
 @pytest.mark.parametrize(

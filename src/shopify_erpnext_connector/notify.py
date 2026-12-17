@@ -162,9 +162,10 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "ID in shopify_order_id, for the bound Item, in the connector's "
             "warehouse. For an order created after the order cutover, the "
             "connector makes that Sales Order itself while order mode is on "
-            "and order intake is running; status shows both. For an order "
-            "created before the cutover, or when orders are not configured, "
-            "the connector makes no Sales Order."
+            "and order intake is running. status shows the order mode, and "
+            "an open order_access problem means order intake has stopped. For "
+            "an order created before the cutover, or when orders are not "
+            "configured, the connector makes no Sales Order."
         ),
     ),
     ProblemKind.OVERSELL: KindText(
@@ -177,8 +178,10 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "The problem closes once stock and planned production cover the "
             "open orders: when stock of the Item is booked in the connector's "
             "warehouse, a Work Order for it is planned, or open orders are "
-            "fulfilled or cancelled. The connector recomputes it on every "
-            "pass. The connector does not contact customers; the Newest "
+            "fulfilled or cancelled. The connector recomputes the Item when "
+            "its Bin in the connector's warehouse changes in ERPNext, and on "
+            "every full pass, hourly or when rerun asks for one. The connector "
+            "does not contact customers; the Newest "
             "Shopify orders detail lists orders waiting for the missing units."
         ),
     ),
@@ -193,8 +196,9 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "variant is pushed."
         ),
         how_it_resolves=(
-            "The connector retries on every pass and closes the problem once "
-            "every variant is pushed. A push needs Shopify and ERPNext "
+            "The connector retries a failed push after a wait that doubles "
+            "with each consecutive failure, up to 15 minutes, and closes the "
+            "problem once every variant is pushed. A push needs Shopify and ERPNext "
             "reachable and the connector's Shopify token accepted with the "
             "write_inventory scope. The connector's log names the failing "
             "request, and record shows a variant's push history."
