@@ -22,7 +22,7 @@ Give the user these roles:
 | Accounts User | with `[orders]`: creating Sales Invoices and Payment Entries |
 | Sales Manager | optional, see below |
 
-With `[orders]` the connector also creates and submits a Delivery Note for each fulfillment, deletes a draft waiting for stock when its fulfillment is cancelled, and cancels a submitted one when its fulfillment is cancelled in Shopify. Stock User and Sales User each grant submitting and cancelling Delivery Notes, so they need no role of their own.
+With `[orders]` the connector also creates and submits a Delivery Note for each fulfillment, deletes a draft waiting for stock when its fulfillment is cancelled, and cancels a submitted one it made when its fulfillment is cancelled in Shopify; a Delivery Note made by hand stays submitted. Stock User and Sales User each grant submitting and cancelling Delivery Notes, so they need no role of their own.
 
 Sales Manager is optional. Without it ERPNext resets `ignore_pricing_rule` on the Sales Orders the connector creates, since that field is at permission level 1. A pricing rule that applies to a booked item then changes its rates, and the connector's totals check holds the order back with an `order_event_failed` problem. [Roles for the connector](erpnext-semantics.md#roles-for-the-connector) records what each role was found to grant.
 
