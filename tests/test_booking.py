@@ -1145,6 +1145,24 @@ def test_a_failed_payment_email_names_its_event_and_documents(world: World) -> N
     assert_identifiers_not_fingerprinted(problem)
 
 
+def test_a_failed_payment_names_no_delivery_note_of_an_earlier_order(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    payment = sale_event(2)
+    payment["gateway"] = "gift_card"
+    world.place(1002, DOMESTIC, transactions=[payment])
+
+    result = world.run()
+
+    assert result.failed == ("1002",)
+    assert len(world.erpnext.submitted("Delivery Note")) == 1
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.subject == "1002"
+    assert "Delivery Note" not in problem.details
+
+
 def test_a_repeated_failure_is_recorded_and_reported_once(world: World) -> None:
     world.place(1001, DOMESTIC)
 
