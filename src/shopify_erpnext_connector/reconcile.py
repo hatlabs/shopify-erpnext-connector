@@ -68,6 +68,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextError,
 )
 from shopify_erpnext_connector.intake import (
+    ACCEPTED_RECORD_ACTION,
     CANCELLED_STATE,
     ORDER_GID_PREFIX,
     ORDER_READ_LIMIT,
@@ -106,8 +107,6 @@ CHUNK_SIZE = 100
 # Statuses of a Sales Order that has nothing left to deliver or bill.
 FINISHED_SALES_ORDER = ["Completed", "Closed"]
 
-# The order record entry of an operator's acceptance of its documents.
-ACCEPTED_RECORD_ACTION = "accepted"
 # How many amendments deep the document standing for a cancelled one is looked
 # for.
 MAX_AMENDMENTS = 10

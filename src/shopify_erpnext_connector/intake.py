@@ -278,6 +278,8 @@ OPEN_STATUSES = (EventStatus.PENDING.value, EventStatus.FAILED.value)
 _REFUND_SKIPPED = "the operator skipped its refund"
 # The record action of a refund's applied credit note.
 CREDITED_RECORD_ACTION = "credited"
+# The record action of an operator's acceptance of the order's documents.
+ACCEPTED_RECORD_ACTION = "accepted"
 PLACEMENT_SKIPPED = "the order's placement was skipped"
 
 
