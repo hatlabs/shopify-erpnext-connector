@@ -3176,6 +3176,39 @@ def test_a_lines_agreement_after_a_credit_note_of_its_cash_is_manual(
     assert open_problems(world.store) == []
 
 
+def test_an_agreement_after_its_credit_note_counting_it_is_noted(
+    world: World,
+) -> None:
+    # Without money moved the credit note totals what the agreements return.
+    order = Refunds(world, paid=False)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [])
+    world.run(REFUNDED + MINUTE)
+    (credit_note,) = credit_notes(world)
+    late = REFUNDED + timedelta(hours=24)
+    order.agreements.append(
+        agreement(901, "REFUND", REFUNDED, [adjustment(2, "0.00")], refund=9)
+    )
+    order.read(late)
+
+    world.run(late + MINUTE)
+
+    assert credit_notes(world) == [credit_note]
+    assert world.statuses()["gid://shopify/RefundAgreement/901"] is (
+        EventStatus.APPLIED
+    )
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert (entry.action, dict(entry.detail)) == (
+        "noted",
+        {
+            "event": "gid://shopify/RefundAgreement/901",
+            "outcome": f"counted in credit note {credit_note['name']}",
+        },
+    )
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
 def test_an_agreement_after_its_credit_note_not_counting_it_is_manual(
     world: World,
 ) -> None:
