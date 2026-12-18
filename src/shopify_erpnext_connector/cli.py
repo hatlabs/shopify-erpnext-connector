@@ -63,9 +63,9 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 MUTATION_TIMEOUT_SECONDS = WRITER_LOCK_TIMEOUT_SECONDS + REQUEST_TIMEOUT_SECONDS
 # `push` and `rerun` then wait for the pass they asked for.
 WAITING_MUTATION_TIMEOUT_SECONDS = MUTATION_TIMEOUT_SECONDS + PASS_WAIT_TIMEOUT_SECONDS
-# `order-accept` then reads ERPNext until its deadline, and the last read
-# started may take its worst case.
-ORDER_ACCEPT_TIMEOUT_SECONDS = (
+# `order-accept` and `refund-booking` then read ERPNext until their
+# deadline, and the last read started may take its worst case.
+READING_MUTATION_TIMEOUT_SECONDS = (
     MUTATION_TIMEOUT_SECONDS + ACCEPT_READ_DEADLINE_SECONDS + CALL_WORST_CASE_SECONDS
 )
 EXIT_FAILURE = 1
@@ -1042,7 +1042,7 @@ def _parser() -> argparse.ArgumentParser:
             "/order/accept",
             _render_order_accept,
             lambda v: {"order": str(v["order"])},
-            ORDER_ACCEPT_TIMEOUT_SECONDS,
+            READING_MUTATION_TIMEOUT_SECONDS,
         )
     )
     order_mode = commands.add_parser(
@@ -1075,6 +1075,7 @@ def _parser() -> argparse.ArgumentParser:
             "/refund-booking",
             _render_refund_booking,
             lambda v: {"on": v["state"] == _ON},
+            READING_MUTATION_TIMEOUT_SECONDS,
         )
     )
     fields = commands.add_parser(

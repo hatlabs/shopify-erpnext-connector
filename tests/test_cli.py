@@ -1457,8 +1457,8 @@ def test_order_accept_outwaits_the_connectors_erpnext_reads(
     code, _, err = run(capsys, "order-accept", ORDER_ID)
 
     assert code == 0, err
-    assert timeouts == [cli.ORDER_ACCEPT_TIMEOUT_SECONDS]
-    assert cli.ORDER_ACCEPT_TIMEOUT_SECONDS > (
+    assert timeouts == [cli.READING_MUTATION_TIMEOUT_SECONDS]
+    assert cli.READING_MUTATION_TIMEOUT_SECONDS > (
         WRITER_LOCK_TIMEOUT_SECONDS
         + ACCEPT_READ_DEADLINE_SECONDS
         + MAX_ATTEMPTS * (CONNECT_TIMEOUT_SECONDS + READ_TIMEOUT_SECONDS)
@@ -2382,6 +2382,32 @@ def test_refund_booking_with_orders_off_is_refused(
     assert "409" in err
     assert "refund booking needs orders on" in err
     assert audit_rows(store) == []
+
+
+def test_refund_booking_outwaits_the_connectors_erpnext_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure(monkeypatch, tmp_path, "http://connector.example.com")
+    timeouts: list[object] = []
+
+    def post(url: str, **kwargs: object) -> httpx.Response:
+        timeouts.append(kwargs["timeout"])
+        document = {
+            "environment": "staging",
+            "refund_booking_since": None,
+            "changed": False,
+            "manual": [],
+        }
+        return httpx.Response(200, json=document)
+
+    monkeypatch.setattr(httpx, "post", post)
+
+    code, _, err = run(capsys, "refund-booking", "on")
+
+    assert code == 0, err
+    assert timeouts == [cli.READING_MUTATION_TIMEOUT_SECONDS]
 
 
 @pytest.mark.usefixtures("connected")

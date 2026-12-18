@@ -3045,6 +3045,22 @@ def test_refund_booking_reports_an_erpnext_outage_and_stays_off(
     assert order_settings(store).refund_booking_since is None
 
 
+@pytest.mark.parametrize("accept_read_deadline", [0.05])
+def test_refund_booking_past_its_read_deadline_is_unavailable_and_stays_off(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    refund_items(documents)
+    orders_on(store)
+    documents.hold = lambda: time.sleep(0.1)
+
+    response = post_refund_booking(client, True)
+
+    assert response.status_code == 503
+    assert "ERPNext" in response.json()["error"]
+    assert audit_rows(store) == []
+    assert order_settings(store).refund_booking_since is None
+
+
 def test_refund_booking_waits_for_a_running_pass(
     client: httpx.Client,
     store: sqlite3.Connection,

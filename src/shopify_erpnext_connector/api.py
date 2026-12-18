@@ -28,7 +28,8 @@ the request stands and the worker runs it.
 writer lock no pass uses it. It reads before opening its transaction, so
 SQLite's write lock is not held while ERPNext answers, and starts no read
 after `accept_read_deadline`. `refund-booking` reads the refund items from
-ERPNext the same way before switching refund booking on.
+ERPNext the same way before switching refund booking on, in one read, and
+switches nothing when that read ends past the deadline.
 
 Request logs go through `logging` and never include headers, so a token is
 never logged.
@@ -153,10 +154,10 @@ WRITER_LOCK_TIMEOUT_SECONDS = READ_TIMEOUT_SECONDS + WRITER_LOCK_MARGIN_SECONDS
 # How long `push` and `rerun` wait for the pass they asked for to end. A full
 # pass reads every Item and variant.
 PASS_WAIT_TIMEOUT_SECONDS = 120.0
-# How long `order/accept` starts new ERPNext reads for, holding the writer
-# lock; past it, it answers 503. An order needs a few reads, each well under
-# a second normally; a read started before the deadline may still take
-# retry's `CALL_WORST_CASE_SECONDS`.
+# How long `order/accept` and `refund-booking` read ERPNext for, holding the
+# writer lock; past it, they answer 503 and change nothing. An order needs a
+# few reads, each well under a second normally; a read started before the
+# deadline may still take retry's `CALL_WORST_CASE_SECONDS`.
 ACCEPT_READ_DEADLINE_SECONDS = 60.0
 # Request bodies hold a few identifiers; anything larger is refused unread.
 MAX_BODY_BYTES = 64 * 1024
@@ -1044,6 +1045,7 @@ class ApiServer:
             return refusal
         if order_settings(request.connection).refund_booking_since is not None:
             return self._refund_booking_answer(request.connection, False, [])
+        deadline = time.monotonic() + self.accept_read_deadline
         try:
             check_refund_setup(self._erpnext, orders)
         except OrderSetupError as error:
@@ -1054,6 +1056,14 @@ class ApiServer:
             return self.error(
                 HTTPStatus.BAD_GATEWAY,
                 f"cannot read the refund items from ERPNext: {error}",
+            )
+        # The check is a single read, so its deadline is checked once it ends.
+        if time.monotonic() >= deadline:
+            return self.error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "ERPNext did not give the refund items within"
+                f" {self.accept_read_deadline:g} seconds; refund booking stays"
+                " off, retry the command in a moment",
             )
         return self._transact(ApiServer._refund_booking_on, request)
 

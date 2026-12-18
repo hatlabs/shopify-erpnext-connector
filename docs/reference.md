@@ -51,7 +51,7 @@ A pass holds the worker's writer lock from start to end. Every mutation but `/dr
 - `/push`, `/rerun` and `/order/rerun` then release the lock, ask the worker for a pass and wait up to 120 seconds for it to end. Their answer's `pass` is `completed`, `ended early` (an ERPNext or Shopify error stopped it, or no full pass has succeeded since start, so the work asked for may not have happened) or `not finished`. A pass not finished in time still answers 200: the request stands and the worker runs it.
 - `/bindings/accept-sku-change` and `/order/skip` ask for a pass and answer without waiting for it.
 - `/order/accept` reads the order's documents from ERPNext under the lock but before its transaction opens, so SQLite's write lock is never held while ERPNext answers. It starts no read after 60 seconds and then answers 503 without accepting anything; a read already started runs to its own timeouts.
-- `/refund-booking` with `on` reads the refund items from ERPNext the same way, under the lock and before its transaction opens.
+- `/refund-booking` with `on` reads the refund items from ERPNext under the lock and before its transaction opens, in one read. When that read ends after 60 seconds it answers 503 and leaves refund booking off.
 
 ### Statuses
 
@@ -71,7 +71,7 @@ The connector checks a request in this order and answers with the first status t
 | 404 | the problem, variant, order or event named does not exist |
 | 409 | the request conflicts with the connector's state, such as an order the connector does not own, an event that has not failed, or a SKU that changed since `bindings` showed it |
 | 502 | `/order/accept` or `/refund-booking` could not read ERPNext |
-| 503 | `/order/accept` passed its read deadline |
+| 503 | `/order/accept` or `/refund-booking` passed its read deadline |
 | 500 | anything unexpected; the connector's log has the details, the answer does not |
 | 200 | otherwise |
 
