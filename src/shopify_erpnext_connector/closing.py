@@ -1,11 +1,12 @@
 """Closing the Sales Order of an order Shopify has nothing left to fulfil on.
 
 Intake marks a connector-owned order when it records an edit, refund or
-cancellation of it, and booking marks one whose Sales Order it reopened for a
-late fulfillment. After booking, the check looks at each marked order read
-from Shopify in this pass, and at each that booking reopened in this pass on
-its last read, which its fulfillment came from, so it adds no Shopify reads;
-any other order waits for its next read, by the poll or by reconciliation.
+cancellation of it, and booking marks one whose Sales Order it reopened for
+a fulfillment booked or cancelled after the close. After booking, the check
+looks at each marked order read from Shopify in this pass, and at each that
+booking reopened in this pass on its last read, which its fulfillment came
+from, so it adds no Shopify reads; any other order waits for its next read,
+by the poll or by reconciliation.
 
 The ledger's Sales Order is closed, releasing what its undelivered lines
 reserve, once Shopify shows the order cancelled or each line with a current
@@ -13,10 +14,13 @@ or unfulfilled quantity of 0, every fulfillment Shopify lists has its event
 in the ledger and none of those events waits to be booked. A paid
 cancellation without a refund leaves the quantities unchanged, and a refund
 that does not restock leaves the unfulfilled quantity unchanged, so either
-condition alone would miss orders. A Sales Order already Closed, Completed or
-cancelled has its mark cleared with nothing written. A refused close opens a
-problem and keeps the mark, so the next read of the order tries again; an
-ERPNext outage ends the check with the marks kept.
+condition alone would miss orders. An order whose line items and
+fulfillments no read has stored yet waits for one. A Sales Order already
+Closed, Completed or cancelled has its mark cleared with nothing written.
+The close is recorded before it is sent, so that one whose answer is lost
+still lets booking reopen the Sales Order. A refused close opens a problem
+and keeps the mark, so the next read of the order tries again; an ERPNext
+outage ends the check with the marks kept.
 """
 
 import logging
@@ -175,19 +179,19 @@ def _open(found: tuple[object, object] | None) -> bool:
 
 
 def _nothing_left(connection: sqlite3.Connection, order: StoredOrder) -> bool:
+    # Missing on an order not read since the upgrade that added them.
+    if order.line_items is None or order.fulfillment_ids is None:
+        return False
     events = order_events(connection, order.order_id)
     fulfillments = [e for e in events if e.stream is Stream.FULFILLMENT]
     recorded = {e.source_id for e in fulfillments}
-    if any(f not in recorded for f in order.fulfillment_ids or ()):
+    if any(f not in recorded for f in order.fulfillment_ids):
         return False
     if any(e.status in _WAITING for e in fulfillments):
         return False
-    return _cancelled(events) or (
-        order.line_items is not None
-        and all(
-            line.current_quantity == 0 or line.unfulfilled_quantity == 0
-            for line in order.line_items
-        )
+    return _cancelled(events) or all(
+        line.current_quantity == 0 or line.unfulfilled_quantity == 0
+        for line in order.line_items
     )
 
 

@@ -383,3 +383,20 @@ def test_a_close_with_a_lost_answer_counts_as_closed_by_the_connector(
 
     assert not marked(store)
     assert closed_by_connector(store, ORDER_ID)
+
+
+@pytest.mark.parametrize("column", ["line_items", "fulfillment_ids"])
+def test_an_order_not_read_since_the_upgrade_is_not_closed(
+    store: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    documents: FakeDocuments,
+    column: str,
+) -> None:
+    seed(store, lines=[(0, 0)])
+    cancel(store)
+    store.execute(f"UPDATE orders SET {column} = NULL")
+
+    close_finished_orders(store, erpnext, NOW)
+
+    assert documents.status_updates == []
+    assert marked(store)
