@@ -3176,6 +3176,26 @@ def test_a_refused_reopen_fails_the_delivery_and_is_retried(tmp_path: Path) -> N
     world.store.close()
 
 
+def test_a_delivery_retried_after_its_reopen_closes_the_order_again(
+    tmp_path: Path,
+) -> None:
+    world = closed_world(tmp_path)
+    ship_late(world)
+    world.erpnext.documents.submit_refusals["Delivery Note"] = 1
+
+    world.worker.run_pass(BOOKED + 2 * POLL)
+
+    assert world.erpnext.documents.submitted("Delivery Note") == []
+    assert sales_order_status(world) != "Closed"
+
+    world.worker.run_pass(BOOKED + 2 * POLL + MAX_RETRY_BACKOFF)
+
+    assert len(world.erpnext.documents.submitted("Delivery Note")) == 1
+    assert sales_order_status(world) == "Closed"
+    assert world.shopify.available(1) == 5
+    world.store.close()
+
+
 def shipped_then_closed(world: World, *, cancelled: bool) -> None:
     """One of order 1001's 2 units shipped, the other refunded or the order
     cancelled, and its Sales Order closed by the connector."""

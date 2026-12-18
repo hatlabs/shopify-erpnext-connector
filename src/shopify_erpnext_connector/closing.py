@@ -4,9 +4,9 @@ Intake marks a connector-owned order when it records an edit, refund or
 cancellation of it, and booking marks one whose Sales Order it reopened for
 a fulfillment booked or cancelled after the close. After booking, the check
 looks at each marked order read from Shopify in this pass, and at each that
-booking reopened in this pass on its last read, which its fulfillment came
-from, so it adds no Shopify reads; any other order waits for its next read,
-by the poll or by reconciliation.
+booking delivered, cancelled a Delivery Note of or reopened in this pass on
+its last read, which its fulfillment came from, so it adds no Shopify reads;
+any other order waits for its next read, by the poll or by reconciliation.
 
 The ledger's Sales Order is closed, releasing what its undelivered lines
 reserve, once Shopify shows the order cancelled or each line with a current
@@ -64,6 +64,10 @@ REOPENED_RECORD_ACTION = "reopened"
 _FINISHED = ("Closed", "Completed")
 _SUBMITTED = 1
 _WAITING = (EventStatus.PENDING, EventStatus.FAILED)
+# Order record entries of booking that can leave a marked order with nothing
+# left to fulfil, so that the check takes the order in the pass they are
+# written in.
+_BOOKED_IN_PASS = ("delivered", "cancelled", REOPENED_RECORD_ACTION)
 # Sales Order names per ERPNext request, keeping the `in` filter's URL short.
 _CHUNK_SIZE = 100
 
@@ -73,16 +77,18 @@ _log = logging.getLogger(__name__)
 def close_finished_orders(
     connection: sqlite3.Connection, erpnext: ErpNextClient, now: datetime
 ) -> None:
-    """Close the Sales Orders of the marked orders read or reopened at `now`
-    that Shopify has nothing left to fulfil on."""
+    """Close the Sales Orders of the marked orders read, delivered against,
+    cancelled against or reopened at `now` that Shopify has nothing left to
+    fulfil on."""
     at = utc_timestamp(now)
     rows = connection.execute(
         "SELECT order_id FROM orders WHERE close_check_due = 1"
         " AND classification = ? AND (read_at = ? OR EXISTS ("
         " SELECT 1 FROM order_records r WHERE r.order_id = orders.order_id"
-        " AND r.action = ? AND r.recorded_at = ?))"
+        f" AND r.action IN ({', '.join('?' for _ in _BOOKED_IN_PASS)})"
+        " AND r.recorded_at = ?))"
         " ORDER BY order_id",
-        (Classification.CONNECTOR_OWNED.value, at, REOPENED_RECORD_ACTION, at),
+        (Classification.CONNECTOR_OWNED.value, at, *_BOOKED_IN_PASS, at),
     ).fetchall()
     orders = [
         order
