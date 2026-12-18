@@ -21,6 +21,7 @@ from order_fixtures import (
     order_node,
     other_sale,
     product_sale,
+    refund,
     shipping_sale,
     taxed_sale,
     transaction,
@@ -82,6 +83,7 @@ from shopify_erpnext_connector.store import (
     open_store,
     order_settings,
     set_order_mode,
+    set_refund_booking,
 )
 from shopify_erpnext_connector.store import transaction as store_transaction
 
@@ -2479,3 +2481,58 @@ def test_events_after_a_skipped_placement_are_skipped_quietly(world: World) -> N
     assert world.erpnext.of("Payment Entry") == []
     assert world.erpnext.of("Delivery Note") == []
     assert world.run(AFTER + 2 * MINUTE) == BookingPass()
+
+
+# Refund booking switched on (step B2): not built yet
+
+
+def test_refund_events_wait_not_built_while_payments_still_book(
+    world: World,
+) -> None:
+    with store_transaction(world.store):
+        set_refund_booking(world.store, CREATED)
+    world.bind(1)
+    refunded_at = CREATED + MINUTE
+    returned = transaction(8, "REFUND", "SUCCESS", refunded_at, "-10.00")
+    later_sale = sale_event(7, refunded_at + MINUTE, "5.00")
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=CREATED,
+            updated_at=refunded_at + MINUTE,
+            cancelled_at=refunded_at,
+            agreements=[
+                agreement(1001, "ORDER", CREATED, DOMESTIC),
+                agreement(
+                    2,
+                    "REFUND",
+                    refunded_at,
+                    [product_sale(1, -1, "-10.00", "RETURN")],
+                    refund=9,
+                ),
+            ],
+            transactions=[sale_event(1001), returned, later_sale],
+            refunds=[refund(9, refunded_at, [returned])],
+        )
+    )
+
+    world.run()
+    world.run(SETTLED + MINUTE)
+
+    waiting = [
+        "gid://shopify/RefundAgreement/2",
+        "gid://shopify/OrderTransaction/8#SUCCESS",
+        "gid://shopify/Order/1001#CANCELLED",
+    ]
+    statuses = world.statuses()
+    assert [statuses[key] for key in waiting] == [EventStatus.PENDING] * 3
+    assert statuses["gid://shopify/OrderTransaction/7#SUCCESS"] is (
+        EventStatus.APPLIED
+    )
+    assert len(world.erpnext.submitted("Payment Entry")) == 2
+    assert len(world.erpnext.submitted("Sales Invoice")) == 1
+    entries = [
+        e.detail for e in order_record(world.store, ORDER_ID) if e.action == "waits"
+    ]
+    assert entries == [{"event": key, "outcome": "not built"} for key in waiting]
+    assert open_problems(world.store) == []

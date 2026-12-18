@@ -81,6 +81,7 @@ from shopify_erpnext_connector.intake import (
     StoredOrder,
     Stream,
     append_record,
+    is_order_change,
     mark_close_check,
     order_events,
     order_record,
@@ -1051,6 +1052,10 @@ RECORDED_DOCUMENTS: Mapping[str, tuple[tuple[str, str], ...]] = {
     "delivered": ((_DELIVERY_NOTE, "delivery note"),),
 }
 MADE_BY_HAND = "made by hand"
+# The record entry of an event refund booking has yet to book: booking its
+# documents is not built.
+_WAITS = "waits"
+_NOT_BUILT = "not built"
 # The detail of a placement's entry holding the totals booked, by field.
 BOOKED_TOTALS = "totals"
 # The details of a placement's entry holding the tax on its sales, and
@@ -1241,11 +1246,32 @@ class _Booking:
             if outcome is not _Outcome.APPLIED:
                 return outcome
         for event in events:
-            if event.source is Source.TRANSACTION and event.status in _OPEN:
+            if event.status not in _OPEN:
+                continue
+            if is_order_change(event):
+                self._wait_not_built(order, event)
+            elif event.source is Source.TRANSACTION:
                 outcome = self._apply(order, event, self._pay)
                 if outcome is not _Outcome.APPLIED:
                     return outcome
         return _Outcome.APPLIED
+
+    def _wait_not_built(self, order: StoredOrder, event: StoredEvent) -> None:
+        """Leave an edit, refund or cancellation that refund booking will
+        book pending, saying so once on the order's record."""
+        noted = any(
+            entry.action == _WAITS and entry.detail.get("event") == event.key
+            for entry in order_record(self._connection, order.order_id)
+        )
+        if not noted:
+            with transaction(self._connection):
+                append_record(
+                    self._connection,
+                    order.order_id,
+                    self._now,
+                    _WAITS,
+                    {"event": event.key, "outcome": _NOT_BUILT},
+                )
 
     def _book_fulfillments(
         self, order: StoredOrder, events: Sequence[StoredEvent], placement: StoredEvent
