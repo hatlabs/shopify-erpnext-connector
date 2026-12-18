@@ -25,8 +25,10 @@ from order_fixtures import (
     FakeOrderShop,
     agreement,
     fulfillment,
+    line_item,
     order_node,
     product_sale,
+    shopify_time,
 )
 from order_fixtures import transaction as order_transaction
 
@@ -90,6 +92,7 @@ from shopify_erpnext_connector.worker import (
 NOW = datetime(2026, 11, 12, 10, 0, tzinfo=UTC)
 SECOND = timedelta(seconds=1)
 HOUR = timedelta(hours=1)
+UPDATE_STATUS = "erpnext.selling.doctype.sales_order.sales_order.update_status"
 STALE_AFTER = make_config().worker.push_stale_after
 SETTLE = make_orders_config().settle_time
 POLL = make_config().worker.poll_interval
@@ -375,7 +378,10 @@ class FakeErpNext:
                 and path.startswith("/api/resource/")
             ):
                 return httpx.Response(500, json={})
-            return self.documents(request)
+            response = self.documents(request)
+            if path.endswith(UPDATE_STATUS) and response.is_success:
+                self._touch_bins(json.loads(request.content)["name"])
+            return response
         if path.startswith("/api/resource/Communication/"):
             name = path.rsplit("/", 1)[1]
             return httpx.Response(200, json={"data": self.communications[name]})
@@ -422,6 +428,16 @@ class FakeErpNext:
             filters = json.loads(request.url.params["filters"])
             return not any(f[:2] == ["shopify_order_id", "in"] for f in filters)
         return True
+
+    def _touch_bins(self, sales_order: str) -> None:
+        """Move the modified time of the Bins of the Sales Order's Items, as
+        closing or reopening it in ERPNext does."""
+        rows = self.documents.doc("Sales Order", sales_order)["items"]
+        assert isinstance(rows, list)
+        for row in rows:
+            self._stamp += 1
+            stamp = f"2026-11-12 09:00:00.{self._stamp:06}"
+            self.bins[str(row["item_code"])]["modified"] = stamp
 
     def _booked_reservations(self) -> dict[str, float]:
         """What the Sales Orders booked through `documents` reserve, as
@@ -2872,4 +2888,213 @@ def test_a_skipped_payment_lets_the_later_payment_be_booked(
     ]
     assert skipped.operator == "alice"
     assert skipped.detail["reason"] == "Paid in cash"
+    world.store.close()
+
+
+# Closing Sales Orders
+
+# The pass that books order 1001.
+BOOKED = NOW + SETTLE
+ORDER_1 = int(order_id(1))
+
+
+def booked_world(tmp_path: Path, quantity: int = 2) -> World:
+    """Order 1001 selling `quantity` units of variant 1, of 5 in stock,
+    booked as SO-0001 and pushed."""
+    world = orders_world(tmp_path)
+    world.bind(1, actual=5, available=5)
+    sale = product_sale(1, quantity, f"{10 * quantity}.00")
+    world.shopify.order_shop.add(
+        order_node(
+            ORDER_1,
+            created_at=NOW - SECOND,
+            agreements=[agreement(1, "ORDER", NOW - SECOND, [sale])],
+        )
+    )
+    world.worker.run_pass(NOW)
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(BOOKED)
+    assert sales_order_status(world) == "To Deliver and Bill"
+    assert world.shopify.available(1) == 5 - quantity
+    return world
+
+
+def sales_order_status(world: World) -> object:
+    (sales_order,) = world.erpnext.documents.submitted("Sales Order")
+    return sales_order["status"]
+
+
+def lines(current: int, unfulfilled: int) -> dict[str, object]:
+    return {
+        "nodes": [line_item(1, current, unfulfilled)],
+        "pageInfo": {"hasNextPage": False},
+    }
+
+
+def refund_agreement(at: datetime, quantity: int = 1) -> list[dict[str, object]]:
+    placed = world_placement()
+    returned = product_sale(1, -quantity, f"-{10 * quantity}.00", "RETURN")
+    return [placed, agreement(2, "REFUND", at, [returned])]
+
+
+def world_placement(quantity: int = 2) -> dict[str, object]:
+    sale = product_sale(1, quantity, f"{10 * quantity}.00")
+    return agreement(1, "ORDER", NOW - SECOND, [sale])
+
+
+def close_check_due(world: World) -> bool:
+    row = world.store.execute(
+        "SELECT close_check_due FROM orders WHERE order_id = ?", (order_id(1),)
+    ).fetchone()
+    return bool(row[0])
+
+
+# The fixture's zero-VAT EU order gets its notice when booked.
+BOOKING_NOTICES = [ProblemKind.ORDER_VAT_ID]
+
+
+def open_kinds(world: World) -> list[ProblemKind]:
+    return [p.kind for p in open_problems(world.store)]
+
+
+def status_updates(world: World) -> list[tuple[str, str]]:
+    return world.erpnext.documents.status_updates
+
+
+def test_a_cancelled_order_is_closed_and_its_stock_goes_back_on_sale(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    cancelled = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1, cancelled, cancelledAt=shopify_time(cancelled), cancelReason="CUSTOMER"
+    )
+
+    world.worker.run_pass(BOOKED + POLL)
+
+    assert sales_order_status(world) == "Closed"
+    assert not close_check_due(world)
+    assert world.shopify.available(1) == 5
+    assert open_kinds(world) == BOOKING_NOTICES
+    world.store.close()
+
+
+def test_a_full_refund_without_restock_or_cancellation_closes_the_order(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    refunded = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1,
+        refunded,
+        agreements=refund_agreement(refunded, quantity=2),
+        lineItems=lines(current=0, unfulfilled=2),
+    )
+
+    world.worker.run_pass(BOOKED + POLL)
+
+    assert sales_order_status(world) == "Closed"
+    assert open_kinds(world) == BOOKING_NOTICES
+    world.store.close()
+
+
+def test_a_partial_refund_leaves_the_order_open_until_the_rest_ships(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    refunded = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1,
+        refunded,
+        agreements=refund_agreement(refunded),
+        lineItems=lines(current=1, unfulfilled=1),
+    )
+    world.worker.run_pass(BOOKED + POLL)
+    assert status_updates(world) == []
+    assert close_check_due(world)
+
+    shipped = BOOKED + POLL + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1,
+        shipped,
+        fulfillments=[fulfillment(1, "SUCCESS", shipped)],
+        lineItems=lines(current=1, unfulfilled=0),
+    )
+    world.worker.run_pass(BOOKED + 2 * POLL)
+
+    writes = world.erpnext.documents.writes
+    assert writes.index(("submit", "Delivery Note")) < writes.index(
+        ("update_status", "Sales Order")
+    )
+    assert sales_order_status(world) == "Closed"
+    assert not close_check_due(world)
+    world.store.close()
+
+
+def test_a_refund_of_a_delivered_order_clears_the_mark_and_closes_nothing(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path, quantity=1)
+    shipped = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1,
+        shipped,
+        fulfillments=[fulfillment(1, "SUCCESS", shipped)],
+        lineItems=lines(current=1, unfulfilled=0),
+    )
+    world.worker.run_pass(BOOKED + POLL)
+    assert sales_order_status(world) == "Completed"
+
+    refunded = BOOKED + POLL + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1,
+        refunded,
+        agreements=[world_placement(1), agreement(2, "REFUND", refunded)],
+        lineItems=lines(current=0, unfulfilled=0),
+    )
+    world.worker.run_pass(BOOKED + 2 * POLL)
+
+    assert status_updates(world) == []
+    assert not close_check_due(world)
+    assert sales_order_status(world) == "Completed"
+    world.store.close()
+
+
+def test_a_cancellation_waits_for_a_delivery_note_short_of_stock(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    world.erpnext.documents.shortages.add(item_code(1))
+    cancelled = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1,
+        cancelled,
+        cancelledAt=shopify_time(cancelled),
+        fulfillments=[fulfillment(1, "SUCCESS", cancelled)],
+        lineItems=lines(current=2, unfulfilled=1),
+    )
+    world.worker.run_pass(BOOKED + POLL)
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == [order_id(1)]
+    assert status_updates(world) == []
+
+    world.erpnext.documents.shortages.clear()
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(BOOKED + POLL + MAX_RETRY_BACKOFF)
+
+    assert len(world.erpnext.documents.submitted("Delivery Note")) == 1
+    assert sales_order_status(world) == "Closed"
+    world.store.close()
+
+
+def test_no_sales_order_is_closed_in_order_dry_run(tmp_path: Path) -> None:
+    world = orders_world(tmp_path, OrderMode.DRY_RUN)
+    world.bind(1, actual=5)
+    world.shopify.order_shop.add(
+        order_node(ORDER_1, created_at=NOW - SECOND, cancelled_at=NOW - SECOND)
+    )
+
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(BOOKED)
+
+    assert status_updates(world) == []
     world.store.close()
