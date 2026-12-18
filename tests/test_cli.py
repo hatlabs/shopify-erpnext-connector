@@ -90,6 +90,7 @@ STATUS = {
     "last_full_pass_at": "2026-11-13T09:00:00.000000Z",
     "push_lag_seconds": 0,
     "order_mode": "off",
+    "refund_booking_since": None,
     "open_problems": 0,
     "unsent_emails": 0,
 }
@@ -1318,6 +1319,8 @@ def test_a_mutation_posts_its_body_with_the_token_and_environment(
         ["order-skip", ORDER_ID, PAYMENT, "--reason", "Paid by hand"],
         ["order-accept", ORDER_ID],
         ["order-mode", "on"],
+        ["refund-booking", "on"],
+        ["refund-booking", "off"],
     ],
 )
 def test_a_mutation_on_production_needs_env_on_the_command_line(
@@ -2334,3 +2337,109 @@ def test_order_mode_takes_off_dry_run_or_on(
         cli.main(["order-mode", "maybe"])
 
     assert exit_info.value.code == USAGE_ERROR
+
+
+# Refund booking
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_refund_booking_goes_on_and_off_and_shows_in_status(
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    documents.add_item("SHIPPING")
+    documents.add_item("ADJUSTMENT")
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW)
+
+    code, out, err = run(capsys, "refund-booking", "on")
+
+    assert code == 0, err
+    since = order_settings(store).refund_booking_since
+    assert since is not None
+    on_line = f"Refund booking: on since {utc_timestamp(since)}"
+    assert out.splitlines() == ["Environment: staging", on_line]
+    assert on_line in run(capsys, "status")[1].splitlines()
+
+    code, out, err = run(capsys, "refund-booking", "off")
+
+    assert code == 0, err
+    assert out.splitlines() == ["Environment: staging", "Refund booking: off"]
+    assert "Refund booking: off" in run(capsys, "status")[1].splitlines()
+    assert audit_rows(store) == [("alice", "refund-booking")] * 2
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_refund_booking_with_orders_off_is_refused(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _, err = run(capsys, "refund-booking", "on")
+
+    assert code == cli.EXIT_FAILURE
+    assert "409" in err
+    assert "refund booking needs orders on" in err
+    assert audit_rows(store) == []
+
+
+@pytest.mark.usefixtures("connected")
+def test_refund_booking_already_off_says_so(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = run(capsys, "refund-booking", "off")
+
+    assert code == 0, err
+    assert out.splitlines() == [
+        "Environment: staging",
+        "Refund booking: already off; nothing changed",
+    ]
+
+
+def test_refund_booking_off_names_the_events_left_manual(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    manual = ["gid://shopify/RefundAgreement/5", "gid://shopify/OrderTransaction/6"]
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "refund_booking_since": None,
+            "changed": True,
+            "manual": manual,
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "refund-booking", "off")
+
+    assert code == 0, err
+    assert out.splitlines() == [
+        "Environment: staging",
+        "Refund booking: off",
+        "Left as manual, as their refunds were waiting:",
+        *(f"  {key}" for key in manual),
+    ]
+    assert state.posted == [("/refund-booking", {"on": False})]
+
+
+def test_status_from_a_connector_that_does_not_report_refund_booking(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    older = {k: v for k, v in STATUS.items() if k != "refund_booking_since"}
+    state.answer(200, {"environment": "staging"} | older)
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "status")
+
+    assert code == 0, err
+    assert "Refund booking: unknown" in out.splitlines()

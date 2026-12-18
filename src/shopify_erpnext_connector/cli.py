@@ -315,6 +315,7 @@ def _render_status(document: JsonObject) -> str:
             f"Dry run: {_on_off(_field(document, 'dry_run', bool))}",
             # A connector older than the CLI does not report it.
             f"Order mode: {_optional(document, 'order_mode', str) or 'unknown'}",
+            f"Refund booking: {_refund_booking_state(document)}",
             f"Last pass: {last_pass}",
             f"Last full pass: {last_full_pass}",
             f"Push lag: {_number(document, 'push_lag_seconds'):g} s",
@@ -785,6 +786,27 @@ def _render_order_mode(document: JsonObject) -> str:
     return "\n".join(lines)
 
 
+def _refund_booking_state(document: JsonObject) -> str:
+    # A connector older than the CLI does not report it.
+    if "refund_booking_since" not in document:
+        return "unknown"
+    since = _optional(document, "refund_booking_since", str)
+    return _OFF if since is None else f"{_ON} since {since}"
+
+
+def _render_refund_booking(document: JsonObject) -> str:
+    state = _refund_booking_state(document)
+    if not _field(document, "changed", bool):
+        line = f"Refund booking: already {state}; nothing changed"
+        return "\n".join([_environment_line(document), line])
+    lines = [_environment_line(document), f"Refund booking: {state}"]
+    manual = _field(document, "manual", list)
+    if manual:
+        lines.append("Left as manual, as their refunds were waiting:")
+        lines += [f"  {key}" for key in manual]
+    return "\n".join(lines)
+
+
 def _order_mode(values: Mapping[str, object]) -> JsonObject:
     cutover = values.get("cutover")
     body = {"mode": str(values["mode"])}
@@ -1039,6 +1061,20 @@ def _parser() -> argparse.ArgumentParser:
     order_mode.set_defaults(
         call=_Write(
             "/order-mode", _render_order_mode, _order_mode, check=_check_cutover
+        )
+    )
+    refund_booking = commands.add_parser(
+        "refund-booking",
+        parents=[common],
+        help="book refunds, cancellations and edits that only remove units from"
+        " now on (on), or leave them to the operator again (off)",
+    )
+    refund_booking.add_argument("state", choices=[_ON, _OFF])
+    refund_booking.set_defaults(
+        call=_Write(
+            "/refund-booking",
+            _render_refund_booking,
+            lambda v: {"on": v["state"] == _ON},
         )
     )
     fields = commands.add_parser(
