@@ -4288,6 +4288,32 @@ def test_a_full_refund_after_an_edit_credits_both_invoices_and_closes_the_order(
     assert_balanced(world)
 
 
+def test_a_refund_paying_back_less_than_its_older_invoices_lines_is_manual(
+    world: World,
+) -> None:
+    order = added_then_paid(world, NEW_LINE, "26.52")
+    order.add_refund(
+        9,
+        CREDITED_AT,
+        [[*ONE_UNIT, *ADDED_BACK]],
+        [refund_event(8, CREDITED_AT, "10.00")],
+    )
+
+    world.run(CREDITED_AT + MINUTE)
+
+    events = order_events(world.store, ORDER_ID)
+    of_refund = [e.status for e in events if e.data.get("refund")]
+    assert of_refund == [EventStatus.MANUAL, EventStatus.MANUAL]
+    (manual,) = entries(world, "manual")
+    assert manual["reasons"] == [
+        "The refund pays back less than the lines it returns"
+        " from the order's earlier invoices"
+    ]
+    assert credit_notes(world) == []
+    assert refund_payments(world) == []
+    assert open_problems(world.store) == []
+
+
 def test_a_one_unit_refund_of_a_raised_line_credits_the_newest_invoice(
     world: World,
 ) -> None:
