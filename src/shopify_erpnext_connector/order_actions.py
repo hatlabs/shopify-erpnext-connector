@@ -306,9 +306,11 @@ def switch_refund_booking_off(
     """Switch refund booking off and record as manual the open events of
     each refund waiting for booking, one with an open agreement, so that no
     refund is booked partly, and each open edit adding units, so that the
-    sales, captures and fulfillments waiting for it are booked; return their
-    keys. Other events keep their status. Failures and halts left without a
-    failed or halted event are resolved, as a skip resolves them."""
+    sales, captures and fulfillments waiting for it are booked, with every
+    open edit, refund and cancellation after the first, as a skip leaves
+    them; return their keys. Other events keep their status. Failures and
+    halts left without a failed or halted event are resolved, as a skip
+    resolves them."""
     set_refund_booking(connection, None)
     refunds = connection.execute(
         "SELECT order_id, source_id, state FROM order_events e"
@@ -327,11 +329,15 @@ def switch_refund_booking_off(
     ).fetchall()
     events: dict[str, list[tuple[str, str]]] = {}
     for order_id in sorted(orders | {row[0] for row in edited}):
+        stored = order_events(connection, order_id)
+        adding = next(
+            (e for e in stored if e.status in _OPEN and edit_adds_units(e)), None
+        )
+        picked = chosen | set(_changes_after(stored, adding, ()) if adding else ())
         made = [
             (e.source_id, e.state)
-            for e in order_events(connection, order_id)
-            if e.status in _OPEN
-            and ((e.source_id, e.state) in chosen or edit_adds_units(e))
+            for e in stored
+            if e.status in _OPEN and (e.source_id, e.state) in picked
         ]
         if made:
             events[order_id] = made

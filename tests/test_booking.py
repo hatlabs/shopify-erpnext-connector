@@ -4652,6 +4652,80 @@ def test_refund_booking_off_leaves_a_failed_edit_adding_units_manual(
     assert len(invoices(world)) == 1
 
 
+def test_refund_booking_off_leaves_the_changes_after_an_add_edit_manual(
+    world: World,
+) -> None:
+    order = Refunds(world, paid=False)
+    world.run()
+    add_edit(order, NEW_LINE)
+    world.erpnext.item_refusals = 2
+    world.run(EDITED + 2 * MINUTE)
+    removal = "gid://shopify/OrderEditAgreement/501"
+    order.agreements.append(agreement(501, "ORDER_EDIT", EDITED + 3 * MINUTE, ONE_UNIT))
+    order.refunds.append(refund(5, EDITED + 3 * MINUTE, []))
+    order.read(EDITED + 3 * MINUTE)
+    world.run(EDITED + 4 * MINUTE)
+    statuses = world.statuses()
+    assert statuses[EDIT_KEY] is EventStatus.FAILED
+    assert statuses[removal] is EventStatus.PENDING
+
+    with store_transaction(world.store):
+        manual = switch_refund_booking_off(world.store, EDITED, "alice")
+
+    assert manual == (EDIT_KEY, removal)
+    statuses = world.statuses()
+    assert statuses[EDIT_KEY] is EventStatus.MANUAL
+    assert statuses[removal] is EventStatus.MANUAL
+    (entry,) = entries(world, "manual")
+    assert entry["events"] == [EDIT_KEY, removal]
+
+    world.run(EDITED + 5 * MINUTE)
+
+    assert credit_notes(world) == []
+    assert world.statuses()[removal] is EventStatus.MANUAL
+
+
+def test_refund_booking_off_lists_a_waiting_refund_and_an_add_edit_in_order(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+
+    def intake(at: datetime) -> None:
+        """Read the order without booking, so that each change waits."""
+        poll_orders(
+            world.store,
+            world.shopify_client,
+            world.erpnext_client,
+            world.config,
+            order_settings(world.store),
+            at,
+        )
+
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+    intake(REFUNDED + MINUTE)
+    add_edit(order, NEW_LINE, at=REFUNDED + 2 * MINUTE)
+    intake(REFUNDED + 4 * MINUTE)
+    later = REFUNDED + 5 * MINUTE
+    order.add_refund(10, later, [], [refund_event(11, later, "5.00")])
+    intake(later + MINUTE)
+
+    with store_transaction(world.store):
+        manual = switch_refund_booking_off(world.store, EDITED, "alice")
+
+    expected = (
+        "gid://shopify/RefundAgreement/900",
+        "gid://shopify/OrderTransaction/8#SUCCESS",
+        EDIT_KEY,
+        "gid://shopify/OrderTransaction/11#SUCCESS",
+    )
+    assert manual == expected
+    statuses = world.statuses()
+    assert [statuses[key] for key in expected] == [EventStatus.MANUAL] * 4
+    (entry,) = entries(world, "manual")
+    assert entry["events"] == list(expected)
+
+
 def test_dry_run_records_once_that_a_fulfillment_would_wait_for_its_edit(
     tmp_path: Path,
 ) -> None:
