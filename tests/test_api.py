@@ -1958,8 +1958,18 @@ def test_order_shows_the_order_its_events_documents_record_and_problems(
         "halted": True,
     }
     assert body["documents"] == [
-        {"doctype": "Sales Order", "name": "SO-0001", "event": PLACEMENT},
-        {"doctype": "Sales Invoice", "name": "SI-0001", "event": PLACEMENT},
+        {
+            "doctype": "Sales Order",
+            "name": "SO-0001",
+            "event": PLACEMENT,
+            "kind": "Sales Order",
+        },
+        {
+            "doctype": "Sales Invoice",
+            "name": "SI-0001",
+            "event": PLACEMENT,
+            "kind": "Sales Invoice",
+        },
     ]
     assert body["record"] == [
         {
@@ -2382,12 +2392,14 @@ def test_order_accept_records_the_documents_and_closes_the_divergence(
     assert body["documents"] == [
         {
             "doctype": "Sales Order",
+            "kind": "Sales Order",
             "booked": "SO-0001",
             "accepted": "SO-0001",
             "totals": BOOKED_TOTALS,
         },
         {
             "doctype": "Sales Invoice",
+            "kind": "Sales Invoice",
             "booked": "SI-0001",
             "accepted": "SI-0001-1",
             "totals": {"grand_total": "50.00"},
