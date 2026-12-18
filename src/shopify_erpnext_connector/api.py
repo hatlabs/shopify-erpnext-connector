@@ -27,7 +27,8 @@ the request stands and the worker runs it.
 `order/accept` reads ERPNext itself, through the worker's client: under the
 writer lock no pass uses it. It reads before opening its transaction, so
 SQLite's write lock is not held while ERPNext answers, and starts no read
-after `accept_read_deadline`.
+after `accept_read_deadline`. `refund-booking` reads the refund items from
+ERPNext the same way before switching refund booking on.
 
 Request logs go through `logging` and never include headers, so a token is
 never logged.
@@ -85,7 +86,9 @@ from shopify_erpnext_connector.order_actions import (
     rerun_order,
     sales_invoice,
     skip_event,
+    switch_refund_booking_off,
 )
+from shopify_erpnext_connector.order_checks import OrderSetupError, check_refund_setup
 from shopify_erpnext_connector.order_report import order_report
 from shopify_erpnext_connector.poller import dirty_items, insert_dirty
 from shopify_erpnext_connector.problems import (
@@ -116,6 +119,7 @@ from shopify_erpnext_connector.store import (
     order_settings,
     set_dry_run,
     set_order_mode,
+    set_refund_booking,
     utc_timestamp,
 )
 from shopify_erpnext_connector.worker import (
@@ -166,6 +170,7 @@ ORDER_RERUN_ACTION = "order-rerun"
 ORDER_SKIP_ACTION = "order-skip"
 ORDER_ACCEPT_ACTION = "order-accept"
 ORDER_MODE_ACTION = "order-mode"
+REFUND_BOOKING_ACTION = "refund-booking"
 
 _BEARER_SCHEME = "bearer"
 
@@ -457,6 +462,9 @@ class ApiServer:
                 ),
                 "push_lag_seconds": self._push_lag(connection),
                 "order_mode": order_settings(connection).mode,
+                "refund_booking_since": _optional_timestamp(
+                    order_settings(connection).refund_booking_since
+                ),
                 "open_problems": sum(count_open_problems(connection).values()),
                 "unsent_emails": self._unsent_emails(connection),
             },
@@ -1017,6 +1025,102 @@ class ApiServer:
             },
         )
 
+    def change_refund_booking(self, request: _Request) -> _Response:
+        """Switch refund booking on or off. Switching on reads the refund
+        items from ERPNext under the writer lock but before the transaction,
+        as `order_accept` reads, then records the switch in one transaction."""
+        on = request.body.get("on")
+        if not isinstance(on, bool):
+            return self.error(
+                HTTPStatus.BAD_REQUEST, "the body needs 'on' as true or false"
+            )
+        if not on:
+            return self._transact(ApiServer._refund_booking_off, request)
+        orders = self._config.orders
+        if orders is None:
+            return self._no_orders_section()
+        refusal = self._refund_booking_refusal(request.connection)
+        if refusal is not None:
+            return refusal
+        if order_settings(request.connection).refund_booking_since is not None:
+            return self._refund_booking_answer(request.connection, False, [])
+        try:
+            check_refund_setup(self._erpnext, orders)
+        except OrderSetupError as error:
+            return self.error(
+                HTTPStatus.CONFLICT, f"refund booking cannot go on: {error}"
+            )
+        except ErpNextError as error:
+            return self.error(
+                HTTPStatus.BAD_GATEWAY,
+                f"cannot read the refund items from ERPNext: {error}",
+            )
+        return self._transact(ApiServer._refund_booking_on, request)
+
+    def _refund_booking_refusal(
+        self, connection: sqlite3.Connection
+    ) -> _Response | None:
+        if self._config.orders is None:
+            return self._no_orders_section()
+        mode = order_settings(connection).mode
+        if mode is not OrderMode.ON:
+            return self.error(
+                HTTPStatus.CONFLICT,
+                f"orders are {mode}; refund booking needs orders on",
+            )
+        return None
+
+    def _no_orders_section(self) -> _Response:
+        return self.error(
+            HTTPStatus.CONFLICT,
+            "the configuration has no [orders] section; refund booking needs it",
+        )
+
+    def _refund_booking_on(self, request: _Request) -> _Response:
+        connection = request.connection
+        # Orders or the switch may have changed while ERPNext was read.
+        refusal = self._refund_booking_refusal(connection)
+        if refusal is not None:
+            return refusal
+        if order_settings(connection).refund_booking_since is not None:
+            return self._refund_booking_answer(connection, False, [])
+        since = self._clock()
+        set_refund_booking(connection, since)
+        self.audit_mutation(
+            request, REFUND_BOOKING_ACTION, {"old": None, "new": utc_timestamp(since)}
+        )
+        return self._refund_booking_answer(connection, True, [])
+
+    def _refund_booking_off(self, request: _Request) -> _Response:
+        connection = request.connection
+        was = order_settings(connection).refund_booking_since
+        if was is None:
+            return self._refund_booking_answer(connection, False, [])
+        manual = list(
+            switch_refund_booking_off(
+                connection, self._clock(), self._operator(request)
+            )
+        )
+        self.audit_mutation(
+            request,
+            REFUND_BOOKING_ACTION,
+            {"old": utc_timestamp(was), "new": None, "manual": manual},
+        )
+        return self._refund_booking_answer(connection, True, manual)
+
+    def _refund_booking_answer(
+        self, connection: sqlite3.Connection, changed: bool, manual: list[str]
+    ) -> _Response:
+        since = order_settings(connection).refund_booking_since
+        return self.json(
+            HTTPStatus.OK,
+            {
+                "refund_booking_since": _optional_timestamp(since),
+                "changed": changed,
+                "manual": manual,
+            },
+        )
+
     def _body_order(self, request: _Request) -> StoredOrder | _Response:
         reference = request.body.get("order")
         if not isinstance(reference, str) or not reference:
@@ -1182,6 +1286,9 @@ _ROUTES: Mapping[str, _Route | _WaitingRoute] = {
         "POST", _Access.OPERATOR, ApiServer.order_accept, transaction=False
     ),
     "/order-mode": _Route("POST", _Access.OPERATOR, ApiServer.change_order_mode),
+    "/refund-booking": _Route(
+        "POST", _Access.OPERATOR, ApiServer.change_refund_booking, transaction=False
+    ),
 }
 
 

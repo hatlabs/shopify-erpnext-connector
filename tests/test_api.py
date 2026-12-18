@@ -326,6 +326,7 @@ def test_status_before_the_first_pass(client: httpx.Client) -> None:
         "last_full_pass_at": None,
         "push_lag_seconds": 0,
         "order_mode": "off",
+        "refund_booking_since": None,
         "open_problems": 0,
         "unsent_emails": 0,
     }
@@ -2859,3 +2860,203 @@ def test_order_report_counts_dry_run_placements_and_lists_differences(
             }
         ],
     }
+
+
+# Refund booking
+
+
+def refund_items(documents: FakeDocuments) -> None:
+    documents.add_item("SHIPPING")
+    documents.add_item("ADJUSTMENT")
+
+
+def orders_on(store: sqlite3.Connection) -> None:
+    with transaction(store):
+        set_order_mode(store, OrderMode.ON, NOW - timedelta(hours=1))
+
+
+def post_refund_booking(
+    client: httpx.Client, on: object, token: str = ALICE_TOKEN
+) -> httpx.Response:
+    return client.post("/refund-booking", json={"on": on}, headers=operator(token))
+
+
+def test_refund_booking_goes_on_and_off_audited_and_shown_in_status(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    clock: Clock,
+) -> None:
+    refund_items(documents)
+    orders_on(store)
+
+    on = post_refund_booking(client, True)
+    status = client.get("/status", headers=operator()).json()
+    clock.now = NOW + timedelta(hours=1)
+    off = post_refund_booking(client, False, BOB_TOKEN)
+
+    since = utc_timestamp(NOW)
+    assert on.status_code == off.status_code == 200
+    assert on.json() == {
+        "environment": "staging",
+        "refund_booking_since": since,
+        "changed": True,
+        "manual": [],
+    }
+    assert status["refund_booking_since"] == since
+    assert off.json() == {
+        "environment": "staging",
+        "refund_booking_since": None,
+        "changed": True,
+        "manual": [],
+    }
+    assert audit_rows(store) == [
+        ("alice", "refund-booking", {"old": None, "new": since}),
+        ("bob", "refund-booking", {"old": since, "new": None, "manual": []}),
+    ]
+    status = client.get("/status", headers=operator()).json()
+    assert status["refund_booking_since"] is None
+
+
+def test_refund_booking_set_to_its_state_changes_and_audits_nothing(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    refund_items(documents)
+    orders_on(store)
+    post_refund_booking(client, True)
+    reads = len(documents.requests)
+
+    again = post_refund_booking(client, True)
+    off = post_refund_booking(client, False)
+    off_again = post_refund_booking(client, False)
+
+    assert again.json()["changed"] is False
+    assert again.json()["refund_booking_since"] == utc_timestamp(NOW)
+    assert off.json()["changed"] is True
+    assert off_again.json()["changed"] is False
+    assert len(documents.requests) == reads
+    assert [row[1] for row in audit_rows(store)] == ["refund-booking"] * 2
+
+
+def test_refund_booking_off_makes_a_waiting_refund_manual(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    refund_items(documents)
+    orders_on(store)
+    post_refund_booking(client, True)
+    add_order(store)
+    add_placement(store)
+    agreement = "gid://shopify/RefundAgreement/5"
+    add_event(
+        store,
+        agreement,
+        source="agreement",
+        kind="REFUND",
+        refund="gid://shopify/Refund/9",
+    )
+
+    response = post_refund_booking(client, False)
+
+    assert response.json()["manual"] == [agreement]
+    assert audit_rows(store)[-1][2] == {
+        "old": utc_timestamp(NOW),
+        "new": None,
+        "manual": [agreement],
+    }
+    entry = order_record(store, ORDER_ID)[-1]
+    assert (entry.operator, entry.action) == ("alice", "manual")
+
+
+@pytest.mark.parametrize("on", [None, "on", 1])
+def test_refund_booking_needs_on_as_a_boolean(
+    client: httpx.Client, store: sqlite3.Connection, on: object
+) -> None:
+    response = post_refund_booking(client, on)
+
+    assert response.status_code == 400
+    assert "'on'" in response.json()["error"]
+    assert audit_rows(store) == []
+
+
+def assert_refused(
+    response: httpx.Response, store: sqlite3.Connection, *words: str
+) -> None:
+    assert response.status_code == 409
+    for word in words:
+        assert word in response.json()["error"]
+    assert audit_rows(store) == []
+    assert order_settings(store).refund_booking_since is None
+
+
+def test_refund_booking_needs_orders_on(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    refund_items(documents)
+
+    response = post_refund_booking(client, True)
+
+    assert_refused(response, store, "orders are off")
+    assert documents.requests == []
+
+
+@pytest.mark.parametrize("orders_config", [None])
+def test_refund_booking_needs_an_orders_section(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    assert_refused(post_refund_booking(client, True), store, "[orders]")
+
+
+@pytest.mark.parametrize(
+    "orders_config", [replace(make_orders_config(), adjustment_item=None)]
+)
+def test_refund_booking_needs_the_adjustment_item_set(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    refund_items(documents)
+    orders_on(store)
+
+    response = post_refund_booking(client, True)
+
+    assert_refused(response, store, "orders.adjustment_item is not set")
+
+
+def test_refund_booking_needs_the_adjustment_item_in_erpnext(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    documents.add_item("SHIPPING")
+    orders_on(store)
+
+    response = post_refund_booking(client, True)
+
+    assert_refused(response, store, "Item 'ADJUSTMENT' does not exist in ERPNext")
+
+
+def test_refund_booking_reports_an_erpnext_outage_and_stays_off(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_on(store)
+    documents.down = True
+
+    response = post_refund_booking(client, True)
+
+    assert response.status_code == 502
+    assert "ERPNext" in response.json()["error"]
+    assert audit_rows(store) == []
+    assert order_settings(store).refund_booking_since is None
+
+
+def test_refund_booking_waits_for_a_running_pass(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    worker: FakeWorker,
+) -> None:
+    refund_items(documents)
+    orders_on(store)
+
+    with worker.writer_lock:
+        response = post_refund_booking(client, True)
+
+    assert response.status_code == 503
+    assert documents.requests == []
+    assert order_settings(store).refund_booking_since is None

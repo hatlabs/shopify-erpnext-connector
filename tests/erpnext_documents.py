@@ -113,6 +113,7 @@ class FakeDocuments:
 
     def add_item(self, code: str, *, is_sales_item: int = 1) -> None:
         self.items[code] = {
+            "name": code,
             "item_code": code,
             "is_sales_item": is_sales_item,
             "disabled": 0,
