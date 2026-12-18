@@ -35,7 +35,7 @@ Development store, `manual` gateway:
 - Cancelling with refund after a partial refund returned only the remainder; the earlier returned unit was not repeated. A line's tax was split 1.22 + 1.23 across its two refunds, so the cent remainder lands on the later agreement.
 - Raising a quantity from 1 to 3 at 6.02 each added tax 2.45 where the original line had 1.22: Shopify recomputes the tax of edited lines; amounts must be taken from the agreement.
 - Refund line items (`subtotalSet`) are gross, tax included, while refund shipping lines (`subtotalAmountSet`) are net with tax separate. The agreement's sales are gross for both.
-- Refund and cancel requests asked to restock, yet the resulting refund line items were NO_RESTOCK on cancel and on edits. The orders were created with `inventoryBehaviour: BYPASS`, which may be the cause; not investigated.
+- Refund and cancel requests asked to restock, yet the resulting refund line items were NO_RESTOCK on cancel and on edits. These orders were created with `inventoryBehaviour: BYPASS`. On orders that decrement inventory, edits and the cancellation of an unpaid order gave CANCEL line items when restock was asked (*Refunds, line item quantities and edits on paid orders*).
 - A production edit that added a custom item had a `ProductSale` whose line item has no SKU, and the order's fulfillment then came as two fulfillments one second apart, one holding only the custom item.
 
 ## Paired refund agreements with real gateways
@@ -68,6 +68,7 @@ The second agreement is created later than the first, but carries the first's `h
 | Situation | Sum of agreement sales vs `currentTotalPriceSet` | vs `netPaymentSet` |
 |---|---|---|
 | Placement, edits, line and shipping refunds, cancellations (EUR) | equal after every step | equal once paid |
+| Edit removal on a paid order (EUR) | equal | higher by the removed amount until the cash refund, which adds no agreement; then equal |
 | Amount-only refund (EUR) | lower by the refunded amount: the current total ignores it | equal |
 | Foreign presentment with refunds (production) | differs by cents; on one order where all lines were returned but only part of the money refunded, the current total was 0 and the sales sum the kept money | within 3.37 in the refunds read |
 | Foreign presentment without refunds (production) | equal | 0.01 apart: the payment's shop amount differs from the order's |
@@ -145,7 +146,7 @@ To the development app's token (which has `read_customers`), the order's custome
 Observed on 2026-12-18 at Admin API 2026-10: production orders read only, and development store orders through the `manual` gateway made with `draftOrderComplete` (paid, a SALE) or `orderCreate` with `financialStatus: PENDING` (unpaid), both decrementing inventory.
 
 - **Refund ID on agreements.** `RefundAgreement.refund { id }` names the agreement's refund. Both agreements of every paired production refund named the same refund, through Shopify Payments and PayPal alike. `OrderEditAgreement` has no refund field.
-- **Refund transactions.** `Refund.transactions` is a connection of the refund's REFUND transactions. Every production refund in the 90 days before the read had one, in SUCCESS. A refund that moves no money (an edit that removes units, a cancellation of an unpaid order) has none.
+- **Refund transactions.** `Refund.transactions` is a connection of the refund's REFUND transactions. Each of the nine refunds read on production orders created in the 90 days before the read and refunded or cancelled had one, in SUCCESS. A refund that moves no money (an edit that removes units, a cancellation of an unpaid order) has none.
 - **No `fulfillableQuantity`.** `LineItem` has `quantity`, `currentQuantity`, `unfulfilledQuantity`, `nonFulfillableQuantity` and `refundableQuantity`, and no `fulfillableQuantity`. Below, a line reads quantity / current / unfulfilled / non-fulfillable.
 
 | Action on an unfulfilled line of 3 (or 2) | Line after | Agreement | Refund |
@@ -159,8 +160,8 @@ Observed on 2026-12-18 at Admin API 2026-10: production orders read only, and de
 | Cancel a paid order without refund | **every line q / q / q / 0** | none | none |
 | Refund of fulfilled units (production) | q / 0 / 0 / 0 | paired `RefundAgreement`s | REFUND SUCCESS |
 
-- `unfulfilledQuantity` reached 0 after every action except two. A NO_RESTOCK refund of unfulfilled units leaves them unfulfilled while their current quantity is 0. A paid cancellation without a refund leaves every quantity as it was; only `cancelledAt` and the fulfillment status FULFILLMENT_NOT_REQUIRED show it. Whether the NO_RESTOCK units stay on a fulfillment order was not read (no fulfillment-order scopes).
-- Edits made on decrementing orders returned CANCEL refund line items when restock was asked, unlike the NO_RESTOCK seen on `inventoryBehaviour: BYPASS` orders (*Agreements per action*).
+- `unfulfilledQuantity` fell by exactly the units removed or refunded after every action except two. A NO_RESTOCK refund of unfulfilled units leaves them unfulfilled while their current quantity is 0. A paid cancellation without a refund leaves every quantity as it was; only `cancelledAt` and the fulfillment status FULFILLMENT_NOT_REQUIRED show it. Whether the NO_RESTOCK units stay on a fulfillment order was not read (no fulfillment-order scopes).
+- Edits and the cancellation of an unpaid order, made on decrementing orders, returned CANCEL refund line items when restock was asked, unlike the NO_RESTOCK seen on `inventoryBehaviour: BYPASS` orders (*Agreements per action*).
 - **An edit removal on a paid order** changes no money. The order stays PAID, its current total drops and `totalOutstandingSet` goes negative by the removed amount. Refunding the removed units as line items afterwards was refused ("cannot refund more items than were purchased"), since the edit's own 0.00 refund already holds them. An amount-only `refundCreate` for the removed amount succeeded with a REFUND transaction and **added no agreement**, still none two minutes later; the financial status went to PARTIALLY_REFUNDED and the net payment to the current total. Nothing names the edit from the cash refund or the refund from the edit: they share only the order, the amount and the time. The amount-only refund in *Agreements per action*, on an order with no edit, did add a `RefundAgreement`.
 - `Order.updatedAt` moved on every action above.
 
