@@ -15,12 +15,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from shopify_erpnext_connector.booking import (
-    MADE_BY_HAND,
-    RECORDED_DOCUMENTS,
-    STREAM_FAILURES,
-)
+from shopify_erpnext_connector.booking import MADE_BY_HAND, RECORDED_DOCUMENTS
 from shopify_erpnext_connector.intake import (
+    OPEN_STATUSES,
     ORDER_GID_PREFIX,
     ORDER_REASON,
     EventStatus,
@@ -28,8 +25,11 @@ from shopify_erpnext_connector.intake import (
     StoredEvent,
     StoredOrder,
     append_record,
+    make_manual,
     order_events,
     order_record,
+    resolve_order_problem,
+    resolve_settled,
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
@@ -42,10 +42,12 @@ from shopify_erpnext_connector.reconcile import (
     StandingDocument,
     acceptance_detail,
 )
-from shopify_erpnext_connector.store import utc_timestamp
+from shopify_erpnext_connector.store import set_refund_booking
 
 RERUN_RECORD_ACTION = "rerun"
 SKIP_RECORD_ACTION = "skipped"
+# Intake's record entry of events left to the operator.
+MANUAL_RECORD_ACTION = "manual"
 # The order's ledger column naming each document later bookings use.
 _LEDGER_COLUMNS = {"Sales Order": "sales_order", "Sales Invoice": "sales_invoice"}
 
@@ -115,13 +117,15 @@ def order_documents(
         if entry.detail.get(MADE_BY_HAND):
             continue
         event = entry.detail.get("event")
-        for doctype, key in RECORDED_DOCUMENTS.get(entry.action, ()):
-            name = entry.detail.get(key)
+        for recorded in RECORDED_DOCUMENTS.get(entry.action, ()):
+            name = entry.detail.get(recorded.detail)
             if isinstance(name, str) and name:
                 found.setdefault(
-                    (doctype, name),
+                    (recorded.doctype, name),
                     OrderDocument(
-                        doctype, name, event if isinstance(event, str) else None
+                        recorded.doctype,
+                        name,
+                        event if isinstance(event, str) else None,
                     ),
                 )
     order = stored_order(connection, order_id)
@@ -179,7 +183,7 @@ def rerun_order(
             "UPDATE order_events SET status = ? WHERE order_id = ? AND status = ?",
             (EventStatus.PENDING.value, order_id, EventStatus.FAILED.value),
         )
-    _resolve(connection, ProblemKind.ORDER_EVENT_HALTED, order_id, now)
+    resolve_order_problem(connection, ProblemKind.ORDER_EVENT_HALTED, order_id, now)
     append_record(
         connection,
         order_id,
@@ -221,16 +225,7 @@ def skip_event(
             " WHERE source_id = ? AND state = ?",
             (EventStatus.SKIPPED.value, e.source_id, e.state),
         )
-    remaining = ledger(connection, order_id)
-    for stream, kinds in STREAM_FAILURES.items():
-        if not any(
-            e.event.stream is stream and e.event.status is EventStatus.FAILED
-            for e in remaining
-        ):
-            for kind in kinds:
-                _resolve(connection, kind, order_id, now)
-    if not any(e.halted for e in remaining):
-        _resolve(connection, ProblemKind.ORDER_EVENT_HALTED, order_id, now)
+    resolve_settled(connection, order_id, now)
     keys = tuple(e.key for e in skipped)
     append_record(
         connection,
@@ -241,6 +236,42 @@ def skip_event(
         operator=operator,
     )
     return keys
+
+
+def switch_refund_booking_off(
+    connection: sqlite3.Connection, now: datetime, operator: str
+) -> tuple[str, ...]:
+    """Switch refund booking off and record as manual the open events of
+    each refund waiting for booking, one with an open agreement, so that no
+    refund is booked partly; return their keys. Other events keep their
+    status. Failures and halts left without a failed or halted event are
+    resolved, as a skip resolves them."""
+    set_refund_booking(connection, None)
+    rows = connection.execute(
+        "SELECT order_id, source_id, state FROM order_events e"
+        " WHERE status IN (?, ?) AND json_extract(data, '$.refund') IN ("
+        "  SELECT json_extract(data, '$.refund') FROM order_events"
+        "  WHERE source = ? AND status IN (?, ?)"
+        "  AND json_extract(data, '$.refund') IS NOT NULL)"
+        " ORDER BY order_id, occurred_at, source_id, state",
+        (*OPEN_STATUSES, Source.AGREEMENT.value, *OPEN_STATUSES),
+    ).fetchall()
+    events: dict[str, list[tuple[str, str]]] = {}
+    for order_id, source_id, state in rows:
+        events.setdefault(order_id, []).append((source_id, state))
+    keys: dict[str, list[str]] = {}
+    for order_id, made in events.items():
+        manual = make_manual(connection, order_id, made, now)
+        keys[order_id] = manual
+        append_record(
+            connection,
+            order_id,
+            now,
+            MANUAL_RECORD_ACTION,
+            {"events": manual},
+            operator=operator,
+        )
+    return tuple(key for manual in keys.values() for key in manual)
 
 
 def accept_order(
@@ -269,20 +300,8 @@ def accept_order(
                 f"UPDATE orders SET {column} = ? WHERE order_id = ?",
                 (doc.name, order.order_id),
             )
-    _resolve(connection, ProblemKind.ORDER_DIVERGED, order.order_id, now)
+    resolve_order_problem(connection, ProblemKind.ORDER_DIVERGED, order.order_id, now)
 
 
 def _is_placement(event: StoredEvent) -> bool:
     return event.source is Source.AGREEMENT and event.kind == ORDER_REASON
-
-
-def _resolve(
-    connection: sqlite3.Connection, kind: ProblemKind, order_id: str, now: datetime
-) -> None:
-    """Resolve the order's open problem of `kind`, as `record_check` would,
-    inside the caller's transaction."""
-    connection.execute(
-        "UPDATE problems SET resolved_at = ?, email_pending = 0"
-        " WHERE kind = ? AND subject = ? AND resolved_at IS NULL",
-        (utc_timestamp(now), kind.value, order_id),
-    )

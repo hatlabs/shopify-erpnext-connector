@@ -4,6 +4,7 @@ import signal
 import socket
 import threading
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -24,7 +25,12 @@ from shopify_erpnext_connector.config import DEFAULT_API_PORT, Config, load_conf
 from shopify_erpnext_connector.erpnext import ErpNextClient
 from shopify_erpnext_connector.order_checks import CONNECTOR_KEY_FIELD
 from shopify_erpnext_connector.service import install_stop_handlers, serve
-from shopify_erpnext_connector.store import dry_run, open_store
+from shopify_erpnext_connector.store import (
+    dry_run,
+    open_store,
+    set_refund_booking,
+    transaction,
+)
 from shopify_erpnext_connector.worker import Worker
 
 EXAMPLE_CONFIG = Path(__file__).parent.parent / "config.example.toml"
@@ -442,6 +448,24 @@ def test_order_setup_in_place_lets_the_worker_run(
 
     assert len(runs) == 1
     assert erpnext.requests
+
+
+def test_refund_booking_on_requires_the_refund_items_at_start(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    store = open_store(tmp_path / "connector.sqlite3")
+    with transaction(store):
+        set_refund_booking(store, datetime(2026, 12, 1, tzinfo=UTC))
+    store.close()
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert "orders.adjustment_item is not set; refund booking needs it" in err
+    assert runs == []
 
 
 @pytest.fixture

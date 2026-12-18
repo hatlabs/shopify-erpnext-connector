@@ -23,7 +23,7 @@ from shopify_erpnext_connector.shopify import (
     ShopifyClient,
     ShopifyError,
 )
-from shopify_erpnext_connector.store import StoreError, open_store
+from shopify_erpnext_connector.store import StoreError, open_store, order_settings
 from shopify_erpnext_connector.worker import Worker
 
 CONFIG_PATH_VARIABLE = "CONNECTOR_CONFIG"
@@ -109,7 +109,12 @@ def serve(
             if config.orders is not None:
                 try:
                     shopify.check_order_access()
-                    check_order_setup(erpnext, config.orders)
+                    refund_booking = order_settings(connection).refund_booking_since
+                    check_order_setup(
+                        erpnext,
+                        config.orders,
+                        refund_booking=refund_booking is not None,
+                    )
                 except (OrderAccessError, OrderSetupError) as error:
                     print(f"configuration error: {error}", file=sys.stderr)
                     return os.EX_CONFIG

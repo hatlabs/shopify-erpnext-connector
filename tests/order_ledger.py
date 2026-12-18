@@ -1,6 +1,7 @@
 """An order's rows in the store, written directly: an order, its ledger
 events and its problems, for tests of the operator's order commands."""
 
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 
@@ -65,11 +66,15 @@ def add_event(
     status: EventStatus = EventStatus.PENDING,
     halted: bool = False,
     at: int = 0,
+    refund: str | None = None,
 ) -> None:
+    """An event; one with a `refund` carries that refund's ID, as a refund
+    agreement or refund payment does."""
+    data = {} if refund is None else {"refund": refund}
     store.execute(
         "INSERT INTO order_events (source_id, state, order_id, source, kind, stream,"
         " occurred_at, recorded_at, status, data, halted)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)",
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             source_id,
             state,
@@ -80,6 +85,7 @@ def add_event(
             utc_timestamp(NOW - 10 * SECOND + at * SECOND),
             utc_timestamp(NOW),
             status.value,
+            json.dumps(data),
             int(halted),
         ),
     )

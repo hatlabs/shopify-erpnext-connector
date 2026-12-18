@@ -305,6 +305,12 @@ MIGRATIONS: tuple[str, ...] = (
                 OR (e.source = 'agreement' AND e.kind != 'ORDER')
                 OR (e.source = 'transaction' AND e.kind = 'REFUND')));
     """,
+    """
+    -- When refund booking was switched on; NULL while it is off. Edits,
+    -- refunds and cancellations of connector-owned orders that occur from it
+    -- on wait for booking instead of being left to the operator.
+    ALTER TABLE settings ADD COLUMN refund_booking_since TEXT;
+    """,
 )
 
 # Every table holding rows of one order, keyed by `order_id`.
@@ -437,6 +443,7 @@ class OrderSettings:
     mode: OrderMode
     periods: tuple[OrderPeriod, ...]
     dry_run_started_at: datetime | None
+    refund_booking_since: datetime | None
 
     @property
     def cutover_at(self) -> datetime | None:
@@ -455,8 +462,9 @@ class OrderSettings:
 
 
 def order_settings(connection: sqlite3.Connection) -> OrderSettings:
-    mode, started_at = connection.execute(
-        "SELECT order_mode, order_dry_run_started_at FROM settings"
+    mode, started_at, refunds_since = connection.execute(
+        "SELECT order_mode, order_dry_run_started_at, refund_booking_since"
+        " FROM settings"
     ).fetchone()
     rows = connection.execute(
         "SELECT started_at, ended_at FROM order_periods ORDER BY id"
@@ -472,6 +480,9 @@ def order_settings(connection: sqlite3.Connection) -> OrderSettings:
         ),
         dry_run_started_at=(
             None if started_at is None else parse_utc_timestamp(started_at)
+        ),
+        refund_booking_since=(
+            None if refunds_since is None else parse_utc_timestamp(refunds_since)
         ),
     )
 
@@ -546,6 +557,15 @@ def set_order_mode(
             "UPDATE order_periods SET ended_at = ? WHERE ended_at IS NULL", (stamp,)
         )
     connection.execute("UPDATE settings SET order_mode = ?", (mode.value,))
+
+
+def set_refund_booking(connection: sqlite3.Connection, since: datetime | None) -> None:
+    """Switch refund booking on from `since`, or off with None; call inside
+    the caller's transaction."""
+    connection.execute(
+        "UPDATE settings SET refund_booking_since = ?",
+        (None if since is None else utc_timestamp(since),),
+    )
 
 
 def _open_period(connection: sqlite3.Connection, start: datetime) -> None:

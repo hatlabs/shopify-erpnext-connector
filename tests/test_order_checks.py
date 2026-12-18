@@ -16,6 +16,7 @@ from shopify_erpnext_connector.order_checks import (
     CONNECTOR_KEY_FIELD,
     OrderSetupError,
     check_order_setup,
+    check_refund_setup,
 )
 
 ORDERS = make_orders_config()
@@ -25,15 +26,28 @@ MASTER_DOCTYPES = 6
 KEYED_DOCTYPES = 6
 
 
-def check(erpnext: FakeErpNext, orders: OrdersConfig = ORDERS) -> None:
+def client_of(erpnext: FakeErpNext) -> ErpNextClient:
     http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(erpnext))
-    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
-    check_order_setup(client, orders)
+    return ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
 
 
-def refusal(erpnext: FakeErpNext, orders: OrdersConfig = ORDERS) -> str:
+def check(
+    erpnext: FakeErpNext,
+    orders: OrdersConfig = ORDERS,
+    *,
+    refund_booking: bool = False,
+) -> None:
+    check_order_setup(client_of(erpnext), orders, refund_booking=refund_booking)
+
+
+def refusal(
+    erpnext: FakeErpNext,
+    orders: OrdersConfig = ORDERS,
+    *,
+    refund_booking: bool = False,
+) -> str:
     with pytest.raises(OrderSetupError) as raised:
-        check(erpnext, orders)
+        check(erpnext, orders, refund_booking=refund_booking)
     return str(raised.value)
 
 
@@ -195,7 +209,7 @@ def test_network_failure_reading_metadata_is_not_a_setup_refusal() -> None:
     client = ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
 
     with pytest.raises(ErpNextTransportError):
-        check_order_setup(client, ORDERS)
+        check_order_setup(client, ORDERS, refund_booking=False)
 
 
 def test_journal_entry_is_not_checked() -> None:
@@ -235,6 +249,79 @@ def test_only_the_refund_item_that_is_set_is_checked(unset: str, kept: str) -> N
 
     del erpnext.records["Item"][kept]
     assert f"Item '{kept}' does not exist in ERPNext" in refusal(erpnext, orders)
+
+
+REFUND_ITEM_KEYS = ("shipping_item", "adjustment_item")
+
+
+@pytest.mark.parametrize("unset", REFUND_ITEM_KEYS)
+def test_refund_booking_on_requires_both_refund_items(unset: str) -> None:
+    orders = replace(ORDERS, **{unset: None})
+
+    message = refusal(FakeErpNext(orders), orders, refund_booking=True)
+
+    assert f"orders.{unset} is not set; refund booking needs it" in message
+
+
+def test_refund_booking_on_fails_start_when_the_adjustment_item_is_missing() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    del erpnext.records["Item"]["ADJUSTMENT"]
+
+    message = refusal(erpnext, refund_booking=True)
+
+    assert "Item 'ADJUSTMENT' does not exist in ERPNext" in message
+
+
+def test_refund_booking_on_passes_with_both_refund_items() -> None:
+    check(FakeErpNext(ORDERS), refund_booking=True)
+
+
+def refund_refusal(erpnext: FakeErpNext, orders: OrdersConfig = ORDERS) -> str:
+    with pytest.raises(OrderSetupError) as raised:
+        check_refund_setup(client_of(erpnext), orders)
+    return str(raised.value)
+
+
+def test_refund_setup_reads_only_the_refund_items() -> None:
+    erpnext = FakeErpNext(ORDERS)
+
+    check_refund_setup(client_of(erpnext), ORDERS)
+
+    (request,) = erpnext.requests
+    assert request.url.path == "/api/resource/Item"
+    filters = json.loads(request.url.params["filters"])
+    assert filters == [["name", "in", ["SHIPPING", "ADJUSTMENT"]]]
+
+
+def test_refund_setup_names_every_unset_refund_item_without_reading() -> None:
+    orders = replace(ORDERS, shipping_item=None, adjustment_item=None)
+    erpnext = FakeErpNext(orders)
+
+    message = refund_refusal(erpnext, orders)
+
+    assert "orders.shipping_item is not set" in message
+    assert "orders.adjustment_item is not set" in message
+    assert erpnext.requests == []
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (None, "does not exist in ERPNext"),
+        ({"disabled": 1}, "is disabled"),
+        ({"is_stock_item": 1}, "is a stock item"),
+    ],
+)
+def test_refund_setup_names_an_unusable_adjustment_item(
+    change: dict[str, object] | None, expected: str
+) -> None:
+    erpnext = FakeErpNext(ORDERS)
+    if change is None:
+        del erpnext.records["Item"]["ADJUSTMENT"]
+    else:
+        erpnext.records["Item"]["ADJUSTMENT"].update(change)
+
+    assert f"Item 'ADJUSTMENT' {expected}" in refund_refusal(erpnext)
 
 
 @pytest.mark.parametrize(
@@ -392,6 +479,6 @@ def test_server_error_is_not_a_setup_refusal() -> None:
     client = ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
 
     with pytest.raises(ErpNextHTTPError) as raised:
-        check_order_setup(client, ORDERS)
+        check_order_setup(client, ORDERS, refund_booking=False)
 
     assert not isinstance(raised.value, OrderSetupError)
