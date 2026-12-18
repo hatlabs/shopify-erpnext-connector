@@ -140,10 +140,36 @@ To the development app's token (which has `read_customers`), the order's custome
 - `suggestedRefund` returns one suggested transaction per parent payment transaction, including zero-amount ones.
 - Order events (`Order.events`) carry customer names and email addresses in their messages; they are useful for diagnosis but are personal data.
 
+## Refunds, line item quantities and edits on paid orders
+
+Observed on 2026-12-18 at Admin API 2026-10: production orders read only, and development store orders through the `manual` gateway made with `draftOrderComplete` (paid, a SALE) or `orderCreate` with `financialStatus: PENDING` (unpaid), both decrementing inventory.
+
+- **Refund ID on agreements.** `RefundAgreement.refund { id }` names the agreement's refund. Both agreements of every paired production refund named the same refund, through Shopify Payments and PayPal alike. `OrderEditAgreement` has no refund field.
+- **Refund transactions.** `Refund.transactions` is a connection of the refund's REFUND transactions. Every production refund in the 90 days before the read had one, in SUCCESS. A refund that moves no money (an edit that removes units, a cancellation of an unpaid order) has none.
+- **No `fulfillableQuantity`.** `LineItem` has `quantity`, `currentQuantity`, `unfulfilledQuantity`, `nonFulfillableQuantity` and `refundableQuantity`, and no `fulfillableQuantity`. Below, a line reads quantity / current / unfulfilled / non-fulfillable.
+
+| Action on an unfulfilled line of 3 (or 2) | Line after | Agreement | Refund |
+|---|---|---|---|
+| Edit lowers 3 → 1, unpaid or paid order | 3 / 1 / 1 / 2 | `OrderEditAgreement`, RETURN PRODUCT −2 | 0.00, line item CANCEL, no transaction |
+| Edit lowers 2 → 0 with `restock: false` | 2 / 0 / 0 / 2 | `OrderEditAgreement` | 0.00, line item NO_RESTOCK, no transaction |
+| Refund 2 units, `restockType` CANCEL | 3 / 1 / 1 / 2 | `RefundAgreement` naming the refund | REFUND SUCCESS |
+| Refund 2 units, `restockType` NO_RESTOCK | **2 / 0 / 2 / 2** | the same agreement | the same refund |
+| Cancel an unpaid order, restock | every line q / 0 / 0 / q | `RefundAgreement` naming a 0.00 refund | line items CANCEL, no transaction |
+| Cancel a paid order with refund | every line q / 0 / 0 / q | `RefundAgreement` naming the refund | REFUND SUCCESS for the whole amount |
+| Cancel a paid order without refund | **every line q / q / q / 0** | none | none |
+| Refund of fulfilled units (production) | q / 0 / 0 / 0 | paired `RefundAgreement`s | REFUND SUCCESS |
+
+- `unfulfilledQuantity` reached 0 after every action except two. A NO_RESTOCK refund of unfulfilled units leaves them unfulfilled while their current quantity is 0. A paid cancellation without a refund leaves every quantity as it was; only `cancelledAt` and the fulfillment status FULFILLMENT_NOT_REQUIRED show it. Whether the NO_RESTOCK units stay on a fulfillment order was not read (no fulfillment-order scopes).
+- Edits made on decrementing orders returned CANCEL refund line items when restock was asked, unlike the NO_RESTOCK seen on `inventoryBehaviour: BYPASS` orders (*Agreements per action*).
+- **An edit removal on a paid order** changes no money. The order stays PAID, its current total drops and `totalOutstandingSet` goes negative by the removed amount. Refunding the removed units as line items afterwards was refused ("cannot refund more items than were purchased"), since the edit's own 0.00 refund already holds them. An amount-only `refundCreate` for the removed amount succeeded with a REFUND transaction and **added no agreement**, still none two minutes later; the financial status went to PARTIALLY_REFUNDED and the net payment to the current total. Nothing names the edit from the cash refund or the refund from the edit: they share only the order, the amount and the time. The amount-only refund in *Agreements per action*, on an order with no edit, did add a `RefundAgreement`.
+- `Order.updatedAt` moved on every action above.
+
 ## Not observed
 
 - Paired refund agreements on demand: they need a real payment gateway, which the development store's `manual` gateway is not. Their behaviour above comes from production history only.
 - A REFUND transaction in PENDING or FAILURE state as read through the API, and a voided authorization.
+- Whether units refunded with NO_RESTOCK stay on a fulfillment order, and what a later fulfillment of them looks like.
+- An edit removal on a paid order through Shopify Payments or PayPal, where the refund of the difference may differ from the `manual` gateway's.
 - Partial fulfillment, fulfillment cancellation, and cancelling a fulfilled order (missing fulfillment-order scopes on the development token).
 - A non-null `taxSettings.taxId` and what the production app's token returns for customer fields.
 - Orders with taxes added on top of prices and non-zero tax.
