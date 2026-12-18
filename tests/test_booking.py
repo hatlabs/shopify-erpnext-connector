@@ -3206,6 +3206,45 @@ def test_a_refused_credit_note_fails_while_a_later_sale_books(world: World) -> N
     assert_balanced(world)
 
 
+def test_a_refund_of_units_a_hand_made_return_took_back_fails(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    # Item 1's two units are billed on two rows; the return takes both.
+    world.erpnext.docs["Sales Invoice"].append(
+        {
+            "name": "SI-HAND",
+            "docstatus": 1,
+            "is_return": 1,
+            "return_against": invoice["name"],
+            "items": [
+                {
+                    "name": f"SII-HAND-{n}",
+                    "item_code": item(1),
+                    "qty": -1,
+                    "rate": billed["rate"],
+                    "sales_invoice_item": billed["name"],
+                }
+                for n, billed in enumerate(_items(invoice))
+                if billed["item_code"] == item(1)
+            ],
+        }
+    )
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+
+    result = world.run(REFUNDED + MINUTE)
+
+    assert result == BookingPass(failed=(ORDER_ID,))
+    assert [i["name"] for i in credit_notes(world)] == ["SI-HAND"]
+    assert refund_payments(world) == []
+    assert world.statuses()["gid://shopify/RefundAgreement/900"] is (EventStatus.FAILED)
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Reason"] == (
+        f"Item {item(1)}: 1 returned, 0 left to return"
+        f" on Sales Invoice {invoice['name']}"
+    )
+
+
 def _refund_then_another(order: Refunds) -> datetime:
     """Refund 9 of one unit, then a sale and refund 10 of the shipping a
     minute later; returns when the later ones happened."""
