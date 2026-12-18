@@ -3,8 +3,9 @@
 Intake marks a connector-owned order when it records an edit, refund or
 cancellation of it, and booking marks one whose Sales Order it reopened for a
 late fulfillment. After booking, the check looks at each marked order read
-from Shopify in this pass, so it adds no Shopify reads; an order not read
-waits for its next read, by the poll or by reconciliation.
+from Shopify in this pass, and at each that booking reopened in this pass on
+its last read, which its fulfillment came from, so it adds no Shopify reads;
+any other order waits for its next read, by the poll or by reconciliation.
 
 The ledger's Sales Order is closed, releasing what its undelivered lines
 reserve, once Shopify shows the order cancelled or each line with a current
@@ -66,12 +67,16 @@ _log = logging.getLogger(__name__)
 def close_finished_orders(
     connection: sqlite3.Connection, erpnext: ErpNextClient, now: datetime
 ) -> None:
-    """Close the Sales Orders of the marked orders read at `now` that Shopify
-    has nothing left to fulfil on."""
+    """Close the Sales Orders of the marked orders read or reopened at `now`
+    that Shopify has nothing left to fulfil on."""
+    at = utc_timestamp(now)
     rows = connection.execute(
         "SELECT order_id FROM orders WHERE close_check_due = 1"
-        " AND classification = ? AND read_at = ? ORDER BY order_id",
-        (Classification.CONNECTOR_OWNED.value, utc_timestamp(now)),
+        " AND classification = ? AND (read_at = ? OR EXISTS ("
+        " SELECT 1 FROM order_records r WHERE r.order_id = orders.order_id"
+        " AND r.action = ? AND r.recorded_at = ?))"
+        " ORDER BY order_id",
+        (Classification.CONNECTOR_OWNED.value, at, REOPENED_RECORD_ACTION, at),
     ).fetchall()
     orders = [
         order

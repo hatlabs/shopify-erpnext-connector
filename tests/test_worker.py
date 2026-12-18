@@ -3245,6 +3245,25 @@ def test_a_shipment_cancelled_after_a_cancellation_closes_the_order_again(
     world.store.close()
 
 
+def test_a_reopen_retried_in_a_plain_pass_closes_the_order_again(
+    tmp_path: Path,
+) -> None:
+    world = closed_world(tmp_path)
+    ship_late(world)
+    world.erpnext.documents.status_refusals = 1
+    world.worker.run_pass(BOOKED + 2 * POLL)
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == [order_id(1)]
+
+    world.worker.run_pass(BOOKED + 2 * POLL + MAX_RETRY_BACKOFF)
+
+    assert len(world.erpnext.documents.submitted("Delivery Note")) == 1
+    assert sales_order_status(world) == "Closed"
+    assert not close_check_due(world)
+    # The open Sales Order would reserve its undelivered unit.
+    assert world.shopify.available(1) == 5
+    world.store.close()
+
+
 def test_a_sales_order_closed_outside_the_connector_is_not_reopened(
     tmp_path: Path,
 ) -> None:

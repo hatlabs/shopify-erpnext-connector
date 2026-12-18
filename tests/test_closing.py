@@ -21,7 +21,7 @@ from order_ledger import (
 
 from shopify_erpnext_connector.closing import close_finished_orders
 from shopify_erpnext_connector.erpnext import ErpNextClient
-from shopify_erpnext_connector.intake import EventStatus, order_record
+from shopify_erpnext_connector.intake import EventStatus, append_record, order_record
 from shopify_erpnext_connector.problems import ProblemKind, get_problem
 from shopify_erpnext_connector.store import open_store, utc_timestamp
 
@@ -224,6 +224,22 @@ def test_an_order_not_read_in_the_pass_is_not_checked(
 
     assert documents.requests == []
     assert marked(store)
+
+
+def test_an_order_reopened_in_the_pass_is_checked_on_its_last_read(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed(store, lines=[(0, 1)], read_at=NOW - 2 * SECOND)
+    append_record(store, ORDER_ID, NOW - SECOND, "reopened", {})
+    close_finished_orders(store, erpnext, NOW)
+    assert documents.requests == []
+
+    later = NOW + SECOND
+    append_record(store, ORDER_ID, later, "reopened", {})
+    close_finished_orders(store, erpnext, later)
+
+    assert status(documents) == "Closed"
+    assert not marked(store)
 
 
 def test_an_unmarked_order_is_not_checked(
