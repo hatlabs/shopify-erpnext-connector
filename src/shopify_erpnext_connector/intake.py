@@ -36,11 +36,15 @@ one fails first, and while the order is flagged.
 Every other order is connector-owned. A connector-owned order that gets the
 tag before any of its events was applied becomes ERPNext-first: the tag can
 be added after the order is created. A connector-owned order's placement,
-payments and fulfillments wait as pending for booking. Edits, refunds and
-cancellations of connector-owned orders are not applied automatically: they
-are recorded as manual, in the ledger and the order's record, and raise no
-problem; recording one marks the order for the close check, which closes its
-Sales Order once Shopify has nothing left to fulfil.
+payments and fulfillments wait as pending for booking. Its edits, refunds
+and cancellations are recorded as manual, in the ledger and the order's
+record, raising no problem, unless refund booking can follow them: they
+occurred while refund booking is on, the order has no manual accounting
+event, and the change is a refund whose payments did not all fail, an edit
+that only removes units from an order with no successful sale or capture,
+a refund payment or a cancellation. Those wait as pending. Recording any of
+them marks the order for the close check, which closes its Sales Order once
+Shopify has nothing left to fulfil.
 
 Raw payloads hold customer data and are kept beside the ledger for
 `ORDER_PAYLOAD_RETENTION`. Event data, the per-order record and problems
@@ -111,6 +115,14 @@ FULFILLMENT_KIND = "FULFILLMENT"
 CANCELLATION_KIND = "CANCELLATION"
 CANCELLED_STATE = "CANCELLED"
 _FULFILLED = "SUCCESS"
+_SUCCESS = "SUCCESS"
+_SALE_KINDS = ("SALE", "CAPTURE")
+_FAILED_STATES = ("FAILURE", "ERROR")
+_REFUND_AGREEMENT = "RefundAgreement"
+_EDIT_AGREEMENT = "OrderEditAgreement"
+# A sale's action: units added to the order, or returned from it.
+_ADDED = "ORDER"
+_RETURNED = "RETURN"
 
 _SEARCH_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -392,7 +404,6 @@ def poll_orders(
     periods = settings.intake_periods
     if orders is None or not periods:
         raise ValueError("order intake needs an [orders] section and a cutover")
-    dry = settings.mode is OrderMode.DRY_RUN
     resolve_delivered_notices(connection, now)
     read_ids: list[str] = []
     attempted: set[str] = set()
@@ -405,8 +416,7 @@ def poll_orders(
             shopify,
             gid,
             orders.erpnext_first_tag_prefix,
-            periods,
-            dry,
+            settings,
             now,
             watermark,
         )
@@ -480,8 +490,7 @@ def reread_order(
         shopify,
         gid,
         orders.erpnext_first_tag_prefix,
-        periods,
-        settings.mode is OrderMode.DRY_RUN,
+        settings,
         now,
         None,
     )
@@ -495,8 +504,7 @@ def _take(
     shopify: ShopifyClient,
     gid: str,
     tag_prefix: str,
-    periods: Sequence[OrderPeriod],
-    dry: bool,
+    settings: OrderSettings,
     now: datetime,
     watermark: datetime | None,
 ) -> Reread:
@@ -504,7 +512,7 @@ def _take(
     read, problem = _read_or_problem(shopify, gid)
     with transaction(connection):
         if read is not None:
-            _record_order(connection, read, tag_prefix, periods, dry, now)
+            _record_order(connection, read, tag_prefix, settings, now)
         if problem is not None:
             record_found(connection, [problem], now)
         connection.execute(
@@ -932,11 +940,12 @@ def _record_order(
     connection: sqlite3.Connection,
     read: _OrderRead,
     tag_prefix: str,
-    periods: Sequence[OrderPeriod],
-    dry: bool,
+    settings: OrderSettings,
     now: datetime,
 ) -> None:
     """Record one order read inside the caller's transaction."""
+    periods = settings.intake_periods
+    dry = settings.mode is OrderMode.DRY_RUN
     stamp = utc_timestamp(now)
     tagged = _tagged_sales_orders(read.tags, tag_prefix)
     tag_sales_order = tagged[0] if len(tagged) == 1 else None
@@ -1016,7 +1025,7 @@ def _record_order(
     manual: list[Event] = []
     changed = False
     for event in read.events:
-        status = _initial_status(classification, event, periods)
+        status = _initial_status(connection, read, classification, event, settings)
         inserted = connection.execute(
             "INSERT INTO order_events (source_id, state, order_id, source, kind,"
             " stream, occurred_at, recorded_at, status, data)"
@@ -1063,8 +1072,15 @@ def _classify(
 
 
 def _initial_status(
-    classification: Classification, event: Event, periods: Sequence[OrderPeriod]
+    connection: sqlite3.Connection,
+    read: _OrderRead,
+    classification: Classification,
+    event: Event,
+    settings: OrderSettings,
 ) -> EventStatus:
+    """The status an event is recorded with; earlier events of the same read
+    are already recorded."""
+    periods = settings.intake_periods
     if classification is Classification.ERPNEXT_FIRST:
         return EventStatus.SKIPPED
     if classification is Classification.PRE_CUTOVER:
@@ -1078,8 +1094,66 @@ def _initial_status(
             return EventStatus.MANUAL
         return EventStatus.SKIPPED
     if is_order_change(event):
-        return EventStatus.MANUAL
+        since = settings.refund_booking_since
+        bookable = (
+            since is not None
+            and event.occurred_at >= since
+            and not _has_manual_accounting(connection, read.order_id)
+            and _booking_follows(connection, read, event)
+        )
+        return EventStatus.PENDING if bookable else EventStatus.MANUAL
     return EventStatus.PENDING
+
+
+def _has_manual_accounting(connection: sqlite3.Connection, order_id: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM order_events WHERE order_id = ? AND stream = ?"
+        " AND status = ? LIMIT 1",
+        (order_id, Stream.ACCOUNTING.value, EventStatus.MANUAL.value),
+    ).fetchone()
+    return row is not None
+
+
+def _booking_follows(
+    connection: sqlite3.Connection, read: _OrderRead, event: Event
+) -> bool:
+    """Whether refund booking can follow the order change: a refund agreement
+    of a refund whose payments did not all fail, an edit that only removes
+    units of an order not paid, a refund payment or a cancellation."""
+    if event.source is not Source.AGREEMENT:
+        return True
+    agreement_type = event.data.get("type")
+    if agreement_type == _REFUND_AGREEMENT:
+        refund = next(
+            (r for r in read.refunds if r.refund_id == event.data.get("refund")),
+            None,
+        )
+        return refund is not None and not _payments_all_failed(refund)
+    if agreement_type == _EDIT_AGREEMENT:
+        actions = {_sale_action(sale) for sale in _list(event.data.get("sales"))}
+        if _ADDED in actions:
+            return False
+        return _RETURNED not in actions or not _paid(connection, read.order_id)
+    return False
+
+
+def _payments_all_failed(refund: Refund) -> bool:
+    payments = [t for t in refund.transactions if t.kind == REFUND_KIND]
+    return bool(payments) and all(t.status in _FAILED_STATES for t in payments)
+
+
+def _sale_action(sale: object) -> object:
+    return sale.get("actionType") if isinstance(sale, dict) else None
+
+
+def _paid(connection: sqlite3.Connection, order_id: str) -> bool:
+    """Whether a successful sale or capture of the order is recorded."""
+    row = connection.execute(
+        "SELECT 1 FROM order_events WHERE order_id = ? AND source = ?"
+        " AND kind IN (?, ?) AND state = ? LIMIT 1",
+        (order_id, Source.TRANSACTION.value, *_SALE_KINDS, _SUCCESS),
+    ).fetchone()
+    return row is not None
 
 
 def is_order_change(event: Event) -> bool:
