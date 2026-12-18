@@ -2944,15 +2944,19 @@ class _RefundState(Enum):
 
 
 def _refund_cash(members: Sequence[StoredEvent]) -> Decimal | None:
-    """What the refund's successful payments paid back, None if none."""
-    paid = [
-        _amount(e)
-        for e in members
-        if e.source is Source.TRANSACTION
-        and e.kind == REFUND_KIND
-        and e.state == _SUCCESS
-    ]
-    return sum(paid, Decimal(0)) if paid else None
+    """What the refund's successful payments paid back, None if they paid
+    back nothing."""
+    paid = sum(
+        (
+            _amount(e)
+            for e in members
+            if e.source is Source.TRANSACTION
+            and e.kind == REFUND_KIND
+            and e.state == _SUCCESS
+        ),
+        Decimal(0),
+    )
+    return paid or None
 
 
 def _counts(

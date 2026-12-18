@@ -3481,6 +3481,29 @@ def test_a_zero_refund_payment_books_nothing(world: World) -> None:
     assert_balanced(world)
 
 
+def test_a_refund_paying_back_nothing_is_booked_as_one_without_money(
+    world: World,
+) -> None:
+    order = Refunds(world, paid=False)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8, amount="0.00")])
+
+    world.run(REFUNDED + MINUTE)
+
+    invoice, credit_note = world.erpnext.submitted("Sales Invoice")
+    assert credit_note["grand_total"] == -18.0
+    assert credit_note["update_outstanding_for_self"] == 0
+    assert invoice["outstanding_amount"] == 28.0
+    assert refund_payments(world) == []
+    credited = next(
+        e for e in order_record(world.store, ORDER_ID) if e.action == "credited"
+    )
+    assert "paid back" not in credited.detail
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
 def test_a_refund_that_also_sells_something_is_left_manual(world: World) -> None:
     order = Refunds(world)
     world.run()
