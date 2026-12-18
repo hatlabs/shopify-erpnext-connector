@@ -1,6 +1,6 @@
 {
   "edit_shipping_swap_paid_paypal": {
-    "description": "Paid PayPal order; an edit re-adds and returns the shipping line (net zero), with a refund that has no transactions.",
+    "description": "Paid PayPal order; an edit re-adds and returns the shipping line (net zero), with a refund that has no transactions. Its line carries the SKU CX-M12-PM5A-PW200 that ProductVariant/1 had before the shop renamed it CX-M12-PM5A-PW300, the SKU the later fixtures show.",
     "agreement_sales": "189.52",
     "net_payment": "189.52",
     "order": {
