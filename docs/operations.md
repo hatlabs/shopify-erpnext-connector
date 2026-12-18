@@ -37,6 +37,8 @@ While it is on, an edit, refund or cancellation of a connector-owned order that 
 - any other later agreement, such as a return;
 - every edit, refund and cancellation of an order that already has a `manual` payment, refund, edit or cancellation, and every one that occurred before the switch.
 
+Shopify can give a refund's agreements and payments over several reads, a day apart for Shopify Payments. Whenever an event of a refund is recorded, the refund's waiting events are decided again together: once the order has a `manual` payment, refund, edit or cancellation, or all the refund's refund payments failed, every waiting event of the refund becomes `manual`, the order's record lists them, and their failures and halts are resolved as a skip resolves them. No refund is booked partly.
+
 Payments and fulfillments are booked as before, also past a waiting refund. `refund-booking off` makes the events recorded from then on `manual` again, and records as `manual` the open events of each refund still waiting to be booked, so that no refund is booked partly; the command lists them, and the order's record shows them with the operator's name. Other recorded events keep their status.
 
 ### Problems

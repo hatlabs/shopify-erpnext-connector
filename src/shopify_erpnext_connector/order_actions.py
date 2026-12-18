@@ -15,12 +15,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from shopify_erpnext_connector.booking import (
-    MADE_BY_HAND,
-    RECORDED_DOCUMENTS,
-    STREAM_FAILURES,
-)
+from shopify_erpnext_connector.booking import MADE_BY_HAND, RECORDED_DOCUMENTS
 from shopify_erpnext_connector.intake import (
+    OPEN_STATUSES,
     ORDER_GID_PREFIX,
     ORDER_REASON,
     EventStatus,
@@ -28,8 +25,11 @@ from shopify_erpnext_connector.intake import (
     StoredEvent,
     StoredOrder,
     append_record,
+    make_manual,
     order_events,
     order_record,
+    resolve_order_problem,
+    resolve_settled,
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
@@ -42,13 +42,12 @@ from shopify_erpnext_connector.reconcile import (
     StandingDocument,
     acceptance_detail,
 )
-from shopify_erpnext_connector.store import set_refund_booking, utc_timestamp
+from shopify_erpnext_connector.store import set_refund_booking
 
 RERUN_RECORD_ACTION = "rerun"
 SKIP_RECORD_ACTION = "skipped"
 # Intake's record entry of events left to the operator.
 MANUAL_RECORD_ACTION = "manual"
-_OPEN_STATUSES = (EventStatus.PENDING.value, EventStatus.FAILED.value)
 # The order's ledger column naming each document later bookings use.
 _LEDGER_COLUMNS = {"Sales Order": "sales_order", "Sales Invoice": "sales_invoice"}
 
@@ -184,7 +183,7 @@ def rerun_order(
             "UPDATE order_events SET status = ? WHERE order_id = ? AND status = ?",
             (EventStatus.PENDING.value, order_id, EventStatus.FAILED.value),
         )
-    _resolve(connection, ProblemKind.ORDER_EVENT_HALTED, order_id, now)
+    resolve_order_problem(connection, ProblemKind.ORDER_EVENT_HALTED, order_id, now)
     append_record(
         connection,
         order_id,
@@ -226,7 +225,7 @@ def skip_event(
             " WHERE source_id = ? AND state = ?",
             (EventStatus.SKIPPED.value, e.source_id, e.state),
         )
-    _resolve_settled(connection, order_id, now)
+    resolve_settled(connection, order_id, now)
     keys = tuple(e.key for e in skipped)
     append_record(
         connection,
@@ -255,20 +254,15 @@ def switch_refund_booking_off(
         "  WHERE source = ? AND status IN (?, ?)"
         "  AND json_extract(data, '$.refund') IS NOT NULL)"
         " ORDER BY order_id, occurred_at, source_id, state",
-        (*_OPEN_STATUSES, Source.AGREEMENT.value, *_OPEN_STATUSES),
+        (*OPEN_STATUSES, Source.AGREEMENT.value, *OPEN_STATUSES),
     ).fetchall()
-    keys: dict[str, list[str]] = {}
+    events: dict[str, list[tuple[str, str]]] = {}
     for order_id, source_id, state in rows:
-        connection.execute(
-            "UPDATE order_events SET status = ?, halted = 0"
-            " WHERE source_id = ? AND state = ?",
-            (EventStatus.MANUAL.value, source_id, state),
-        )
-        keys.setdefault(order_id, []).append(
-            f"{source_id}#{state}" if state else source_id
-        )
-    for order_id, manual in keys.items():
-        _resolve_settled(connection, order_id, now)
+        events.setdefault(order_id, []).append((source_id, state))
+    keys: dict[str, list[str]] = {}
+    for order_id, made in events.items():
+        manual = make_manual(connection, order_id, made, now)
+        keys[order_id] = manual
         append_record(
             connection,
             order_id,
@@ -278,23 +272,6 @@ def switch_refund_booking_off(
             operator=operator,
         )
     return tuple(key for manual in keys.values() for key in manual)
-
-
-def _resolve_settled(
-    connection: sqlite3.Connection, order_id: str, now: datetime
-) -> None:
-    """Resolve the order's stream failures left without a failed event, and
-    its halt once no event is halted."""
-    remaining = ledger(connection, order_id)
-    for stream, kinds in STREAM_FAILURES.items():
-        if not any(
-            e.event.stream is stream and e.event.status is EventStatus.FAILED
-            for e in remaining
-        ):
-            for kind in kinds:
-                _resolve(connection, kind, order_id, now)
-    if not any(e.halted for e in remaining):
-        _resolve(connection, ProblemKind.ORDER_EVENT_HALTED, order_id, now)
 
 
 def accept_order(
@@ -323,20 +300,8 @@ def accept_order(
                 f"UPDATE orders SET {column} = ? WHERE order_id = ?",
                 (doc.name, order.order_id),
             )
-    _resolve(connection, ProblemKind.ORDER_DIVERGED, order.order_id, now)
+    resolve_order_problem(connection, ProblemKind.ORDER_DIVERGED, order.order_id, now)
 
 
 def _is_placement(event: StoredEvent) -> bool:
     return event.source is Source.AGREEMENT and event.kind == ORDER_REASON
-
-
-def _resolve(
-    connection: sqlite3.Connection, kind: ProblemKind, order_id: str, now: datetime
-) -> None:
-    """Resolve the order's open problem of `kind`, as `record_check` would,
-    inside the caller's transaction."""
-    connection.execute(
-        "UPDATE problems SET resolved_at = ?, email_pending = 0"
-        " WHERE kind = ? AND subject = ? AND resolved_at IS NULL",
-        (utc_timestamp(now), kind.value, order_id),
-    )

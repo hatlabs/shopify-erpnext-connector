@@ -50,9 +50,11 @@ from shopify_erpnext_connector.intake import (
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
+    Problem,
     ProblemKind,
     StoredProblem,
     open_problems,
+    record_found,
 )
 from shopify_erpnext_connector.shopify import ShopifyClient, ShopifyError
 from shopify_erpnext_connector.store import (
@@ -1827,6 +1829,156 @@ def test_a_refund_waiting_for_its_payment_is_pending(world: World) -> None:
     world.poll()
 
     assert status_of(world, REFUND_AGREEMENT) is EventStatus.PENDING
+
+
+def refund_read_in_parts(
+    world: World, at: datetime, second_status: str, *, edit: bool
+) -> None:
+    """Refund 9 read as Shopify Payments gives it: its first agreement with
+    its payment PENDING, then, a read later, its paired agreement with the
+    payment in `second_status`; if `edit`, an edit adding a line is read in
+    between."""
+    refunded_at = at + MINUTE
+    paid = transaction(1001, "SALE", "SUCCESS", at)
+    waiting = transaction(8, "REFUND", "PENDING", refunded_at, "-10.00")
+    first = [agreement(1, "ORDER", at), agreement(2, "REFUND", refunded_at, refund=9)]
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=at,
+            updated_at=refunded_at,
+            agreements=first,
+            transactions=[paid, waiting],
+            refunds=[refund(9, refunded_at, [waiting])],
+        )
+    )
+    world.poll()
+    if edit:
+        first.append(agreement(4, "ORDER_EDIT", at + 2 * MINUTE, ADDITION))
+        world.shop.update(1001, at + 2 * MINUTE, agreements=first)
+        world.poll(NOW + SECOND)
+    settled_at = at + 3 * MINUTE
+    settled = transaction(8, "REFUND", second_status, settled_at, "-10.00")
+    world.shop.update(
+        1001,
+        settled_at,
+        agreements=[*first, agreement(3, "REFUND", settled_at, refund=9)],
+        transactions=[paid, waiting, settled],
+        refunds=[refund(9, refunded_at, [settled])],
+    )
+
+
+def refund_statuses(world: World, settled: str) -> list[EventStatus]:
+    keys = (
+        REFUND_AGREEMENT,
+        PAIRED_AGREEMENT,
+        f"{REFUND_PAYMENT}#PENDING",
+        f"{REFUND_PAYMENT}#{settled}",
+    )
+    return [status_of(world, key) for key in keys]
+
+
+def test_a_refund_read_in_parts_around_a_manual_edit_is_all_manual(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    refund_read_in_parts(world, at, "SUCCESS", edit=True)
+    assert status_of(world, REFUND_AGREEMENT) is EventStatus.PENDING
+
+    world.poll(NOW + 2 * SECOND)
+
+    assert refund_statuses(world, "SUCCESS") == [EventStatus.MANUAL] * 4
+    assert open_problems(world.store) == []
+
+
+def test_a_refund_whose_payment_fails_after_a_pending_read_is_all_manual(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    refund_read_in_parts(world, at, "FAILURE", edit=False)
+    halt_waiting_payment(world)
+
+    world.poll(NOW + 2 * SECOND)
+
+    assert refund_statuses(world, "FAILURE") == [EventStatus.MANUAL] * 4
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert world.open_of(ProblemKind.ORDER_EVENT_HALTED) == []
+    halted = world.store.execute(
+        "SELECT 1 FROM order_events WHERE halted = 1"
+    ).fetchall()
+    assert halted == []
+    manual = [e for e in order_record(world.store, "1001") if e.action == "manual"]
+    assert manual[-1].detail == {
+        "events": [
+            PAIRED_AGREEMENT,
+            f"{REFUND_PAYMENT}#FAILURE",
+            f"{REFUND_PAYMENT}#PENDING",
+            REFUND_AGREEMENT,
+        ]
+    }
+
+
+def halt_waiting_payment(world: World) -> None:
+    """Have the refund's PENDING payment failed and halted, with the
+    problems booking opens for that."""
+    with store_transaction(world.store):
+        world.store.execute(
+            "UPDATE order_events SET status = ?, halted = 1"
+            " WHERE source_id = ? AND state = 'PENDING'",
+            (EventStatus.FAILED.value, REFUND_PAYMENT),
+        )
+        record_found(
+            world.store,
+            [
+                Problem(kind, "1001", {"Reason": "test"})
+                for kind in (
+                    ProblemKind.ORDER_EVENT_FAILED,
+                    ProblemKind.ORDER_EVENT_HALTED,
+                )
+            ],
+            NOW,
+        )
+
+
+def test_a_failed_refund_payment_read_before_its_agreements_is_all_manual(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    refunded_at = at + MINUTE
+    failed = transaction(8, "REFUND", "FAILURE", refunded_at - SECOND, "-10.00")
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=at,
+            updated_at=refunded_at,
+            agreements=[
+                agreement(1, "ORDER", at),
+                agreement(2, "REFUND", refunded_at, refund=9),
+                agreement(3, "REFUND", refunded_at, refund=9),
+            ],
+            transactions=[transaction(1001, "SALE", "SUCCESS", at), failed],
+            refunds=[refund(9, refunded_at, [failed])],
+        )
+    )
+
+    world.poll()
+
+    assert status_of(world, f"{REFUND_PAYMENT}#FAILURE") is EventStatus.MANUAL
+    assert status_of(world, REFUND_AGREEMENT) is EventStatus.MANUAL
+    assert status_of(world, PAIRED_AGREEMENT) is EventStatus.MANUAL
+
+
+def test_a_refund_read_in_parts_that_settles_stays_pending(world: World) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    refund_read_in_parts(world, at, "SUCCESS", edit=False)
+
+    world.poll(NOW + 2 * SECOND)
+
+    assert refund_statuses(world, "SUCCESS") == [EventStatus.PENDING] * 4
 
 
 @pytest.mark.parametrize(

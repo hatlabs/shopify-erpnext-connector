@@ -73,6 +73,7 @@ from shopify_erpnext_connector.erpnext import (
 from shopify_erpnext_connector.intake import (
     CANCELLED_STATE,
     ORDER_REASON,
+    STREAM_FAILURES,
     Classification,
     EventStatus,
     RecordEntry,
@@ -997,15 +998,6 @@ class _Shortfall(BookingBlocked):
 
 
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
-# The problems a failed event of each stream opens, the first unless it is a
-# stock shortfall; once none of the stream's events has failed, all resolve.
-STREAM_FAILURES = {
-    Stream.ACCOUNTING: (ProblemKind.ORDER_EVENT_FAILED,),
-    Stream.FULFILLMENT: (
-        ProblemKind.ORDER_DELIVERY_FAILED,
-        ProblemKind.ORDER_STOCK_SHORTFALL,
-    ),
-}
 # How Frappe names the exception for a stock ledger that would go negative
 # (`NegativeStockError` in erpnext/stock/stock_ledger.py, a ValidationError).
 _NEGATIVE_STOCK = "NegativeStockError"

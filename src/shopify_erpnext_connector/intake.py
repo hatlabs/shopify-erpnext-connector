@@ -42,7 +42,10 @@ record, raising no problem, unless refund booking can follow them: they
 occurred while refund booking is on, the order has no manual accounting
 event, and the change is a refund whose payments did not all fail, an edit
 that only removes units from an order with no successful sale or capture,
-a refund payment or a cancellation. Those wait as pending. Recording any of
+a refund payment or a cancellation. Those wait as pending. While refund
+booking is on, recording an event of a refund decides the refund's open
+events again together, making them all manual once booking cannot follow
+the refund, so no refund is booked partly. Recording any of
 them marks the order for the close check, which closes its Sales Order once
 Shopify has nothing left to fulfil.
 
@@ -239,6 +242,17 @@ class Stream(StrEnum):
     FULFILLMENT = "fulfillment"
 
 
+# The problems a failed event of each stream opens, the first unless it is a
+# stock shortfall; once none of the stream's events has failed, all resolve.
+STREAM_FAILURES = {
+    Stream.ACCOUNTING: (ProblemKind.ORDER_EVENT_FAILED,),
+    Stream.FULFILLMENT: (
+        ProblemKind.ORDER_DELIVERY_FAILED,
+        ProblemKind.ORDER_STOCK_SHORTFALL,
+    ),
+}
+
+
 class Source(StrEnum):
     AGREEMENT = "agreement"
     TRANSACTION = "transaction"
@@ -253,6 +267,10 @@ class EventStatus(StrEnum):
     SKIPPED = "skipped"
     # Left for handling by hand and never applied.
     MANUAL = "manual"
+
+
+# An event booking may still apply.
+OPEN_STATUSES = (EventStatus.PENDING.value, EventStatus.FAILED.value)
 
 
 # Within a stream, events of one time apply in this order of source.
@@ -1022,7 +1040,8 @@ def _record_order(
         )
     _store_order_state(connection, read)
     _store_payload(connection, read, stamp)
-    manual: list[Event] = []
+    manual: list[str] = []
+    refunds: set[str] = set()
     changed = False
     for event in read.events:
         status = _initial_status(connection, read, classification, event, settings)
@@ -1045,13 +1064,98 @@ def _record_order(
             ),
         ).rowcount
         if inserted and status is EventStatus.MANUAL:
-            manual.append(event)
+            manual.append(event.key)
+        refund = event.data.get("refund")
+        if inserted and isinstance(refund, str):
+            refunds.add(refund)
         changed = changed or bool(inserted) and is_order_change(event)
     if changed and classification is Classification.CONNECTOR_OWNED:
         mark_close_check(connection, read.order_id)
+    if settings.refund_booking_since is not None:
+        for refund in sorted(refunds):
+            manual += _redecide_refund(connection, read, refund, now)
     if manual:
-        keys = [event.key for event in manual]
-        append_record(connection, read.order_id, now, "manual", {"events": keys})
+        append_record(connection, read.order_id, now, "manual", {"events": manual})
+
+
+def _redecide_refund(
+    connection: sqlite3.Connection, read: _OrderRead, refund_id: str, now: datetime
+) -> list[str]:
+    """Make the refund's open events manual together once booking cannot
+    follow it: the order has a manual accounting event, or all the refund's
+    payments failed. Each event is decided when first recorded and a refund
+    is read in parts, so without this half a refund could be booked. Return
+    the keys made manual."""
+    refund = next((r for r in read.refunds if r.refund_id == refund_id), None)
+    if not _has_manual_accounting(connection, read.order_id) and not (
+        refund is not None and _payments_all_failed(refund)
+    ):
+        return []
+    rows = connection.execute(
+        "SELECT source_id, state FROM order_events"
+        " WHERE order_id = ? AND status IN (?, ?)"
+        " AND json_extract(data, '$.refund') = ?"
+        " ORDER BY occurred_at, source_id, state",
+        (read.order_id, *OPEN_STATUSES, refund_id),
+    ).fetchall()
+    return make_manual(connection, read.order_id, rows, now)
+
+
+def make_manual(
+    connection: sqlite3.Connection,
+    order_id: str,
+    events: Sequence[tuple[str, str]],
+    now: datetime,
+) -> list[str]:
+    """Record the order's `events`, (source ID, state) pairs, as manual and
+    not halted, and resolve the failures and halt that leaves without a
+    failed or halted event, inside the caller's transaction; return their
+    keys."""
+    for source_id, state in events:
+        connection.execute(
+            "UPDATE order_events SET status = ?, halted = 0"
+            " WHERE source_id = ? AND state = ?",
+            (EventStatus.MANUAL.value, source_id, state),
+        )
+    if events:
+        resolve_settled(connection, order_id, now)
+    return [
+        f"{source_id}#{state}" if state else source_id for source_id, state in events
+    ]
+
+
+def resolve_settled(
+    connection: sqlite3.Connection, order_id: str, now: datetime
+) -> None:
+    """Resolve the order's stream failures left without a failed event, and
+    its halt once no event is halted, inside the caller's transaction."""
+    for stream, kinds in STREAM_FAILURES.items():
+        failed = connection.execute(
+            "SELECT 1 FROM order_events WHERE order_id = ? AND stream = ?"
+            " AND status = ? LIMIT 1",
+            (order_id, stream.value, EventStatus.FAILED.value),
+        ).fetchone()
+        if failed is None:
+            for kind in kinds:
+                resolve_order_problem(connection, kind, order_id, now)
+    halted = connection.execute(
+        "SELECT 1 FROM order_events WHERE order_id = ? AND halted = 1 LIMIT 1",
+        (order_id,),
+    ).fetchone()
+    if halted is None:
+        resolve_order_problem(connection, ProblemKind.ORDER_EVENT_HALTED, order_id, now)
+
+
+def resolve_order_problem(
+    connection: sqlite3.Connection, kind: ProblemKind, order_id: str, now: datetime
+) -> None:
+    """Resolve the order's open problem of `kind`, as `record_check` would,
+    inside the caller's transaction."""
+    connection.execute(
+        "UPDATE problems SET resolved_at = ?, email_pending = 0"
+        " WHERE kind = ? AND subject = ? AND resolved_at IS NULL",
+        (utc_timestamp(now), kind.value, order_id),
+    )
 
 
 def _classify(
