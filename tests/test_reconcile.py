@@ -28,6 +28,7 @@ from test_booking import (
     REFUNDED,
     SETTLED,
     SHIPPING_BACK,
+    SHIPPING_SWAP,
     Refunds,
     World,
     credit_notes,
@@ -1505,7 +1506,9 @@ def test_a_new_payment_of_a_credited_refund_books_after_a_skip(
 
     world.run(later + MINUTE)
 
-    assert world.statuses()[EXTRA_PAYMENT] is EventStatus.APPLIED
+    statuses = world.statuses()
+    assert statuses[EXTRA_PAYMENT] is EventStatus.APPLIED
+    assert statuses[REFUND_PAYMENT] is EventStatus.SKIPPED
     assert [p["paid_amount"] for p in refund_payments(world)] == [10.0, 5.0]
     assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
     assert open_problems(world.store) == []
@@ -1526,6 +1529,40 @@ def test_another_refund_after_a_skipped_credited_payment_is_manual(
     statuses = world.statuses()
     assert statuses[NEXT_AGREEMENT] is EventStatus.MANUAL
     assert statuses[NEXT_PAYMENT] is EventStatus.MANUAL
+
+
+EDIT = "gid://shopify/OrderEditAgreement/500"
+CANCELLATION = "gid://shopify/Order/1001#CANCELLED"
+
+
+def test_an_edit_after_a_skipped_credited_payment_is_manual(world: World) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    later = SKIPPED_AT + MINUTE
+    order.agreements.append(agreement(500, "ORDER_EDIT", later, SHIPPING_SWAP))
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[EDIT] is EventStatus.MANUAL
+    assert statuses[SECOND_PAYMENT] is EventStatus.APPLIED
+    assert open_problems(world.store) == []
+
+
+def test_a_cancellation_after_a_skipped_credited_payment_is_manual(
+    world: World,
+) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    later = SKIPPED_AT + MINUTE
+    order.cancelled_at = later
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[CANCELLATION] is EventStatus.MANUAL
+    assert statuses[SECOND_PAYMENT] is EventStatus.APPLIED
+    assert open_problems(world.store) == []
 
 
 PLACEMENT = "gid://shopify/OrderAgreement/1001"
