@@ -3,8 +3,8 @@
 Each poll lists the orders whose `updatedAt` is at or after the watermark
 less `ORDER_POLL_OVERLAP`, or at or after the first cutover without a
 watermark, and reads each one whose `updatedAt` moved since it was last read
-in full: its agreements with all their sales, its transactions and
-fulfillments. It
+in full: its agreements with all their sales, its transactions,
+fulfillments, refunds and line items, and its net payment. It
 reads at most `ORDER_READ_LIMIT` orders; the next poll goes on. An
 order, its payload, its new events and the watermark are written in one
 transaction, so a pass that fails midway resumes from the order it was on.
@@ -17,6 +17,11 @@ ID, a transaction or fulfillment by its ID and status, so a state change is a
 new event, and a cancellation by the order's ID. A paid order cancelled
 without a refund leaves only `cancelledAt`, so the cancellation is derived
 from it. An event is inserted once; reading it again changes nothing.
+A refund agreement's event keeps its refund's ID, and a transaction's event
+the refund that lists it. What does change is kept beside the events and
+replaced on each read: each refund with its transactions' statuses, the
+order's line items with their current and unfulfilled quantities, its
+fulfillments' IDs and its net payment.
 
 An order is classified when first read, by the periods in which the
 connector owned new orders: from a cutover to when orders were turned off.
@@ -48,10 +53,12 @@ import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from enum import Enum, StrEnum
 
 from shopify_erpnext_connector.config import Config
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
+from shopify_erpnext_connector.numeric import is_integer
 from shopify_erpnext_connector.problems import (
     Problem,
     ProblemKind,
@@ -84,11 +91,15 @@ ORDER_READ_LIMIT = 50
 # The agreement and sale page sizes unit 1 read whole orders with.
 AGREEMENT_PAGE_SIZE = 50
 SALE_PAGE_SIZE = 50
-# Order transactions and fulfillments are plain lists, not pageable: an order
-# reaching a limit cannot be read whole.
+# Order transactions, fulfillments and refunds are plain lists, not
+# pageable: an order reaching a limit cannot be read whole. Fulfillment
+# lines, refund transactions and line items are read in one page.
 TRANSACTION_LIMIT = 50
 FULFILLMENT_LIMIT = 20
 FULFILLMENT_LINE_LIMIT = 50
+REFUND_LIMIT = 20
+REFUND_TRANSACTION_LIMIT = 10
+LINE_ITEM_LIMIT = 50
 # Sales Order names per ERPNext request, keeping the `in` filter's URL short.
 SALES_ORDER_CHUNK_SIZE = 100
 
@@ -119,6 +130,7 @@ _AGREEMENTS = f"""
     cursor
     node {{
       __typename id happenedAt reason
+      ... on RefundAgreement {{ refund {{ id }} }}
       sales(first: $salesFirst) {{ nodes {{ {_SALE_FIELDS} }} {_PAGE_INFO} }}
     }}
   }}
@@ -142,6 +154,7 @@ query IntakeOrder($id: ID!, $agreementsFirst: Int!, $salesFirst: Int!) {{
     email
     originalTotalPriceSet {{ {_MONEY} }}
     totalTaxSet {{ {_MONEY} }}
+    netPaymentSet {{ {_MONEY} }}
     customer {{ id firstName lastName email taxSettings {{ taxId }} }}
     billingAddress {{ {_ADDRESS} }}
     shippingAddress {{ {_ADDRESS} }}
@@ -157,6 +170,17 @@ query IntakeOrder($id: ID!, $agreementsFirst: Int!, $salesFirst: Int!) {{
         nodes {{ lineItem {{ id }} quantity }}
         pageInfo {{ hasNextPage }}
       }}
+    }}
+    refunds(first: {REFUND_LIMIT}) {{
+      id createdAt
+      transactions(first: {REFUND_TRANSACTION_LIMIT}) {{
+        nodes {{ id kind status }}
+        pageInfo {{ hasNextPage }}
+      }}
+    }}
+    lineItems(first: {LINE_ITEM_LIMIT}) {{
+      nodes {{ id currentQuantity unfulfilledQuantity }}
+      pageInfo {{ hasNextPage }}
     }}
   }}
 }}
@@ -256,13 +280,40 @@ class StoredEvent(Event):
 
 
 @dataclass(frozen=True)
+class LineItem:
+    line_item_id: str
+    current_quantity: int
+    unfulfilled_quantity: int
+
+
+@dataclass(frozen=True)
+class RefundTransaction:
+    transaction_id: str
+    kind: str
+    status: str
+
+
+@dataclass(frozen=True)
+class Refund:
+    refund_id: str
+    created_at: datetime
+    transactions: tuple[RefundTransaction, ...]
+
+
+@dataclass(frozen=True)
 class StoredOrder:
+    """An order; its line items, fulfillment IDs and net payment are those
+    of its last read, None if it was not read since they were kept."""
+
     order_id: str
     name: str
     created_at: datetime
     classification: Classification
     sales_order: str | None
     dry_run: bool
+    line_items: tuple[LineItem, ...] | None
+    fulfillment_ids: tuple[str, ...] | None
+    net_payment: Decimal | None
 
 
 @dataclass(frozen=True)
@@ -289,6 +340,10 @@ class _OrderRead:
     updated_at: datetime
     tags: tuple[str, ...]
     events: tuple[Event, ...]
+    refunds: tuple[Refund, ...]
+    line_items: tuple[LineItem, ...]
+    fulfillment_ids: tuple[str, ...]
+    net_payment: Decimal
     payload: Mapping[str, object]
 
 
@@ -464,13 +519,23 @@ def _take(
 
 def stored_order(connection: sqlite3.Connection, order_id: str) -> StoredOrder | None:
     row = connection.execute(
-        "SELECT order_id, name, created_at, classification, sales_order, dry_run"
-        " FROM orders WHERE order_id = ?",
+        "SELECT order_id, name, created_at, classification, sales_order, dry_run,"
+        " line_items, fulfillment_ids, net_payment FROM orders WHERE order_id = ?",
         (order_id,),
     ).fetchone()
     if row is None:
         return None
-    order_id, name, created_at, classification, sales_order, dry_run = row
+    (
+        order_id,
+        name,
+        created_at,
+        classification,
+        sales_order,
+        dry_run,
+        line_items,
+        fulfillment_ids,
+        net_payment,
+    ) = row
     return StoredOrder(
         order_id=order_id,
         name=name,
@@ -478,7 +543,37 @@ def stored_order(connection: sqlite3.Connection, order_id: str) -> StoredOrder |
         classification=Classification(classification),
         sales_order=sales_order,
         dry_run=bool(dry_run),
+        line_items=None
+        if line_items is None
+        else tuple(
+            LineItem(line["id"], line["current_quantity"], line["unfulfilled_quantity"])
+            for line in json.loads(line_items)
+        ),
+        fulfillment_ids=None
+        if fulfillment_ids is None
+        else tuple(json.loads(fulfillment_ids)),
+        net_payment=None if net_payment is None else Decimal(net_payment),
     )
+
+
+def order_refunds(connection: sqlite3.Connection, order_id: str) -> list[Refund]:
+    """The order's refunds as last read, oldest first."""
+    rows = connection.execute(
+        "SELECT refund_id, created_at, transactions FROM order_refunds"
+        " WHERE order_id = ? ORDER BY created_at, refund_id",
+        (order_id,),
+    ).fetchall()
+    return [
+        Refund(
+            refund_id=refund_id,
+            created_at=parse_utc_timestamp(created_at),
+            transactions=tuple(
+                RefundTransaction(t["id"], t["kind"], t["status"])
+                for t in json.loads(transactions)
+            ),
+        )
+        for refund_id, created_at, transactions in rows
+    ]
 
 
 def held_order_ids(connection: sqlite3.Connection) -> set[str]:
@@ -618,6 +713,8 @@ def _read_order(shopify: ShopifyClient, gid: str) -> _OrderRead | None:
     agreements = _all_agreements(shopify, gid, _dict(order.get("agreements")))
     payload = {**order, "agreements": agreements}
     order_id = _order_id(order)
+    refunds = _refunds(order)
+    events = _events(order, agreements, refunds)
     return _OrderRead(
         gid=_str(order, "id"),
         order_id=order_id,
@@ -625,8 +722,53 @@ def _read_order(shopify: ShopifyClient, gid: str) -> _OrderRead | None:
         created_at=_time(order, "createdAt"),
         updated_at=_time(order, "updatedAt"),
         tags=tuple(_text(tag) for tag in _list(order.get("tags"))),
-        events=_events(order, agreements),
+        events=events,
+        refunds=refunds,
+        line_items=_line_items(order),
+        fulfillment_ids=tuple(
+            _str(_dict(item), "id") for item in _list(order.get("fulfillments"))
+        ),
+        net_payment=_amount(_dict(order.get("netPaymentSet"))),
         payload=payload,
+    )
+
+
+def _refunds(order: Mapping[str, object]) -> tuple[Refund, ...]:
+    refunds = _list(order.get("refunds"))
+    if len(refunds) >= REFUND_LIMIT:
+        raise _too_many(order, "refunds")
+    read: list[Refund] = []
+    for item in refunds:
+        node = _dict(item)
+        page = _dict(node.get("transactions"))
+        if _dict(page.get("pageInfo")).get("hasNextPage") is not False:
+            raise _too_many(order, "refund transactions")
+        transactions = (_dict(t) for t in _list(page.get("nodes")))
+        read.append(
+            Refund(
+                refund_id=_str(node, "id"),
+                created_at=_time(node, "createdAt"),
+                transactions=tuple(
+                    RefundTransaction(_str(t, "id"), _str(t, "kind"), _str(t, "status"))
+                    for t in transactions
+                ),
+            )
+        )
+    return tuple(read)
+
+
+def _line_items(order: Mapping[str, object]) -> tuple[LineItem, ...]:
+    page = _dict(order.get("lineItems"))
+    if _dict(page.get("pageInfo")).get("hasNextPage") is not False:
+        raise _too_many(order, "line items")
+    lines = (_dict(item) for item in _list(page.get("nodes")))
+    return tuple(
+        LineItem(
+            _str(line, "id"),
+            _count(line, "currentQuantity"),
+            _count(line, "unfulfilledQuantity"),
+        )
+        for line in lines
     )
 
 
@@ -691,8 +833,15 @@ def _all_sales(
 
 
 def _events(
-    order: Mapping[str, object], agreements: Sequence[Mapping[str, object]]
+    order: Mapping[str, object],
+    agreements: Sequence[Mapping[str, object]],
+    refunds: Sequence[Refund],
 ) -> tuple[Event, ...]:
+    refund_of = {
+        transaction.transaction_id: refund.refund_id
+        for refund in refunds
+        for transaction in refund.transactions
+    }
     events: list[Event] = []
     for agreement in agreements:
         events.append(
@@ -706,6 +855,7 @@ def _events(
                 data={
                     "type": _str(agreement, "__typename"),
                     "sales": agreement["sales"],
+                    "refund": _refund_id(agreement),
                 },
             )
         )
@@ -715,15 +865,16 @@ def _events(
     for item in transactions:
         node = _dict(item)
         processed = "createdAt" if node.get("processedAt") is None else "processedAt"
+        source_id = _str(node, "id")
         events.append(
             Event(
-                source_id=_str(node, "id"),
+                source_id=source_id,
                 state=_str(node, "status"),
                 source=Source.TRANSACTION,
                 kind=_str(node, "kind"),
                 stream=Stream.ACCOUNTING,
                 occurred_at=_time(node, processed),
-                data=node,
+                data={**node, "refund": refund_of.get(source_id)},
             )
         )
     fulfillments = _list(order.get("fulfillments"))
@@ -763,6 +914,13 @@ def _events(
             )
         )
     return tuple(sorted(events, key=_occurrence))
+
+
+def _refund_id(agreement: Mapping[str, object]) -> str | None:
+    """The ID of the refund a refund agreement belongs to; other agreements
+    have none."""
+    refund = agreement.get("refund")
+    return None if refund is None else _str(_dict(refund), "id")
 
 
 def _occurrence(event: Event) -> tuple[datetime, int, str]:
@@ -852,6 +1010,7 @@ def _record_order(
                 read.order_id,
             ),
         )
+    _store_order_state(connection, read)
     _store_payload(connection, read, stamp)
     manual: list[Event] = []
     for event in read.events:
@@ -938,6 +1097,48 @@ def _any_applied(connection: sqlite3.Connection, order_id: str) -> bool:
         (order_id, EventStatus.APPLIED.value),
     ).fetchone()
     return row is not None
+
+
+def _store_order_state(connection: sqlite3.Connection, read: _OrderRead) -> None:
+    """Replace what the order's previous read left of its refunds, line items,
+    fulfillment IDs and net payment."""
+    line_items = [
+        {
+            "id": line.line_item_id,
+            "current_quantity": line.current_quantity,
+            "unfulfilled_quantity": line.unfulfilled_quantity,
+        }
+        for line in read.line_items
+    ]
+    connection.execute(
+        "UPDATE orders SET line_items = ?, fulfillment_ids = ?, net_payment = ?"
+        " WHERE order_id = ?",
+        (
+            json.dumps(line_items),
+            json.dumps(list(read.fulfillment_ids)),
+            str(read.net_payment),
+            read.order_id,
+        ),
+    )
+    connection.executemany(
+        "INSERT INTO order_refunds (refund_id, order_id, created_at, transactions)"
+        " VALUES (?, ?, ?, ?)"
+        " ON CONFLICT (refund_id) DO UPDATE SET transactions = excluded.transactions",
+        [
+            (
+                refund.refund_id,
+                read.order_id,
+                utc_timestamp(refund.created_at),
+                json.dumps(
+                    [
+                        {"id": t.transaction_id, "kind": t.kind, "status": t.status}
+                        for t in refund.transactions
+                    ]
+                ),
+            )
+            for refund in read.refunds
+        ],
+    )
 
 
 def _store_payload(
@@ -1085,6 +1286,24 @@ def _time(node: Mapping[str, object], key: str) -> datetime:
     if parsed.tzinfo is None:
         raise _unexpected()
     return parsed
+
+
+def _count(node: Mapping[str, object], key: str) -> int:
+    value = node.get(key)
+    if not is_integer(value):
+        raise _unexpected()
+    return value
+
+
+def _amount(money: Mapping[str, object]) -> Decimal:
+    """The shop money amount of a Shopify `MoneyBag`."""
+    try:
+        amount = Decimal(_str(_dict(money.get("shopMoney")), "amount"))
+    except InvalidOperation:
+        raise _unexpected() from None
+    if not amount.is_finite():
+        raise _unexpected()
+    return amount
 
 
 def _str(node: Mapping[str, object], key: str) -> str:

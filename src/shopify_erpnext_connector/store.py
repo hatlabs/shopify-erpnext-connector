@@ -271,6 +271,27 @@ MIGRATIONS: tuple[str, ...] = (
         'order_fulfillment_cancelled'
     );
     """,
+    """
+    -- Each refund of an order as last read, with its transactions' IDs,
+    -- kinds and statuses as a JSON list. Event rows are never updated, so a
+    -- refund's current state is read from here; each read of the order
+    -- refreshes it.
+    CREATE TABLE order_refunds (
+        refund_id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        transactions TEXT NOT NULL
+    );
+    CREATE INDEX order_refunds_order ON order_refunds (order_id);
+
+    -- The order as last read, replaced on each read and NULL until the first
+    -- read after this migration: its line items' IDs, current and unfulfilled
+    -- quantities and its fulfillments' IDs as JSON lists, and its net payment
+    -- in shop money.
+    ALTER TABLE orders ADD COLUMN line_items TEXT;
+    ALTER TABLE orders ADD COLUMN fulfillment_ids TEXT;
+    ALTER TABLE orders ADD COLUMN net_payment TEXT;
+    """,
 )
 
 # Every table holding rows of one order, keyed by `order_id`.
@@ -279,6 +300,7 @@ _ORDER_TABLES = (
     "order_payloads",
     "order_messages",
     "order_records",
+    "order_refunds",
     "orders",
 )
 
