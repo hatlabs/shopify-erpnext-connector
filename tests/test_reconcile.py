@@ -1429,16 +1429,14 @@ def test_skipping_a_refused_refund_skips_all_of_it_now_and_later(
 SECOND_PAYMENT = "gid://shopify/OrderTransaction/9#SUCCESS"
 
 
-def test_skipping_a_credited_refunds_payment_leaves_its_other_payments(
-    world: World,
-) -> None:
+def credited_payment_skipped(world: World, sales: list[Node]) -> Refunds:
+    """Refund 9 of `sales`, credited, paid back by payments 8 and 9, whose
+    first payment ERPNext refuses and the operator skips before the second
+    books."""
     order = Refunds(world)
     world.run()
     order.add_refund(
-        9,
-        REFUNDED,
-        [[*ONE_UNIT, *SHIPPING_BACK]],
-        [refund_event(8), refund_event(9, amount="10.00")],
+        9, REFUNDED, [sales], [refund_event(8), refund_event(9, amount="10.00")]
     )
     world.erpnext.refusals["Payment Entry"] = 1
     world.run(REFUNDED + MINUTE)
@@ -1446,8 +1444,14 @@ def test_skipping_a_credited_refunds_payment_leaves_its_other_payments(
     assert statuses[FIRST_AGREEMENT] is EventStatus.APPLIED
     assert statuses[REFUND_PAYMENT] is EventStatus.FAILED
     assert statuses[SECOND_PAYMENT] is EventStatus.PENDING
-
     assert skip(world, REFUND_PAYMENT, SKIPPED_AT) == (REFUND_PAYMENT,)
+    return order
+
+
+def test_skipping_a_credited_refunds_payment_leaves_its_other_payments(
+    world: World,
+) -> None:
+    credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
     world.run(SKIPPED_AT + MINUTE)
 
     statuses = world.statuses()
@@ -1457,6 +1461,71 @@ def test_skipping_a_credited_refunds_payment_leaves_its_other_payments(
     assert payment["paid_amount"] == 10.0
     assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
     assert open_problems(world.store) == []
+
+
+def test_a_late_agreement_of_a_credited_refund_lets_its_payments_book(
+    world: World,
+) -> None:
+    lines, cash = pair([*ONE_UNIT, *SHIPPING_BACK], "28.00")
+    order = credited_payment_skipped(world, lines)
+    later = SKIPPED_AT + MINUTE
+    order.agreements.append(agreement(901, "REFUND", REFUNDED, cash, refund=9))
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[SECOND_PAYMENT] is EventStatus.APPLIED
+    assert statuses[SECOND_AGREEMENT] is EventStatus.APPLIED
+    (payment,) = refund_payments(world)
+    assert payment["paid_amount"] == 10.0
+    (credit_note,) = credit_notes(world)
+    assert (
+        "noted",
+        {
+            "event": SECOND_AGREEMENT,
+            "outcome": f"counted in credit note {credit_note['name']}",
+        },
+    ) in [(e.action, e.detail) for e in order_record(world.store, ORDER_ID)]
+    assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
+    assert open_problems(world.store) == []
+
+
+def test_a_new_payment_of_a_credited_refund_books_after_a_skip(
+    world: World,
+) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    world.run(SKIPPED_AT + MINUTE)
+    later = SKIPPED_AT + 2 * MINUTE
+    payments = [refund_event(8), refund_event(9, amount="10.00")]
+    extra = refund_event(22, later, "5.00")
+    order.transactions.append(extra)
+    order.refunds[-1] = refund(9, REFUNDED, [*payments, extra])
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    assert world.statuses()[EXTRA_PAYMENT] is EventStatus.APPLIED
+    assert [p["paid_amount"] for p in refund_payments(world)] == [10.0, 5.0]
+    assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
+    assert open_problems(world.store) == []
+
+
+EXTRA_PAYMENT = "gid://shopify/OrderTransaction/22#SUCCESS"
+
+
+def test_another_refund_after_a_skipped_credited_payment_is_manual(
+    world: World,
+) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    later = SKIPPED_AT + MINUTE
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[NEXT_AGREEMENT] is EventStatus.MANUAL
+    assert statuses[NEXT_PAYMENT] is EventStatus.MANUAL
 
 
 PLACEMENT = "gid://shopify/OrderAgreement/1001"

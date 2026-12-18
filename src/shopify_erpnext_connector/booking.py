@@ -85,6 +85,7 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.intake import (
     CANCELLED_STATE,
+    CREDITED_RECORD_ACTION,
     ORDER_REASON,
     PLACEMENT_SKIPPED,
     REFUND_KIND,
@@ -1376,7 +1377,6 @@ _PLACED = ("booked", "would book")
 PLACED_LINE_ITEMS = "line items"
 # What dry-run names the Sales Order it has not made.
 _DRY_RUN_SALES_ORDER = "the order's Sales Order"
-CREDITED_RECORD_ACTION = "credited"
 REFUNDED_RECORD_ACTION = "refunded"
 # What a credit note's connector key names it: a return Sales Invoice.
 CREDIT_NOTE = "Credit Note"

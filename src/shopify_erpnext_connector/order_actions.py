@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from shopify_erpnext_connector.booking import (
-    CREDITED_RECORD_ACTION,
     MADE_BY_HAND,
     MANUAL_RECORD_ACTION,
     RECORDED_DOCUMENTS,
@@ -35,6 +34,7 @@ from shopify_erpnext_connector.intake import (
     make_manual,
     order_events,
     order_record,
+    refund_credited,
     resolve_order_problem,
     resolve_settled,
     stored_order,
@@ -240,7 +240,7 @@ def skip_event(
     skipped = [event]
     if _is_placement(event):
         skipped += others
-    elif isinstance(refund, str) and not _credited(connection, order_id, refund):
+    elif isinstance(refund, str) and not refund_credited(connection, order_id, refund):
         skipped += [e for e in others if e.key in own]
     for e in skipped:
         connection.execute(
@@ -275,14 +275,6 @@ def skip_event(
             operator=operator,
         )
     return keys
-
-
-def _credited(connection: sqlite3.Connection, order_id: str, refund: str) -> bool:
-    """Whether the refund's credit note is applied."""
-    return any(
-        entry.action == CREDITED_RECORD_ACTION and entry.detail.get("refund") == refund
-        for entry in order_record(connection, order_id)
-    )
 
 
 def _changes_after(
