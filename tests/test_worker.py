@@ -3341,6 +3341,35 @@ def test_a_reopen_retried_in_a_plain_pass_closes_the_order_again(
     world.store.close()
 
 
+def test_a_shipment_cancel_retried_in_a_plain_pass_closes_the_order_again(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    shipped_then_closed(world, cancelled=True)
+    cancel_shipment(world, current=2, unfulfilled=2)
+    world.erpnext.documents.lost_cancels["Delivery Note"] = 1
+    world.worker.run_pass(BOOKED + 2 * POLL)
+    (note,) = world.erpnext.documents.of("Delivery Note")
+    assert note["docstatus"] == 2
+    assert sales_order_status(world) == "To Deliver and Bill"
+    assert close_check_due(world)
+
+    retried = BOOKED + 2 * POLL + MAX_RETRY_BACKOFF
+    world.worker.run_pass(retried)
+
+    record = order_record(world.store, order_id(1))
+    assert [e.action for e in record if e.recorded_at == retried] == [
+        "cancelled",
+        "close requested",
+        "closed",
+    ]
+    assert sales_order_status(world) == "Closed"
+    assert not close_check_due(world)
+    # The open Sales Order would reserve its undelivered units.
+    assert world.shopify.available(1) == 5
+    world.store.close()
+
+
 def test_a_refused_close_is_retried_by_reconciliation_and_resolves(
     tmp_path: Path,
 ) -> None:
