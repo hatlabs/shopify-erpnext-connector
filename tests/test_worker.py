@@ -3098,3 +3098,93 @@ def test_no_sales_order_is_closed_in_order_dry_run(tmp_path: Path) -> None:
 
     assert status_updates(world) == []
     world.store.close()
+
+
+def closed_world(tmp_path: Path) -> World:
+    """Order 1001 of 2 units, cancelled unfulfilled and its Sales Order
+    closed by the connector."""
+    world = booked_world(tmp_path)
+    cancelled = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1, cancelled, cancelledAt=shopify_time(cancelled), cancelReason="CUSTOMER"
+    )
+    world.worker.run_pass(BOOKED + POLL)
+    assert sales_order_status(world) == "Closed"
+    return world
+
+
+SHIPPED_LATE = BOOKED + POLL + SECOND
+
+
+def ship_late(world: World) -> None:
+    world.shopify.order_shop.update(
+        ORDER_1,
+        SHIPPED_LATE,
+        fulfillments=[fulfillment(1, "SUCCESS", SHIPPED_LATE)],
+        lineItems=lines(current=2, unfulfilled=1),
+    )
+
+
+def test_a_fulfillment_after_the_close_reopens_delivers_and_closes_again(
+    tmp_path: Path,
+) -> None:
+    world = closed_world(tmp_path)
+    ship_late(world)
+
+    world.worker.run_pass(BOOKED + 2 * POLL)
+
+    (sales_order,) = world.erpnext.documents.submitted("Sales Order")
+    name = str(sales_order["name"])
+    assert status_updates(world) == [
+        (name, "Closed"),
+        (name, "Draft"),
+        (name, "Closed"),
+    ]
+    assert len(world.erpnext.documents.submitted("Delivery Note")) == 1
+    assert sales_order_status(world) == "Closed"
+    assert not close_check_due(world)
+    actions = [e.action for e in order_record(world.store, order_id(1))]
+    assert actions[-4:] == ["closed", "reopened", "delivered", "closed"]
+    assert open_kinds(world) == BOOKING_NOTICES
+    world.store.close()
+
+
+def test_a_refused_reopen_fails_the_delivery_and_is_retried(tmp_path: Path) -> None:
+    world = closed_world(tmp_path)
+    ship_late(world)
+    world.erpnext.documents.status_refusals = 1
+
+    world.worker.run_pass(BOOKED + 2 * POLL)
+
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == [order_id(1)]
+    assert world.erpnext.documents.of("Delivery Note") == []
+    assert sales_order_status(world) == "Closed"
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(BOOKED + 2 * POLL + MAX_RETRY_BACKOFF)
+
+    assert len(world.erpnext.documents.submitted("Delivery Note")) == 1
+    assert sales_order_status(world) == "Closed"
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+    world.store.close()
+
+
+def test_a_sales_order_closed_outside_the_connector_is_not_reopened(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    (sales_order,) = world.erpnext.documents.submitted("Sales Order")
+    sales_order["status"] = "Closed"
+    shipped = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1,
+        shipped,
+        fulfillments=[fulfillment(1, "SUCCESS", shipped)],
+        lineItems=lines(current=2, unfulfilled=1),
+    )
+
+    world.worker.run_pass(BOOKED + POLL)
+
+    assert status_updates(world) == []
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == [order_id(1)]
+    world.store.close()

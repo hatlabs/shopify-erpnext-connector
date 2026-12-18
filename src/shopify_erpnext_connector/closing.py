@@ -38,6 +38,7 @@ from shopify_erpnext_connector.intake import (
     Stream,
     append_record,
     order_events,
+    order_record,
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
@@ -48,8 +49,10 @@ from shopify_erpnext_connector.problems import (
 )
 from shopify_erpnext_connector.store import transaction, utc_timestamp
 
-# The order record entry of a Sales Order the connector closed.
+# The order record entries of a Sales Order the connector closed, and of one
+# it reopened for a fulfillment booked after the close.
 CLOSED_RECORD_ACTION = "closed"
+REOPENED_RECORD_ACTION = "reopened"
 # Statuses of a submitted Sales Order with nothing left to close.
 _FINISHED = ("Closed", "Completed")
 _SUBMITTED = 1
@@ -111,6 +114,21 @@ def _ended(order: StoredOrder, sales_order: str, error: ErpNextError) -> None:
         sales_order,
         error,
     )
+
+
+def closed_by_connector(connection: sqlite3.Connection, order_id: str) -> bool:
+    """Whether the connector closed the order's Sales Order and has not
+    reopened it since."""
+    actions = (CLOSED_RECORD_ACTION, REOPENED_RECORD_ACTION)
+    last = next(
+        (
+            entry.action
+            for entry in reversed(order_record(connection, order_id))
+            if entry.action in actions
+        ),
+        None,
+    )
+    return last == CLOSED_RECORD_ACTION
 
 
 def _statuses(

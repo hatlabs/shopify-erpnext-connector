@@ -23,7 +23,10 @@ quantities to the Sales Order, before the order's other fulfillments are
 booked; one made by hand is left. Cancelled while its Delivery Note waits for
 stock, the draft is deleted. A fulfillment beyond what is left to deliver
 names the submitted Delivery Notes of the order's cancelled fulfillments,
-which a replacement fulfillment needs cancelled.
+which a replacement fulfillment needs cancelled. A fulfillment booked after
+the connector closed the Sales Order reopens it first, since ERPNext takes
+no Delivery Note against a Closed Sales Order, and marks the order so that
+the close check closes it again; no other Sales Order is reopened.
 
 Building the documents from Shopify's data is kept apart from the I/O
 that looks up and writes them. Every write is keyed (`insert_once`), so a
@@ -45,6 +48,10 @@ from enum import Enum
 from http import HTTPStatus
 
 from shopify_erpnext_connector.bindings import load_bindings
+from shopify_erpnext_connector.closing import (
+    REOPENED_RECORD_ACTION,
+    closed_by_connector,
+)
 from shopify_erpnext_connector.config import EU_MEMBER_STATES, Config, OrdersConfig
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
@@ -73,6 +80,7 @@ from shopify_erpnext_connector.intake import (
     StoredOrder,
     Stream,
     append_record,
+    mark_close_check,
     order_events,
     order_record,
     stored_order,
@@ -1025,6 +1033,7 @@ _ADDRESS_FIELDS = (
 )
 # Frappe's docstatus of a cancelled document.
 _CANCELLED = 2
+_CLOSED = "Closed"
 _SET_VALUE = "frappe.client.set_value"
 # The record entries of a placement's booking, and the key of their map of
 # line item ID to the item code booked.
@@ -1329,9 +1338,8 @@ class _Booking:
         if booked is None or booked.sales_order is None:
             raise BookingBlocked(["The order has no Sales Order to deliver against"])
         self._doing = "Sales Order"
-        sales_order = _read_sales_order(
-            self._erpnext.get_doc("Sales Order", booked.sales_order)
-        )
+        document = self._erpnext.get_doc("Sales Order", booked.sales_order)
+        sales_order = _read_sales_order(document)
         try:
             allocated = allocate_delivery(lines, sales_order)
         except BookingBlocked as blocked:
@@ -1347,6 +1355,10 @@ class _Booking:
             orders=self._orders,
             warehouse=self._warehouse,
         )
+        if document.get("status") == _CLOSED and closed_by_connector(
+            self._connection, order.order_id
+        ):
+            self._reopen(order, event, sales_order.name)
         self._doing = _DELIVERY_NOTE
         draft = self._erpnext.insert_once(_DELIVERY_NOTE, key, body)
         name = _text(draft.get("name"), _DELIVERY_NOTE)
@@ -1362,6 +1374,23 @@ class _Booking:
             )
             raise _Shortfall([reason], error.detail) from None
         return _Done("delivered", detail | {"delivery note": name})
+
+    def _reopen(self, order: StoredOrder, event: StoredEvent, sales_order: str) -> None:
+        """Reopen the Sales Order the connector closed, which takes no
+        Delivery Note while Closed. The order is marked first, so that the
+        close check closes it again even if the answer is lost."""
+        with transaction(self._connection):
+            mark_close_check(self._connection, order.order_id)
+        self._doing = "Sales Order reopen"
+        self._erpnext.reopen_sales_order(sales_order)
+        with transaction(self._connection):
+            append_record(
+                self._connection,
+                order.order_id,
+                self._now,
+                REOPENED_RECORD_ACTION,
+                {"event": event.key, "sales order": sales_order},
+            )
 
     def _withdraw(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
