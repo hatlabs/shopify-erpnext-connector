@@ -306,7 +306,54 @@ def test_a_refused_close_opens_a_problem_and_keeps_the_mark(
         "Sales Order": SALES_ORDER,
         "Reason": "ERPNext refused to close the Sales Order (417 PermissionError)",
     }
-    assert [e.action for e in order_record(store, ORDER_ID)] == ["close requested"]
+    assert [e.action for e in order_record(store, ORDER_ID)] == [
+        "close requested",
+        "close refused",
+    ]
+    assert not closed_by_connector(store, ORDER_ID)
+
+
+def read_again(store: sqlite3.Connection, at: datetime) -> None:
+    store.execute("UPDATE orders SET read_at = ?", (utc_timestamp(at),))
+
+
+def test_repeated_refusals_leave_one_entry_of_each(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    documents.status_refusals = 3
+    close_finished_orders(store, erpnext, NOW)
+    for n in (1, 2):
+        read_again(store, NOW + n * SECOND)
+        close_finished_orders(store, erpnext, NOW + n * SECOND)
+
+    assert documents.status_refusals == 0
+    assert [e.action for e in order_record(store, ORDER_ID)] == [
+        "close requested",
+        "close refused",
+    ]
+    assert close_problem(store) is not None
+
+
+def test_a_retry_after_a_refusal_whose_answer_is_lost_counts_as_closed(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    documents.status_refusals = 1
+    close_finished_orders(store, erpnext, NOW)
+    documents.lost_statuses = 1
+    read_again(store, NOW + SECOND)
+
+    close_finished_orders(store, erpnext, NOW + SECOND)
+
+    assert [e.action for e in order_record(store, ORDER_ID)] == [
+        "close requested",
+        "close refused",
+        "close requested",
+    ]
+    assert closed_by_connector(store, ORDER_ID)
 
 
 def test_a_refused_close_is_tried_again_and_its_problem_resolves(
@@ -324,6 +371,12 @@ def test_a_refused_close_is_tried_again_and_its_problem_resolves(
     assert status(documents) == "Closed"
     assert not marked(store)
     assert close_problem(store) is None
+    assert [e.action for e in order_record(store, ORDER_ID)] == [
+        "close requested",
+        "close refused",
+        "closed",
+    ]
+    assert closed_by_connector(store, ORDER_ID)
 
 
 def test_a_problem_of_a_sales_order_closed_since_resolves(

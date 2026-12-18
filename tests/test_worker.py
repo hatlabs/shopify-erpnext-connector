@@ -3196,6 +3196,30 @@ def test_a_delivery_retried_after_its_reopen_closes_the_order_again(
     world.store.close()
 
 
+def test_a_sales_order_closed_by_hand_after_a_refused_close_is_not_reopened(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    cancelled = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1, cancelled, cancelledAt=shopify_time(cancelled), cancelReason="CUSTOMER"
+    )
+    world.erpnext.documents.status_refusals = 1
+    world.worker.run_pass(BOOKED + POLL)
+    assert world.open_of(ProblemKind.ORDER_CLOSE_FAILED) == [order_id(1)]
+    (sales_order,) = world.erpnext.documents.submitted("Sales Order")
+    sales_order["status"] = "Closed"
+    ship_late(world)
+
+    world.worker.run_pass(BOOKED + 2 * POLL)
+
+    assert status_updates(world) == []
+    assert sales_order_status(world) == "Closed"
+    assert world.erpnext.documents.submitted("Delivery Note") == []
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == [order_id(1)]
+    world.store.close()
+
+
 def shipped_then_closed(world: World, *, cancelled: bool) -> None:
     """One of order 1001's 2 units shipped, the other refunded or the order
     cancelled, and its Sales Order closed by the connector."""
