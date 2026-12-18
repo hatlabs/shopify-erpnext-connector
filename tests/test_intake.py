@@ -24,6 +24,7 @@ from order_fixtures import (
     product_sale,
     refund,
     refund_gid,
+    shipping_sale,
     shopify_time,
     transaction,
 )
@@ -1685,8 +1686,11 @@ def test_a_cancellation_after_the_switch_is_pending(world: World) -> None:
     )
 
 
-def edited(n: int, at: datetime, sales: list[Node], *, paid: bool = True) -> Node:
-    """Order `n` placed at `at`, paid then if `paid`, and edited a minute later."""
+def edited(
+    n: int, at: datetime, sales: list[Node], *, paid_by: str | None = "SALE"
+) -> Node:
+    """Order `n` placed at `at`, paid then by a `paid_by` transaction unless
+    it is None, and edited a minute later."""
     return order_node(
         n,
         created_at=at,
@@ -1695,21 +1699,54 @@ def edited(n: int, at: datetime, sales: list[Node], *, paid: bool = True) -> Nod
             agreement(1, "ORDER", at),
             agreement(4, "ORDER_EDIT", at + MINUTE, sales),
         ],
-        transactions=[transaction(n, "SALE", "SUCCESS", at)] if paid else [],
+        transactions=[]
+        if paid_by is None
+        else [transaction(n, paid_by, "SUCCESS", at)],
     )
+
+
+def sale_with(sale: Node, action: str) -> Node:
+    return {**sale, "actionType": action}
 
 
 EDIT = "gid://shopify/OrderEditAgreement/4"
 REMOVAL = [product_sale(1, -1, "-10.00", "RETURN")]
 ADDITION = [product_sale(5, 1, "10.00")]
+# Shopify's shape when an edit swaps the shipping method: the new shipping
+# line is added and the old one returned, at the same price.
+SHIPPING_SWAP = [
+    shipping_sale(2, "8.88", "0.00"),
+    sale_with(shipping_sale(1, "-8.88", "0.00"), "RETURN"),
+]
 
 
-def test_an_edit_that_removes_units_of_an_unpaid_order_is_pending(
-    world: World,
+@pytest.mark.parametrize(
+    ("sales", "paid_by"),
+    [
+        (REMOVAL, None),
+        (SHIPPING_SWAP, "SALE"),
+        (SHIPPING_SWAP, None),
+        (
+            [
+                shipping_sale(2, "0.00", "0.00"),
+                sale_with(shipping_sale(1, "0.00", "0.00"), "RETURN"),
+            ],
+            "CAPTURE",
+        ),
+    ],
+    ids=[
+        "removes units of an unpaid order",
+        "swaps shipping on a paid order",
+        "swaps shipping on an unpaid order",
+        "swaps free shipping on a captured order",
+    ],
+)
+def test_an_edit_booking_can_follow_is_pending(
+    world: World, sales: list[Node], paid_by: str | None
 ) -> None:
     at = CUTOVER + MINUTE
     book_refunds_from(world, at)
-    world.shop.add(edited(1001, at, REMOVAL, paid=False))
+    world.shop.add(edited(1001, at, sales, paid_by=paid_by))
 
     world.poll()
 
@@ -1717,16 +1754,50 @@ def test_an_edit_that_removes_units_of_an_unpaid_order_is_pending(
 
 
 @pytest.mark.parametrize(
-    ("sales", "paid"),
-    [(ADDITION, False), (ADDITION + REMOVAL, False), (REMOVAL, True)],
-    ids=["adds a line", "adds and removes", "removes from a paid order"],
+    ("sales", "paid_by"),
+    [
+        (ADDITION, None),
+        (ADDITION + REMOVAL, None),
+        (REMOVAL, "SALE"),
+        (REMOVAL, "CAPTURE"),
+        ([sale_with(product_sale(1, 1, "-2.00"), "UPDATE")], None),
+        ([sale_with(product_sale(1, 1, "-2.00"), "UNKNOWN")], None),
+        (REMOVAL + [sale_with(product_sale(2, 1, "-2.00"), "UPDATE")], None),
+        ([], None),
+        ([shipping_sale(2, "8.88", "0.00")], None),
+        (
+            [
+                shipping_sale(2, "9.99", "0.00"),
+                sale_with(shipping_sale(1, "-8.88", "0.00"), "RETURN"),
+            ],
+            "SALE",
+        ),
+        ([*SHIPPING_SWAP, *REMOVAL], "SALE"),
+        ([*SHIPPING_SWAP, *ADDITION], None),
+        ([sale_with(shipping_sale(1, "0.00", "0.00"), "UPDATE")], None),
+    ],
+    ids=[
+        "adds a line",
+        "adds and removes",
+        "removes from a paid order",
+        "removes from a captured order",
+        "updates a line",
+        "unknown action",
+        "removes and updates",
+        "no sales",
+        "adds shipping",
+        "swaps shipping at another price",
+        "swaps shipping and removes from a paid order",
+        "swaps shipping and adds a line",
+        "updates shipping",
+    ],
 )
 def test_an_edit_booking_cannot_follow_is_manual_without_a_problem(
-    world: World, sales: list[Node], paid: bool
+    world: World, sales: list[Node], paid_by: str | None
 ) -> None:
     at = CUTOVER + MINUTE
     book_refunds_from(world, at)
-    world.shop.add(edited(1001, at, sales, paid=paid))
+    world.shop.add(edited(1001, at, sales, paid_by=paid_by))
 
     world.poll()
 
@@ -1792,7 +1863,7 @@ def test_a_refund_after_the_switch_on_an_order_with_a_manual_edit_is_manual(
 def test_a_sale_after_a_manual_event_keeps_booking(world: World) -> None:
     at = CUTOVER + MINUTE
     book_refunds_from(world, at)
-    world.shop.add(edited(1001, at, ADDITION, paid=False))
+    world.shop.add(edited(1001, at, ADDITION, paid_by=None))
     world.shop.update(
         1001,
         at + 2 * MINUTE,

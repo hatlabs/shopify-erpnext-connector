@@ -1066,8 +1066,8 @@ def _parser() -> argparse.ArgumentParser:
     refund_booking = commands.add_parser(
         "refund-booking",
         parents=[common],
-        help="book refunds, cancellations and edits that only remove units from"
-        " now on (on), or leave them to the operator again (off)",
+        help="book refunds, cancellations and edits that remove units or swap"
+        " shipping from now on (on), or leave them to the operator again (off)",
     )
     refund_booking.add_argument("state", choices=[_ON, _OFF])
     refund_booking.set_defaults(

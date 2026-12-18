@@ -30,9 +30,9 @@ The connector closes the Sales Order of a connector-owned order once an edit, re
 
 Refund booking is switched on with `refund-booking on`, from the moment the command runs, and off with `refund-booking off`. It needs order mode `on`, and `orders.shipping_item` and `orders.adjustment_item` set to usable items. It does not yet make credit notes or refund Payment Entries: the events it would book wait as `pending`, and the order's record says `waits` with the outcome `not built`, once per event. Keep it off in production.
 
-While it is on, an edit, refund or cancellation of a connector-owned order that occurred from the switch on is recorded as `pending` instead of `manual` when booking can follow it: a refund agreement whose refund's payments did not all fail, a refund payment, a cancellation, or an edit that only removes units from an order with no successful sale or capture recorded. These are recorded as `manual`:
+While it is on, an edit, refund or cancellation of a connector-owned order that occurred from the switch on is recorded as `pending` instead of `manual` when booking can follow it: a refund agreement whose refund's payments did not all fail, a refund payment, a cancellation, an edit that only removes units from an order with no successful sale or capture recorded, or an edit that only adds and returns shipping lines whose amounts sum to zero (Shopify's shape for a shipping method changed at the same price). These are recorded as `manual`:
 
-- an edit that adds or raises a line, and an edit that removes units from an order with a successful sale or capture;
+- every other edit: one that adds or changes a line, one with no sales, one that removes units from an order with a successful sale or capture, and one that swaps shipping at another price or together with other changes;
 - a refund agreement without a refund, or of a refund whose refund payments all failed;
 - any other later agreement, such as a return;
 - every edit, refund and cancellation of an order that already has a `manual` payment, refund, edit or cancellation, and every one that occurred before the switch.

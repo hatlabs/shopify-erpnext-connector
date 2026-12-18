@@ -42,7 +42,8 @@ record, raising no problem, unless refund booking can follow them: they
 occurred while refund booking is on, the order has no manual accounting
 event, and the change is a refund whose payments did not all fail, an edit
 that only removes units from an order with no successful sale or capture,
-a refund payment or a cancellation. Those wait as pending. While refund
+an edit that only swaps shipping lines and sums to zero, a refund payment
+or a cancellation. Those wait as pending. While refund
 booking is on, recording an event of a refund decides the refund's open
 events again together, making them all manual once booking cannot follow
 the refund, so no refund is booked partly. Recording any of
@@ -126,6 +127,7 @@ _EDIT_AGREEMENT = "OrderEditAgreement"
 # A sale's action: units added to the order, or returned from it.
 _ADDED = "ORDER"
 _RETURNED = "RETURN"
+_SHIPPING_LINE = "SHIPPING"
 
 _SEARCH_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -1223,7 +1225,8 @@ def _booking_follows(
 ) -> bool:
     """Whether refund booking can follow the order change: a refund agreement
     of a refund whose payments did not all fail, an edit that only removes
-    units of an order not paid, a refund payment or a cancellation."""
+    units of an order not paid or only swaps shipping lines at no cost, a
+    refund payment or a cancellation."""
     if event.source is not Source.AGREEMENT:
         return True
     agreement_type = event.data.get("type")
@@ -1234,11 +1237,39 @@ def _booking_follows(
         )
         return refund is not None and not _payments_all_failed(refund)
     if agreement_type == _EDIT_AGREEMENT:
-        actions = {_sale_action(sale) for sale in _list(event.data.get("sales"))}
-        if _ADDED in actions:
-            return False
-        return _RETURNED not in actions or not _paid(connection, read.order_id)
+        sales = _list(event.data.get("sales"))
+        actions = {_sale_action(sale) for sale in sales}
+        if actions == {_RETURNED}:
+            return not _paid(connection, read.order_id)
+        return _swaps_shipping(sales, actions)
     return False
+
+
+def _swaps_shipping(sales: Sequence[object], actions: set[object]) -> bool:
+    """Whether the edit's sales only add and return shipping lines and sum to
+    zero: Shopify's shape for a changed shipping method at the same price."""
+    if not sales or not actions <= {_ADDED, _RETURNED}:
+        return False
+    amounts = [
+        amount
+        for sale in sales
+        if isinstance(sale, dict) and sale.get("lineType") == _SHIPPING_LINE
+        for amount in [_sale_amount(sale)]
+        if amount is not None
+    ]
+    return len(amounts) == len(sales) and sum(amounts, Decimal(0)) == 0
+
+
+def _sale_amount(sale: Mapping[str, object]) -> Decimal | None:
+    """The sale's shop money total; None if it cannot be read."""
+    money = sale.get("totalAmount")
+    shop = money.get("shopMoney") if isinstance(money, dict) else None
+    amount = shop.get("amount") if isinstance(shop, dict) else None
+    try:
+        value = Decimal(amount) if isinstance(amount, str) else None
+    except InvalidOperation:
+        return None
+    return value if value is not None and value.is_finite() else None
 
 
 def _payments_all_failed(refund: Refund) -> bool:
