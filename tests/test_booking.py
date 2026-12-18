@@ -61,6 +61,7 @@ from shopify_erpnext_connector.intake import (
     order_events,
     order_record,
     poll_orders,
+    stored_order,
 )
 from shopify_erpnext_connector.notify import render_body
 from shopify_erpnext_connector.order_actions import skip_event
@@ -2483,54 +2484,704 @@ def test_events_after_a_skipped_placement_are_skipped_quietly(world: World) -> N
     assert world.run(AFTER + 2 * MINUTE) == BookingPass()
 
 
-# Refund booking switched on (step B2): not built yet
+# Refund booking switched on (step B2): credit notes and refund payments
+
+REFUNDED = SETTLED + MINUTE
+CENT = Decimal("0.01")
+ONE_UNIT = [
+    {**taxed_sale(1, -1, "-18.00", "-3.65"), "actionType": "RETURN"},
+]
 
 
-def test_refund_events_wait_not_built_while_payments_still_book(
+def returned(sale: Node) -> Node:
+    return {**sale, "actionType": "RETURN"}
+
+
+def adjustment(n: int, amount: str) -> Node:
+    return returned(other_sale(n, "ADJUSTMENT", amount))
+
+
+def refund_event(
+    n: int, at: datetime = REFUNDED, amount: str = "18.00", status: str = "SUCCESS"
+) -> Node:
+    node = transaction(n, "REFUND", status, at, amount)
+    node["gateway"] = "shopify_payments"
+    return node
+
+
+class Refunds:
+    """Order 1001 placed with `DOMESTIC`, paid in full unless not `paid`,
+    with refund booking on; refunds, edits and cancellations are added to
+    it, and each change is read at the time it names."""
+
+    def __init__(self, world: World, *, paid: bool = True) -> None:
+        self.world = world
+        self.agreements: list[Node] = [agreement(1001, "ORDER", CREATED, DOMESTIC)]
+        self.transactions: list[Node] = [sale_event(1)] if paid else []
+        self.refunds: list[Node] = []
+        self.cancelled_at: datetime | None = None
+        with store_transaction(world.store):
+            set_refund_booking(world.store, CUTOVER)
+        world.bind(1)
+        world.bind(2)
+        self.read(CREATED)
+
+    def read(self, at: datetime) -> None:
+        self.world.shop.add(
+            order_node(
+                1001,
+                created_at=CREATED,
+                updated_at=at,
+                cancelled_at=self.cancelled_at,
+                agreements=self.agreements,
+                transactions=self.transactions,
+                refunds=self.refunds,
+            )
+        )
+
+    def add_refund(
+        self,
+        n: int,
+        at: datetime,
+        agreements: list[list[Node]],
+        payments: list[Node],
+    ) -> None:
+        """Refund `n` at `at`: one agreement per list of sales, each naming
+        it, and its refund payments."""
+        for index, sales in enumerate(agreements):
+            self.agreements.append(
+                agreement(100 * n + index, "REFUND", at, sales, refund=n)
+            )
+        self.transactions += payments
+        self.refunds.append(refund(n, at, payments))
+        self.read(at)
+
+
+def assert_balanced(world: World) -> None:
+    """The order's invoices less its credit notes equal its agreements'
+    sales, and its payments its stored net payment, within a cent per
+    agreement."""
+    node = world.shop.orders[order_gid(1001)]
+    agreements = node["agreements"]
+    assert isinstance(agreements, list)
+    sales = sum(
+        (
+            Decimal(sale["totalAmount"]["shopMoney"]["amount"])
+            for placed in agreements
+            for sale in placed["sales"]
+        ),
+        Decimal(0),
+    )
+    invoiced = sum(
+        (
+            Decimal(str(invoice["grand_total"]))
+            for invoice in world.erpnext.submitted("Sales Invoice")
+        ),
+        Decimal(0),
+    )
+    paid = sum(
+        (
+            Decimal(str(p["paid_amount"]))
+            * (1 if p["payment_type"] == "Receive" else -1)
+            for p in world.erpnext.submitted("Payment Entry")
+        ),
+        Decimal(0),
+    )
+    order = stored_order(world.store, ORDER_ID)
+    assert order is not None and order.net_payment is not None
+    tolerance = CENT * len(agreements)
+    assert abs(invoiced - sales) <= tolerance, (invoiced, sales)
+    assert abs(paid - order.net_payment) <= tolerance, (paid, order.net_payment)
+
+
+def credit_notes(world: World) -> list[Document]:
+    return [i for i in world.erpnext.submitted("Sales Invoice") if i.get("is_return")]
+
+
+def refund_payments(world: World) -> list[Document]:
+    return [
+        p
+        for p in world.erpnext.submitted("Payment Entry")
+        if p["payment_type"] == "Pay"
+    ]
+
+
+def allocated(payment: Document) -> list[object]:
+    references = payment["references"]
+    assert isinstance(references, list)
+    return [reference["allocated_amount"] for reference in references]
+
+
+def _strings(value: object) -> list[str]:
+    assert isinstance(value, list)
+    return [str(item) for item in value]
+
+
+def taxes_of(doc: Document) -> list[tuple[object, object]]:
+    rows = doc["taxes"]
+    assert isinstance(rows, list)
+    return [(row["account_head"], row["tax_amount"]) for row in rows]
+
+
+def test_a_refund_of_one_line_books_a_credit_note_and_a_refund_payment(
     world: World,
 ) -> None:
-    with store_transaction(world.store):
-        set_refund_booking(world.store, CREATED)
-    world.bind(1)
-    refunded_at = CREATED + MINUTE
-    returned = transaction(8, "REFUND", "SUCCESS", refunded_at, "-10.00")
-    later_sale = sale_event(7, refunded_at + MINUTE, "5.00")
-    world.shop.add(
-        order_node(
-            1001,
-            created_at=CREATED,
-            updated_at=refunded_at + MINUTE,
-            cancelled_at=refunded_at,
-            agreements=[
-                agreement(1001, "ORDER", CREATED, DOMESTIC),
-                agreement(
-                    2,
-                    "REFUND",
-                    refunded_at,
-                    [product_sale(1, -1, "-10.00", "RETURN")],
-                    refund=9,
-                ),
-            ],
-            transactions=[sale_event(1001), returned, later_sale],
-            refunds=[refund(9, refunded_at, [returned])],
-        )
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+
+    result = world.run(REFUNDED + MINUTE)
+
+    assert result == BookingPass(progressed=(ORDER_ID,))
+    invoice, credit_note = world.erpnext.submitted("Sales Invoice")
+    assert credit_note["is_return"] == 1
+    assert credit_note["return_against"] == invoice["name"]
+    # The returned unit is the invoice's row at 14.35, linked to it.
+    (row,) = _items(credit_note)
+    original = _items(invoice)[1]
+    assert (row["item_code"], row["qty"], row["rate"]) == (item(1), -1, 14.35)
+    assert row["sales_invoice_item"] == original["name"]
+    assert row["so_detail"] == original["so_detail"]
+    assert taxes_of(credit_note) == [("VAT FI - EX", -3.65)]
+    assert credit_note["grand_total"] == -18.0
+    assert credit_note[CONNECTOR_KEY_FIELD] == document_key(
+        "gid://shopify/RefundAgreement/900", "Credit Note"
+    )
+    (payment,) = refund_payments(world)
+    assert payment["paid_from"] == "Shopify Payments - EX"
+    assert payment["paid_to"] == "Debtors - EX"
+    assert payment["paid_amount"] == 18.0
+    assert payment["references"] == [
+        {
+            "reference_doctype": "Sales Invoice",
+            "reference_name": credit_note["name"],
+            "allocated_amount": -18.0,
+        }
+    ]
+    assert credit_note["outstanding_amount"] == 0
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert world.actions()[-2:] == ["credited", "refunded"]
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def pair(lines: list[Node], cash: str) -> list[list[Node]]:
+    """A Shopify Payments refund's two agreements: the returned lines with a
+    positive adjustment cancelling them, then the cash as a negative one."""
+    returned_total = sum(
+        (_shop_amount(sale["totalAmount"]) for sale in lines), Decimal(0)
+    )
+    return [
+        [*lines, adjustment(1, f"{-returned_total:.2f}")],
+        [adjustment(2, f"-{cash}")],
+    ]
+
+
+def _shop_amount(money: object) -> Decimal:
+    assert isinstance(money, dict)
+    return Decimal(money["shopMoney"]["amount"])
+
+
+EVERYTHING = [
+    returned(taxed_sale(1, -2, "-36.00", "-7.31")),
+    returned(shipping_sale(1, "-10.00", "-2.03")),
+]
+
+
+def test_a_shopify_payments_pair_books_one_credit_note_once_its_cash_is_final(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    first, second = pair(ONE_UNIT, "18.50")
+    pending = refund_event(8, amount="18.50", status="PENDING")
+    order.add_refund(9, REFUNDED, [first], [pending])
+
+    world.run(REFUNDED + MINUTE)
+
+    assert credit_notes(world) == []
+    assert world.statuses()["gid://shopify/RefundAgreement/900"] is (
+        EventStatus.PENDING
+    )
+    # A day later the cash agreement appears, carrying the refund's time.
+    later = REFUNDED + timedelta(hours=24)
+    order.agreements.append(agreement(901, "REFUND", REFUNDED, second, refund=9))
+    succeeded = refund_event(8, amount="18.50")
+    order.transactions[-1] = succeeded
+    order.refunds[-1] = refund(9, REFUNDED, [succeeded])
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    (credit_note,) = credit_notes(world)
+    assert credit_note["grand_total"] == -18.5
+    assert [(r["item_code"], r["qty"], r["rate"]) for r in _items(credit_note)] == [
+        (item(1), -1, 14.35),
+        ("ADJUSTMENT", -1, 0.5),
+    ]
+    assert _items(credit_note)[1]["income_account"] == "Sales - EX"
+    (payment,) = refund_payments(world)
+    assert allocated(payment) == [-18.5]
+    assert credit_note["outstanding_amount"] == 0
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_pair_whose_lines_agreement_does_not_net_to_zero_is_credited_whole(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    # On foreign-presentment orders the first agreement nets to cents.
+    first = [*ONE_UNIT, adjustment(1, "18.50")]
+    second = [adjustment(2, "-18.50")]
+    order.add_refund(9, REFUNDED, [first, second], [refund_event(8, amount="18.50")])
+
+    world.run(REFUNDED + MINUTE)
+
+    (credit_note,) = credit_notes(world)
+    assert credit_note["grand_total"] == -18.5
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
+def test_cash_above_the_returned_lines_adds_an_adjustment_row(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(
+        9, REFUNDED, pair(ONE_UNIT, "19.83"), [refund_event(8, amount="19.83")]
     )
 
-    world.run()
-    world.run(SETTLED + MINUTE)
+    world.run(REFUNDED + MINUTE)
 
-    waiting = [
-        "gid://shopify/RefundAgreement/2",
-        "gid://shopify/OrderTransaction/8#SUCCESS",
+    (credit_note,) = credit_notes(world)
+    adjustment_row = _items(credit_note)[-1]
+    assert (adjustment_row["item_code"], adjustment_row["qty"]) == ("ADJUSTMENT", -1)
+    assert adjustment_row["rate"] == 1.83
+    assert "discount_amount" not in credit_note
+    assert credit_note["grand_total"] == -19.83
+    assert_balanced(world)
+
+
+def test_cash_below_the_returned_lines_is_a_discount_on_the_credit_note(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(
+        9, REFUNDED, pair(EVERYTHING, "42.63"), [refund_event(8, amount="42.63")]
+    )
+
+    world.run(REFUNDED + MINUTE)
+
+    (credit_note,) = credit_notes(world)
+    assert credit_note["discount_amount"] == -3.37
+    assert [r["item_code"] for r in _items(credit_note)] == [
+        item(1),
+        item(1),
+        "SHIPPING",
+    ]
+    assert credit_note["grand_total"] == -42.63
+    (payment,) = refund_payments(world)
+    assert allocated(payment) == [-42.63]
+    assert_balanced(world)
+
+
+def test_a_shipping_refund_is_a_shipping_item_row_with_its_tax(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    shipping = returned(shipping_sale(1, "-10.00", "-2.03"))
+    order.add_refund(9, REFUNDED, [[shipping]], [refund_event(8, amount="10.00")])
+
+    world.run(REFUNDED + MINUTE)
+
+    (credit_note,) = credit_notes(world)
+    (row,) = _items(credit_note)
+    assert (row["item_code"], row["qty"], row["rate"]) == ("SHIPPING", -1, 7.97)
+    assert row["income_account"] == "Shipping Income - EX"
+    assert "sales_invoice_item" not in row
+    assert taxes_of(credit_note) == [("VAT FI - EX", -2.03)]
+    assert_balanced(world)
+
+
+def test_an_amount_only_refund_is_an_adjustment_item_row(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(
+        9, REFUNDED, [[adjustment(1, "-5.00")]], [refund_event(8, amount="5.00")]
+    )
+
+    world.run(REFUNDED + MINUTE)
+
+    (credit_note,) = credit_notes(world)
+    (row,) = _items(credit_note)
+    assert (row["item_code"], row["qty"], row["rate"]) == ("ADJUSTMENT", -1, 5.0)
+    assert credit_note["taxes"] == []
+    assert_balanced(world)
+
+
+EDITED = REFUNDED
+
+
+def test_an_edit_lowering_a_quantity_of_an_unpaid_order_lowers_its_invoice(
+    world: World,
+) -> None:
+    order = Refunds(world, paid=False)
+    world.run()
+    order.agreements.append(agreement(500, "ORDER_EDIT", EDITED, ONE_UNIT))
+    order.refunds.append(refund(5, EDITED, []))
+    order.read(EDITED)
+
+    world.run(EDITED + MINUTE)
+
+    invoice, credit_note = world.erpnext.submitted("Sales Invoice")
+    assert credit_note["update_outstanding_for_self"] == 0
+    assert credit_note["grand_total"] == -18.0
+    assert taxes_of(credit_note) == [("VAT FI - EX", -3.65)]
+    assert invoice["outstanding_amount"] == 28.0
+    assert credit_note[CONNECTOR_KEY_FIELD] == document_key(
+        "gid://shopify/OrderEditAgreement/500", "Credit Note"
+    )
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert entry.action == "credited"
+    assert entry.detail["returned units"] == [[item(1), 1]]
+    # The billed Sales Order keeps the unit until it is closed.
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    assert [row["qty"] for row in _items(sales_order)] == [1, 1]
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_an_edit_on_a_paid_order_and_its_refund_are_left_manual(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.agreements.append(agreement(500, "ORDER_EDIT", EDITED, ONE_UNIT))
+    order.refunds.append(refund(5, EDITED, []))
+    order.read(EDITED)
+    world.run(EDITED + MINUTE)
+    order.add_refund(
+        9,
+        EDITED + MINUTE,
+        [[adjustment(1, "-18.00")]],
+        [refund_event(8, EDITED + MINUTE)],
+    )
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert credit_notes(world) == []
+    assert refund_payments(world) == []
+    statuses = world.statuses()
+    assert statuses["gid://shopify/OrderEditAgreement/500"] is EventStatus.MANUAL
+    assert statuses["gid://shopify/RefundAgreement/900"] is EventStatus.MANUAL
+    assert open_problems(world.store) == []
+
+
+def test_an_unpaid_cancellation_credits_every_line(world: World) -> None:
+    order = Refunds(world, paid=False)
+    world.run()
+    order.cancelled_at = REFUNDED
+    order.add_refund(9, REFUNDED, [EVERYTHING], [])
+
+    world.run(REFUNDED + MINUTE)
+
+    invoice, credit_note = world.erpnext.submitted("Sales Invoice")
+    assert credit_note["grand_total"] == -46.0
+    assert credit_note["update_outstanding_for_self"] == 0
+    assert invoice["outstanding_amount"] == 0
+    assert refund_payments(world) == []
+    assert world.statuses()["gid://shopify/Order/1001#CANCELLED"] is (
+        EventStatus.APPLIED
+    )
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_cancellation_after_a_partial_refund_credits_only_the_rest(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+    world.run(REFUNDED + MINUTE)
+    cancelled = REFUNDED + 2 * MINUTE
+    rest = [
+        returned(taxed_sale(1, -1, "-18.00", "-3.66")),
+        returned(shipping_sale(1, "-10.00", "-2.03")),
+    ]
+    order.cancelled_at = cancelled
+    order.add_refund(10, cancelled, [rest], [refund_event(11, cancelled, "28.00")])
+
+    world.run(cancelled + MINUTE)
+
+    invoice, first, second = world.erpnext.submitted("Sales Invoice")
+    first_row, second_row = _items(invoice)
+    assert [r.get("sales_invoice_item") for r in _items(first)] == [second_row["name"]]
+    assert [r.get("sales_invoice_item") for r in _items(second)] == [
+        first_row["name"],
+        None,
+    ]
+    assert second["grand_total"] == -28.0
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert_balanced(world)
+
+
+def test_a_credit_note_submit_committed_unanswered_is_found_by_its_key(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    both_units = [returned(taxed_sale(1, -2, "-36.00", "-7.31"))]
+    order.add_refund(9, REFUNDED, [both_units], [refund_event(8, amount="36.00")])
+    world.erpnext.lost_submits["Sales Invoice"] = 1
+
+    first = world.run(REFUNDED + MINUTE)
+
+    assert first == BookingPass(unsettled=(ORDER_ID,))
+    assert world.statuses()["gid://shopify/RefundAgreement/900"] is (
+        EventStatus.PENDING
+    )
+    world.erpnext.commit_late()
+
+    world.run(REFUNDED + 2 * MINUTE)
+
+    (credit_note,) = credit_notes(world)
+    assert world.erpnext.writes.count(("insert", "Sales Invoice")) == 2
+    assert len(refund_payments(world)) == 1
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+SHIPPING_BACK = [returned(shipping_sale(1, "-10.00", "-2.03"))]
+
+
+def test_a_waiting_refund_lets_sales_pass_and_holds_the_next_refund(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    pending = refund_event(8, status="PENDING")
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [pending])
+    later = REFUNDED + MINUTE
+    order.transactions.append(sale_event(20, later, "5.00"))
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+
+    result = world.run(later + MINUTE)
+
+    assert result == BookingPass(progressed=(ORDER_ID,))
+    statuses = world.statuses()
+    assert statuses["gid://shopify/OrderTransaction/20#SUCCESS"] is (
+        EventStatus.APPLIED
+    )
+    assert [
+        statuses[key]
+        for key in (
+            "gid://shopify/RefundAgreement/900",
+            "gid://shopify/RefundAgreement/1000",
+            "gid://shopify/OrderTransaction/21#SUCCESS",
+        )
+    ] == [EventStatus.PENDING] * 3
+    assert credit_notes(world) == []
+    waits = [
+        e.detail for e in order_record(world.store, ORDER_ID) if e.action == "waits"
+    ]
+    assert waits == [
+        {
+            "event": "gid://shopify/RefundAgreement/900",
+            "outcome": "waits for its refund's payments to be final",
+        }
+    ]
+
+    succeeded = refund_event(8)
+    order.transactions[order.transactions.index(pending)] = succeeded
+    order.refunds[0] = refund(9, REFUNDED, [succeeded])
+    order.read(later + 2 * MINUTE)
+    world.run(later + 3 * MINUTE)
+
+    first, second = credit_notes(world)
+    assert (first["grand_total"], second["grand_total"]) == (-18.0, -10.0)
+    assert len(refund_payments(world)) == 2
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def _cash_first(order: Refunds, cash: str) -> list[Node]:
+    """Refund 9's lines agreement and its successful payment, read before
+    its cash agreement; returns the cash agreement's sales."""
+    first, second = pair(ONE_UNIT, cash)
+    order.add_refund(9, REFUNDED, [first], [refund_event(8, amount=cash)])
+    return second
+
+
+def test_a_cash_agreement_after_its_credit_note_is_counted_in_it(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    second = _cash_first(order, "18.50")
+    world.run(REFUNDED + MINUTE)
+    (credit_note,) = credit_notes(world)
+    late = REFUNDED + timedelta(hours=24)
+    order.agreements.append(agreement(901, "REFUND", REFUNDED, second, refund=9))
+    order.read(late)
+
+    world.run(late + MINUTE)
+
+    assert credit_notes(world) == [credit_note]
+    assert world.statuses()["gid://shopify/RefundAgreement/901"] is (
+        EventStatus.APPLIED
+    )
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert (entry.action, dict(entry.detail)) == (
+        "noted",
+        {
+            "event": "gid://shopify/RefundAgreement/901",
+            "outcome": f"counted in credit note {credit_note['name']}",
+        },
+    )
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_an_agreement_after_its_credit_note_not_counting_it_is_manual(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    _cash_first(order, "18.50")
+    world.run(REFUNDED + MINUTE)
+    late = REFUNDED + timedelta(hours=24)
+    order.agreements.append(
+        agreement(901, "REFUND", REFUNDED, [adjustment(2, "-20.00")], refund=9)
+    )
+    order.read(late)
+
+    world.run(late + MINUTE)
+
+    assert len(credit_notes(world)) == 1
+    assert world.statuses()["gid://shopify/RefundAgreement/901"] is (EventStatus.MANUAL)
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert entry.action == "manual"
+    assert entry.detail["events"] == ["gid://shopify/RefundAgreement/901"]
+    assert open_problems(world.store) == []
+
+
+def test_a_refund_not_bookable_within_48_hours_is_left_manual(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    pending = refund_event(8, status="PENDING")
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [pending])
+    recorded = REFUNDED + MINUTE
+    world.run(recorded)
+    later = REFUNDED + 2 * MINUTE
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+    order.cancelled_at = later
+    order.read(later)
+
+    world.run(recorded + timedelta(hours=47, minutes=59))
+
+    assert world.statuses()["gid://shopify/RefundAgreement/900"] is (
+        EventStatus.PENDING
+    )
+
+    world.run(recorded + timedelta(hours=48))
+
+    keys = [
+        "gid://shopify/RefundAgreement/900",
+        "gid://shopify/OrderTransaction/8#PENDING",
+        "gid://shopify/RefundAgreement/1000",
+        "gid://shopify/OrderTransaction/21#SUCCESS",
         "gid://shopify/Order/1001#CANCELLED",
     ]
     statuses = world.statuses()
-    assert [statuses[key] for key in waiting] == [EventStatus.PENDING] * 3
-    assert statuses["gid://shopify/OrderTransaction/7#SUCCESS"] is EventStatus.APPLIED
-    assert len(world.erpnext.submitted("Payment Entry")) == 2
-    assert len(world.erpnext.submitted("Sales Invoice")) == 1
-    entries = [
-        e.detail for e in order_record(world.store, ORDER_ID) if e.action == "waits"
-    ]
-    assert entries == [{"event": key, "outcome": "not built"} for key in waiting]
+    assert {key: statuses[key] for key in keys} == dict.fromkeys(
+        keys, EventStatus.MANUAL
+    )
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert entry.action == "manual"
+    assert set(_strings(entry.detail["events"])) == set(keys)
+    assert entry.detail["reasons"] == ["The refund could not be booked within 48 hours"]
+    assert credit_notes(world) == []
+    assert open_problems(world.store) == []
+    # The order's later refunds are recorded manual from the start.
+    after = recorded + timedelta(hours=49)
+    order.add_refund(
+        30, after, [[adjustment(3, "-1.00")]], [refund_event(31, after, "1.00")]
+    )
+    world.run(after + MINUTE)
+    assert world.statuses()["gid://shopify/RefundAgreement/3000"] is (
+        EventStatus.MANUAL
+    )
+
+
+def test_a_refused_credit_note_fails_while_a_later_sale_books(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+    later = REFUNDED + MINUTE
+    order.transactions.append(sale_event(20, later, "5.00"))
+    order.read(later)
+    world.erpnext.refusals["Sales Invoice"] = 1
+
+    result = world.run(later + MINUTE)
+
+    assert result == BookingPass(failed=(ORDER_ID,))
+    statuses = world.statuses()
+    assert statuses["gid://shopify/RefundAgreement/900"] is EventStatus.FAILED
+    assert statuses["gid://shopify/OrderTransaction/8#SUCCESS"] is (EventStatus.PENDING)
+    assert statuses["gid://shopify/OrderTransaction/20#SUCCESS"] is (
+        EventStatus.APPLIED
+    )
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert (
+        problem.details["Reason"]
+        == "ERPNext refused the Sales Invoice (417 ValidationError)"
+    )
+
+    world.run(later + 2 * MINUTE)
+
+    assert len(credit_notes(world)) == 1
+    assert len(refund_payments(world)) == 1
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert_balanced(world)
+
+
+def test_a_failed_refund_payment_books_nothing_and_raises_nothing(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    failed = refund_event(8, status="FAILURE")
+    retried = refund_event(12, REFUNDED + SECOND)
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [failed, retried])
+
+    world.run(REFUNDED + MINUTE)
+
+    (payment,) = refund_payments(world)
+    assert payment["paid_amount"] == 18.0
+    assert world.statuses()["gid://shopify/OrderTransaction/8#FAILURE"] is (
+        EventStatus.APPLIED
+    )
+    assert {
+        "event": "gid://shopify/OrderTransaction/8#FAILURE",
+        "outcome": "no document",
+    } in [e.detail for e in order_record(world.store, ORDER_ID)]
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_refund_payment_no_refund_lists_is_left_manual(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.transactions.append(refund_event(8))
+    order.read(REFUNDED)
+
+    world.run(REFUNDED + MINUTE)
+
+    assert world.statuses()["gid://shopify/OrderTransaction/8#SUCCESS"] is (
+        EventStatus.MANUAL
+    )
+    assert refund_payments(world) == []
     assert open_problems(world.store) == []

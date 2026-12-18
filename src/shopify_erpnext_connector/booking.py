@@ -29,6 +29,19 @@ it first, since ERPNext neither takes nor cancels a Delivery Note against a
 Closed Sales Order, and marks the order so that the close check closes it
 again; no other Sales Order is reopened.
 
+With refund booking on, each refund, once its refund payments are final,
+becomes one credit note against the order's invoice, holding every agreement
+that names the refund: returned lines as rows linked to the invoice's, with
+their tax, returned shipping as a row of the shipping item, and a row of the
+adjustment item or a discount bringing its total to the cash refunded; with
+no money moved it totals what the agreements return and lowers the unpaid
+invoice's outstanding. Each successful refund payment becomes a Pay Payment
+Entry allocated to it, and an edit that only removes units from an unpaid
+order its own credit note. A cancellation makes no document. While a refund
+waits, or after its credit note failed, only sales and captures pass it;
+after `REFUND_WAIT` it is left manual, as is anything refund booking cannot
+book, raising no problem, and so are the order's later changes.
+
 Building the documents from Shopify's data is kept apart from the I/O
 that looks up and writes them. Every write is keyed (`insert_once`), so a
 placement that fails halfway resumes where it stopped. Problems and the
@@ -43,7 +56,7 @@ import sqlite3
 import unicodedata
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, tzinfo
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from http import HTTPStatus
@@ -73,6 +86,7 @@ from shopify_erpnext_connector.erpnext import (
 from shopify_erpnext_connector.intake import (
     CANCELLED_STATE,
     ORDER_REASON,
+    REFUND_KIND,
     STREAM_FAILURES,
     Classification,
     EventStatus,
@@ -86,6 +100,7 @@ from shopify_erpnext_connector.intake import (
     mark_close_check,
     order_events,
     order_record,
+    order_refunds,
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
@@ -98,6 +113,7 @@ from shopify_erpnext_connector.problems import (
 from shopify_erpnext_connector.store import (
     OrderMode,
     OrderSettings,
+    parse_utc_timestamp,
     transaction,
     utc_timestamp,
 )
@@ -123,7 +139,9 @@ _SPACES = re.compile(r"\s+")
 
 _PRODUCT = "PRODUCT"
 _SHIPPING = "SHIPPING"
+_ADJUSTMENT = "ADJUSTMENT"
 _ORDER_ACTION = "ORDER"
+_RETURN_ACTION = "RETURN"
 _UNSUPPORTED_LINES = {
     "GIFT_CARD": "The order sells a gift card",
     "TIP": "The order carries a tip",
@@ -580,6 +598,327 @@ def payment_entry_body(
                 "allocated_amount": float(allocated),
             }
         ]
+    return body
+
+
+def refund_payment_body(
+    *,
+    customer: str,
+    amount: Decimal,
+    allocated: Decimal,
+    account: str,
+    credit_note: str,
+    reference: str,
+    posting_date: str,
+    orders: OrdersConfig,
+) -> Document:
+    """A payment back to the customer; `allocated` of it settles the credit
+    note, which ERPNext takes only as a negative allocation."""
+    body: Document = {
+        "naming_series": orders.naming_series.payment_entry,
+        "payment_type": "Pay",
+        "company": orders.company,
+        "posting_date": posting_date,
+        "party_type": "Customer",
+        "party": customer,
+        "paid_from": account,
+        "paid_to": orders.debtors_account,
+        "paid_amount": float(amount),
+        "received_amount": float(amount),
+        "reference_no": reference,
+        "reference_date": posting_date,
+        "cost_center": orders.cost_center,
+        "references": [],
+    }
+    if allocated > 0:
+        body["references"] = [
+            {
+                "reference_doctype": "Sales Invoice",
+                "reference_name": credit_note,
+                "allocated_amount": float(-allocated),
+            }
+        ]
+    return body
+
+
+class RefundUnbookable(Exception):
+    """A refund or edit the connector cannot book as Shopify recorded it; it
+    is left to the operator as manual. `reasons` hold identifiers only."""
+
+    def __init__(self, reasons: Sequence[str]) -> None:
+        super().__init__("; ".join(reasons))
+        self.reasons = tuple(reasons)
+
+
+@dataclass(frozen=True)
+class InvoiceRow:
+    """A row of the invoice a credit note returns against, and the units
+    of it that returns have not yet taken back."""
+
+    name: str
+    item_code: str
+    rate: Decimal
+    left: int
+    sales_order: str | None
+    so_detail: str | None
+
+
+@dataclass(frozen=True)
+class ReturnRow:
+    """A credit note row of `qty` units back at `rate`, both positive; a
+    product row is linked to the invoice row it returns."""
+
+    item_code: str
+    qty: int
+    rate: Decimal
+    income_account: str
+    invoice_row: InvoiceRow | None = None
+
+
+@dataclass(frozen=True)
+class CreditNote:
+    """A credit note's content, its amounts positive: ERPNext keeps a
+    return's amounts negative. `discount` lowers the total to `total`."""
+
+    rows: tuple[ReturnRow, ...]
+    taxes: tuple[TaxRow, ...]
+    discount: Decimal
+    total: Decimal
+    # The units of each item returned, which stay on the billed Sales Order.
+    returned: tuple[tuple[str, int], ...]
+
+    def wanted(self) -> dict[str, Decimal]:
+        """The totals ERPNext must compute: with a discount, which ERPNext
+        spreads over the rows' net amounts, only the grand total."""
+        if self.discount:
+            return {_GRAND_TOTAL: -self.total}
+        net = sum((row.rate * row.qty for row in self.rows), Decimal(0))
+        taxes = sum((row.amount for row in self.taxes), Decimal(0))
+        return {_NET_TOTAL: -net, _TAXES_TOTAL: -taxes, _GRAND_TOTAL: -self.total}
+
+
+def plan_credit_note(
+    sales: Sequence[object],
+    cash: Decimal | None,
+    placed: Mapping[str, str],
+    invoice: str,
+    invoice_rows: Sequence[InvoiceRow],
+    vat_account: str | None,
+    orders: OrdersConfig,
+) -> CreditNote:
+    """The credit note of a refund's or edit's return sales.
+
+    Returned lines become rows linked to the invoice's, returned shipping a
+    row of the shipping item, and the tax of each its own row. Its total is
+    `cash`, what the refund paid back, or with no money moved what the
+    sales return. A total above the rows' is made up by a row of the
+    adjustment item, one below them by a discount. `placed` maps the
+    placement's line item IDs to the item codes booked. Raises
+    `RefundUnbookable` for sales it cannot book, and `BookingBlocked` for
+    more units than the invoice has left to return.
+    """
+    reasons: list[str] = []
+    currencies: set[str] = set()
+    units: dict[str, list[Decimal]] = {}
+    rows: list[ReturnRow] = []
+    taxes: list[TaxRow] = []
+    returned = Decimal(0)
+    sold = Decimal(0)
+
+    def vat_row(sale: Mapping[str, object], tax: Decimal, what: str) -> None:
+        if tax == 0:
+            return
+        if vat_account is None:
+            reasons.append("The refund carries tax on an order outside the EU")
+            return
+        taxes.append(TaxRow(vat_account, f"{_tax_title(sale)}: {what}", -tax))
+
+    for sale in sales:
+        if not isinstance(sale, dict):
+            raise RefundUnbookable(["Shopify's sale has an unexpected shape"])
+        total, currency = _money(sale, "totalAmount")
+        tax, tax_currency = _money(sale, "totalTaxAmount")
+        currencies |= {currency, tax_currency}
+        sold += total
+        line_type = sale.get("lineType")
+        if line_type == _ADJUSTMENT:
+            if tax != 0:
+                reasons.append("A refund adjustment carries tax")
+            continue
+        if sale.get("actionType") != _RETURN_ACTION:
+            reasons.append("The change sells something")
+            continue
+        if line_type == _SHIPPING:
+            returned -= total
+            net = tax - total
+            if net != 0:
+                if orders.shipping_item is None:
+                    reasons.append("orders.shipping_item is not set")
+                    continue
+                rows.append(
+                    ReturnRow(
+                        orders.shipping_item, 1, net, orders.shipping_income_account
+                    )
+                )
+            vat_row(sale, tax, "shipping")
+            continue
+        if line_type != _PRODUCT:
+            reasons.append(f"The change returns a line of type {line_type}")
+            continue
+        line = sale.get("lineItem")
+        line_id = line.get("id") if isinstance(line, dict) else None
+        code = placed.get(line_id) if isinstance(line_id, str) else None
+        qty = sale.get("quantity")
+        if code is None:
+            reasons.append(
+                f"Shopify line item {str(line_id).rpartition('/')[2]} is not in"
+                " the order's placement"
+            )
+            continue
+        if not isinstance(qty, int) or isinstance(qty, bool) or qty >= 0:
+            raise RefundUnbookable(["Shopify's return has an unexpected quantity"])
+        returned -= total
+        units.setdefault(code, []).extend(
+            rate for q, rate in split_rate(tax - total, -qty) for _ in range(q)
+        )
+        vat_row(sale, tax, code)
+    if len(currencies) > 1:
+        reasons.append("The refund's amounts are in more than one currency")
+    if reasons:
+        raise RefundUnbookable(reasons)
+    target = -sold if cash is None else cash
+    lost = Decimal(0)
+    product_rows: list[ReturnRow] = []
+    over: list[str] = []
+    for code, rates in units.items():
+        slots = sorted(
+            (
+                row
+                for row in invoice_rows
+                if row.item_code == code
+                for _ in range(row.left)
+            ),
+            key=lambda row: row.rate,
+            reverse=True,
+        )
+        if len(rates) > len(slots):
+            over.append(
+                f"Item {code}: {len(rates)} returned, {len(slots)} left to return"
+                f" on Sales Invoice {invoice}"
+            )
+            continue
+        counted: dict[tuple[str, Decimal], int] = {}
+        by_name = {row.name: row for row in slots}
+        for rate, slot in zip(sorted(rates, reverse=True), slots, strict=False):
+            # ERPNext refuses a linked row above the invoice row's rate.
+            kept = min(rate, slot.rate)
+            lost += rate - kept
+            counted[(slot.name, kept)] = counted.get((slot.name, kept), 0) + 1
+        for (name, rate), qty in counted.items():
+            # ERPNext prices a zero-rate stock row from the price list.
+            if rate > 0:
+                product_rows.append(
+                    ReturnRow(code, qty, rate, orders.income_account, by_name[name])
+                )
+    if over:
+        raise BookingBlocked(over)
+    rows = product_rows + rows
+    difference = target - returned + lost
+    discount = Decimal(0)
+    if difference > 0 or not rows:
+        if orders.adjustment_item is None:
+            raise RefundUnbookable(["orders.adjustment_item is not set"])
+        rows.append(
+            ReturnRow(
+                orders.adjustment_item,
+                1,
+                max(difference, Decimal(0)),
+                orders.income_account,
+            )
+        )
+    if difference < 0:
+        discount = -difference
+    return CreditNote(
+        rows=tuple(rows),
+        taxes=tuple(taxes),
+        discount=discount,
+        total=target,
+        returned=tuple((code, len(rates)) for code, rates in units.items()),
+    )
+
+
+def credit_note_body(
+    note: CreditNote,
+    invoice: Document,
+    posting_date: str,
+    orders: OrdersConfig,
+    *,
+    for_self: bool,
+) -> Document:
+    """A return against `invoice`, the original Sales Invoice as ERPNext
+    holds it, whose parties and currency it takes. Without `for_self` the
+    return lowers the original's outstanding instead of owing its own."""
+    body: Document = {
+        "naming_series": orders.naming_series.sales_invoice,
+        "company": orders.company,
+        "is_return": 1,
+        "return_against": invoice.get("name"),
+        "update_outstanding_for_self": int(for_self),
+        "posting_date": posting_date,
+        "set_posting_time": 1,
+        "due_date": posting_date,
+        "debit_to": orders.debtors_account,
+        "update_stock": 0,
+        "ignore_pricing_rule": 1,
+        "disable_rounded_total": 1,
+        "items": [
+            {
+                "item_code": row.item_code,
+                "qty": -row.qty,
+                "rate": float(row.rate),
+                "income_account": row.income_account,
+                "cost_center": orders.cost_center,
+            }
+            | (
+                {}
+                if row.invoice_row is None
+                else {
+                    "sales_invoice_item": row.invoice_row.name,
+                    "sales_order": row.invoice_row.sales_order,
+                    "so_detail": row.invoice_row.so_detail,
+                }
+            )
+            for row in note.rows
+        ],
+        "taxes": [
+            {
+                "charge_type": "Actual",
+                "account_head": row.account,
+                "description": row.description,
+                "tax_amount": float(-row.amount),
+                "cost_center": orders.cost_center,
+            }
+            for row in note.taxes
+        ],
+    }
+    for field in (
+        "customer",
+        "currency",
+        "shopify_order_id",
+        "shopify_order_number",
+        "customer_address",
+        "shipping_address_name",
+        "tax_id",
+    ):
+        value = invoice.get(field)
+        if value is not None:
+            body[field] = value
+    if note.discount:
+        # On a return the discount takes the sign of the amounts.
+        body |= {
+            "apply_discount_on": "Net Total",
+            "discount_amount": float(-note.discount),
+        }
     return body
 
 
@@ -1070,10 +1409,18 @@ RECORDED_DOCUMENTS: Mapping[str, tuple[RecordedDocument, ...]] = {
     ),
 }
 MADE_BY_HAND = "made by hand"
-# The record entry of an event refund booking has yet to book: booking its
-# documents is not built.
+# The record entry of a refund that waits until its payments are final.
 _WAITS = "waits"
-_NOT_BUILT = "not built"
+_WAITS_FOR_REFUND = "waits for its refund's payments to be final"
+# How long after the connector recorded a refund it may wait to be booked,
+# twice the day Shopify Payments was seen to take; then it is left manual.
+REFUND_WAIT = timedelta(hours=48)
+# The record entry of events left to the operator, raising no problem.
+MANUAL_RECORD_ACTION = "manual"
+_EDIT_AGREEMENT = "OrderEditAgreement"
+# The record entry of an event that needs no document.
+_NOTED = "noted"
+_NO_DOCUMENT = "no document"
 # The detail of a placement's entry holding the totals booked, by field.
 BOOKED_TOTALS = "totals"
 # The details of a placement's entry holding the tax on its sales, and
@@ -1265,22 +1612,169 @@ class _Booking:
             outcome = self._apply(order, placement, self._place)
             if outcome is not _Outcome.APPLIED:
                 return outcome
+        # A refund that waits for its payments or failed holds back every
+        # later event but sales and captures.
+        held = False
+        result = _Outcome.APPLIED
         for event in events:
-            if event.status not in _OPEN:
+            if self._status(event.source_id, event.state) not in _OPEN:
                 continue
-            if is_order_change(event):
-                self._wait_not_built(order, event)
+            change = is_order_change(event)
+            if change and (held or self._dry):
+                # Refund booking needs order mode on: none is open in dry-run.
+                continue
+            if change:
+                outcome = self._book_change(order, event, placement)
             elif event.source is Source.TRANSACTION:
+                if held and event.kind not in _SALE_KINDS:
+                    continue
                 outcome = self._apply(order, event, self._pay)
-                if outcome is not _Outcome.APPLIED:
-                    return outcome
+            else:
+                continue
+            if outcome in (_Outcome.UNSETTLED, _Outcome.ENDED) or (
+                outcome is _Outcome.FAILED and not change
+            ):
+                return _worse(result, outcome)
+            if outcome in (_Outcome.FAILED, _Outcome.WAITING):
+                held = True
+                result = _worse(result, outcome)
+        return result
+
+    def _book_change(
+        self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
+    ) -> _Outcome:
+        """An edit, refund or cancellation. A cancellation makes no document,
+        nor does a failed refund payment; a refund agreement or payment
+        books its whole refund."""
+        if event.source is Source.CANCELLATION or (
+            event.source is Source.TRANSACTION and event.state in _FAILED_STATES
+        ):
+            return self._apply(order, event, _no_document)
+        if event.data.get("type") == _EDIT_AGREEMENT:
+
+            def credit_edit(order: StoredOrder, event: StoredEvent) -> _Done:
+                return self._credit(order, event, [event], None, placement)
+
+            return self._apply(order, event, credit_edit)
+        refund = event.data.get("refund")
+        if isinstance(refund, str):
+            return self._book_refund(order, refund, placement)
+        self._make_manual(order, [event], ["No refund lists the refund payment"])
         return _Outcome.APPLIED
 
-    def _wait_not_built(self, order: StoredOrder, event: StoredEvent) -> None:
-        """Leave an edit, refund or cancellation that refund booking will
-        book pending, saying so once on the order's record."""
+    def _book_refund(
+        self, order: StoredOrder, refund: str, placement: StoredEvent
+    ) -> _Outcome:
+        """Book the refund once its payments are final: one credit note for
+        all its agreements, then a Payment Entry for each successful refund
+        payment. An agreement recorded after the credit note is applied
+        without a document if the credit note counts its sales."""
+        members = [
+            e
+            for e in order_events(self._connection, order.order_id)
+            if e.stream is Stream.ACCOUNTING and e.data.get("refund") == refund
+        ]
+        open_events = [e for e in members if e.status in _OPEN]
+        agreements = [e for e in open_events if e.source is Source.AGREEMENT]
+        credited = self._credited(order, refund)
+        if credited is None:
+            state = self._refund_state(order, refund)
+            if state is _RefundState.FAILED:
+                self._make_manual(
+                    order, open_events, ["Every payment of the refund failed"]
+                )
+                return _Outcome.APPLIED
+            if state is _RefundState.WAITING or not agreements:
+                return self._wait(order, open_events)
+            cash = _refund_cash(members)
+
+            def credit(order: StoredOrder, event: StoredEvent) -> _Done:
+                return self._credit(order, event, agreements, cash, placement)
+
+            first = agreements[0]
+            outcome = self._apply(order, first, credit)
+            if outcome is not _Outcome.APPLIED or not self._applied(first):
+                return outcome
+            credited = self._credited(order, refund)
+            if credited is None:
+                raise ValueError("the credit note's record entry is missing")
+            for other in agreements[1:]:
+                self._done(order, other, _counted(other, credited))
+            late: list[StoredEvent] = []
+        else:
+            late = agreements
+        for payment in open_events:
+            if payment.source is not Source.TRANSACTION:
+                continue
+            note = credited
+
+            def pay_back(order: StoredOrder, event: StoredEvent) -> _Done:
+                return self._pay_back(order, event, note)
+
+            outcome = self._apply(order, payment, pay_back)
+            if outcome is not _Outcome.APPLIED:
+                return outcome
+        for agreement in late:
+            if _counts(credited, members):
+                self._done(order, agreement, _counted(agreement, credited))
+            else:
+                self._make_manual(
+                    order,
+                    [agreement],
+                    [
+                        "The refund's agreement came after its credit note,"
+                        " which does not count its sales"
+                    ],
+                )
+        return _Outcome.APPLIED
+
+    def _credited(self, order: StoredOrder, refund: str) -> Mapping[str, object] | None:
+        """The record entry of the refund's credit note, if it has one."""
+        return next(
+            (
+                entry.detail
+                for entry in order_record(self._connection, order.order_id)
+                if entry.action == CREDITED_RECORD_ACTION
+                and entry.detail.get("refund") == refund
+            ),
+            None,
+        )
+
+    def _refund_state(self, order: StoredOrder, refund: str) -> "_RefundState":
+        """Whether the refund, as last read, can be booked: its refund
+        payments are all final and one succeeded, or it has none."""
+        found = next(
+            (
+                r
+                for r in order_refunds(self._connection, order.order_id)
+                if r.refund_id == refund
+            ),
+            None,
+        )
+        if found is None:
+            return _RefundState.WAITING
+        payments = [t for t in found.transactions if t.kind == REFUND_KIND]
+        if any(t.status not in (_SUCCESS, *_FAILED_STATES) for t in payments):
+            return _RefundState.WAITING
+        if payments and all(t.status in _FAILED_STATES for t in payments):
+            return _RefundState.FAILED
+        return _RefundState.BOOKABLE
+
+    def _wait(self, order: StoredOrder, events: Sequence[StoredEvent]) -> _Outcome:
+        """Leave a refund that cannot be booked yet pending, saying so once on
+        the order's record, or after `REFUND_WAIT` from when the connector
+        recorded it, manual."""
+        recorded = min(self._recorded_at(event) for event in events)
+        if self._now >= recorded + REFUND_WAIT:
+            self._make_manual(
+                order,
+                events,
+                [f"The refund could not be booked within {_hours(REFUND_WAIT)} hours"],
+            )
+            return _Outcome.APPLIED
+        first = events[0]
         noted = any(
-            entry.action == _WAITS and entry.detail.get("event") == event.key
+            entry.action == _WAITS and entry.detail.get("event") == first.key
             for entry in order_record(self._connection, order.order_id)
         )
         if not noted:
@@ -1290,8 +1784,197 @@ class _Booking:
                     order.order_id,
                     self._now,
                     _WAITS,
-                    {"event": event.key, "outcome": _NOT_BUILT},
+                    {"event": first.key, "outcome": _WAITS_FOR_REFUND},
                 )
+        return _Outcome.WAITING
+
+    def _recorded_at(self, event: StoredEvent) -> datetime:
+        row = self._connection.execute(
+            "SELECT recorded_at FROM order_events WHERE source_id = ? AND state = ?",
+            (event.source_id, event.state),
+        ).fetchone()
+        return parse_utc_timestamp(row[0])
+
+    def _make_manual(
+        self, order: StoredOrder, events: Sequence[StoredEvent], reasons: Sequence[str]
+    ) -> None:
+        """Leave the events to the operator as manual, raising no problem,
+        with the open events of their refunds, so that none is booked
+        partly, and every open edit, refund and cancellation after them: an
+        order with a manual one has its later ones manual."""
+        refunds = {e.data.get("refund") for e in events} - {None}
+        keys = {e.key for e in events}
+        found = False
+        manual: list[StoredEvent] = []
+        for event in order_events(self._connection, order.order_id):
+            if event.stream is not Stream.ACCOUNTING or event.status not in _OPEN:
+                continue
+            found = found or event.key in keys
+            if (
+                event.key in keys
+                or event.data.get("refund") in refunds
+                or (found and is_order_change(event))
+            ):
+                manual.append(event)
+        with transaction(self._connection):
+            for event in manual:
+                _set_status(self._connection, event, EventStatus.MANUAL, halted=False)
+            append_record(
+                self._connection,
+                order.order_id,
+                self._now,
+                MANUAL_RECORD_ACTION,
+                {"events": [e.key for e in manual], "reasons": list(reasons)},
+            )
+        self._settle_failures(order, Stream.ACCOUNTING)
+
+    def _credit(
+        self,
+        order: StoredOrder,
+        event: StoredEvent,
+        agreements: Sequence[StoredEvent],
+        cash: Decimal | None,
+        placement: StoredEvent,
+    ) -> _Done:
+        """The credit note of the agreements' return sales, against the
+        order's invoice; `cash` is what the refund paid back, None if no
+        money moved."""
+        sales: list[object] = []
+        for agreement in agreements:
+            found = agreement.data.get("sales")
+            if not isinstance(found, list):
+                raise RefundUnbookable(["Shopify's agreement has an unexpected shape"])
+            sales += found
+        placed = self._placed(order, placement).get(_LINE_ITEMS)
+        if not isinstance(placed, dict):
+            raise BookingBlocked(["The order's record names no placed line items"])
+        invoice_name = self._sales_invoice(order.order_id)
+        if invoice_name is None:
+            raise BookingBlocked(["The order has no Sales Invoice to credit"])
+        self._doing = "Sales Invoice"
+        invoice = self._erpnext.get_doc("Sales Invoice", invoice_name)
+        buyer = read_buyer(self._payload(order.order_id))
+        key = document_key(event.key, CREDIT_NOTE)
+        note = plan_credit_note(
+            sales,
+            cash,
+            placed,
+            invoice_name,
+            self._invoice_rows(invoice, key),
+            self._orders.vat_accounts.get(buyer.destination or ""),
+            self._orders,
+        )
+        wanted = note.wanted()
+        name = self._submit(
+            "Sales Invoice",
+            key,
+            credit_note_body(
+                note,
+                invoice,
+                self._date(event.occurred_at),
+                self._orders,
+                for_self=cash is not None,
+            ),
+            wanted,
+        )
+        detail: dict[str, object] = {
+            "event": event.key,
+            "credit note": name,
+            "total": str(note.total),
+            BOOKED_TOTALS: {field: str(value) for field, value in wanted.items()},
+            "returned units": [[code, qty] for code, qty in note.returned],
+        }
+        refund = event.data.get("refund")
+        if isinstance(refund, str):
+            detail["refund"] = refund
+            detail["agreements"] = [agreement.key for agreement in agreements]
+        return _Done(CREDITED_RECORD_ACTION, detail)
+
+    def _invoice_rows(self, invoice: Document, key: str) -> list[InvoiceRow]:
+        """The invoice's rows with the units its submitted returns have not
+        yet taken back, those of the credit note keyed `key` aside: one
+        submitted by an earlier pass whose answer was lost."""
+        name = _text(invoice.get("name"), "Sales Invoice")
+        returns = self._erpnext.get_list(
+            "Sales Invoice",
+            fields=["name", CONNECTOR_KEY_FIELD],
+            filters=[("return_against", "=", name), ("docstatus", "=", _SUBMITTED)],
+        )
+        taken: dict[str, Decimal] = {}
+        for found in returns:
+            if found.get(CONNECTOR_KEY_FIELD) == key:
+                continue
+            doc = self._erpnext.get_doc(
+                "Sales Invoice", _text(found.get("name"), "Sales Invoice")
+            )
+            for row in _child_rows(doc):
+                linked = row.get("sales_invoice_item")
+                if isinstance(linked, str):
+                    taken[linked] = taken.get(linked, Decimal(0)) - _number(row, "qty")
+        return [
+            InvoiceRow(
+                name=_text(row.get("name"), "Sales Invoice Item"),
+                item_code=_text(row.get("item_code"), "Item"),
+                rate=_number(row, "rate").quantize(CENT),
+                left=int(
+                    _number(row, "qty") - taken.get(str(row.get("name")), Decimal(0))
+                ),
+                sales_order=_optional_text(row.get("sales_order")),
+                so_detail=_optional_text(row.get("so_detail")),
+            )
+            for row in _child_rows(invoice)
+        ]
+
+    def _pay_back(
+        self, order: StoredOrder, event: StoredEvent, credited: Mapping[str, object]
+    ) -> _Done:
+        """A refund payment: a failed one makes no document, a pending one
+        waits for its final state, a successful one becomes a Pay Payment
+        Entry allocated to the refund's credit note."""
+        detail: dict[str, object] = {"event": event.key}
+        if event.state in _FAILED_STATES:
+            return _no_document(order, event)
+        if event.state != _SUCCESS:
+            detail["outcome"] = "waits for the payment's final state"
+            return _Done(_NOTED, detail)
+        amount = _amount(event)
+        gateway = event.data.get("gateway")
+        account = self._orders.payment_accounts.get(str(gateway))
+        if account is None:
+            raise BookingBlocked(
+                [f"Payment gateway {gateway} has no account in the configuration"]
+            )
+        credit_note = _text(credited.get("credit note"), "Sales Invoice")
+        self._documents.append(f"Credit note {credit_note}")
+        self._doing = "Sales Invoice"
+        found = self._erpnext.get_doc("Sales Invoice", credit_note)
+        customer = found.get("customer")
+        if not isinstance(customer, str):
+            raise ErpNextError("Sales Invoice without a customer")
+        owed = -(cents(found.get("outstanding_amount")) or Decimal(0))
+        body = refund_payment_body(
+            customer=customer,
+            amount=amount,
+            allocated=max(Decimal(0), min(amount, owed)),
+            account=account,
+            credit_note=credit_note,
+            reference=event.source_id.rpartition("/")[2],
+            posting_date=self._date(event.occurred_at),
+            orders=self._orders,
+        )
+        payment = self._submit(
+            "Payment Entry",
+            document_key(event.key, "Payment Entry"),
+            body,
+            {"paid_amount": amount},
+        )
+        detail |= {
+            "amount": str(amount),
+            "gateway": str(gateway),
+            "credit note": credit_note,
+            "payment entry": payment,
+        }
+        return _Done(REFUNDED_RECORD_ACTION, detail)
 
     def _book_fulfillments(
         self, order: StoredOrder, events: Sequence[StoredEvent], placement: StoredEvent
@@ -1653,6 +2336,9 @@ class _Booking:
         except BookingBlocked as blocked:
             self._fail(order, event, blocked.reasons)
             return _Outcome.FAILED
+        except RefundUnbookable as unbookable:
+            self._make_manual(order, [event], unbookable.reasons)
+            return _Outcome.APPLIED
         except _HALTS as error:
             reason = f"{error}; the connector stopped and will not retry"
             halted_on = (
@@ -1811,9 +2497,7 @@ class _Booking:
                 else "no document"
             )
             return _Done("noted", detail)
-        money = event.data.get("amountSet")
-        shop = money.get("shopMoney") if isinstance(money, dict) else None
-        amount = parse_amount(shop.get("amount") if isinstance(shop, dict) else None)
+        amount = _amount(event)
         if amount == 0:
             return _Done("noted", detail | {"outcome": "no document: zero amount"})
         gateway = event.data.get("gateway")
@@ -2180,13 +2864,18 @@ class _Booking:
                 )
             if not self._dry:
                 record_found(self._connection, done.notices, self._now)
+        self._settle_failures(order, event.stream)
+
+    def _settle_failures(self, order: StoredOrder, stream: Stream) -> None:
+        """Resolve the stream's failure problems once none of its events
+        has failed."""
         failed = self._connection.execute(
             "SELECT 1 FROM order_events WHERE order_id = ? AND stream = ?"
             " AND status = ?",
-            (order.order_id, event.stream.value, EventStatus.FAILED.value),
+            (order.order_id, stream.value, EventStatus.FAILED.value),
         ).fetchone()
         if failed is None:
-            for kind in STREAM_FAILURES[event.stream]:
+            for kind in STREAM_FAILURES[stream]:
                 record_check(
                     self._connection, kind, [], self._now, checked={order.order_id}
                 )
@@ -2225,6 +2914,81 @@ def _worse(first: _Outcome, second: _Outcome) -> _Outcome:
     """The outcome that says more about the order: an unknown write over a
     failure, a failure over progress, progress over waiting."""
     return min(first, second, key=_OUTCOME_RANK.index)
+
+
+class _RefundState(Enum):
+    BOOKABLE = "bookable"
+    WAITING = "waiting"
+    # Every refund payment failed: nothing says how to book the refund.
+    FAILED = "failed"
+
+
+def _refund_cash(members: Sequence[StoredEvent]) -> Decimal | None:
+    """What the refund's successful payments paid back, None if none."""
+    paid = [
+        _amount(e)
+        for e in members
+        if e.source is Source.TRANSACTION
+        and e.kind == REFUND_KIND
+        and e.state == _SUCCESS
+    ]
+    return sum(paid, Decimal(0)) if paid else None
+
+
+def _counts(credited: Mapping[str, object], members: Sequence[StoredEvent]) -> bool:
+    """Whether the credit note's total is what the refund's agreements,
+    those after it included, return, within a cent per agreement."""
+    agreements = [
+        e
+        for e in members
+        if e.source is Source.AGREEMENT
+        and e.status not in (EventStatus.MANUAL, EventStatus.SKIPPED)
+    ]
+    sold = Decimal(0)
+    for agreement in agreements:
+        sales = agreement.data.get("sales")
+        for sale in sales if isinstance(sales, list) else []:
+            if isinstance(sale, dict):
+                sold += _money(sale, "totalAmount")[0]
+    total = parse_amount(credited.get("total"))
+    return abs(total + sold) <= CENT * len(agreements)
+
+
+def _counted(event: StoredEvent, credited: Mapping[str, object]) -> _Done:
+    outcome = f"counted in credit note {credited.get('credit note')}"
+    return _Done(_NOTED, {"event": event.key, "outcome": outcome})
+
+
+def _no_document(_order: StoredOrder, event: StoredEvent) -> _Done:
+    return _Done(_NOTED, {"event": event.key, "outcome": _NO_DOCUMENT})
+
+
+def _amount(event: StoredEvent) -> Decimal:
+    money = event.data.get("amountSet")
+    shop = money.get("shopMoney") if isinstance(money, dict) else None
+    return parse_amount(shop.get("amount") if isinstance(shop, dict) else None)
+
+
+def _hours(span: timedelta) -> int:
+    return int(span.total_seconds() // 3600)
+
+
+def _child_rows(doc: Document) -> list[Document]:
+    rows = doc.get("items")
+    if not isinstance(rows, list):
+        raise ErpNextError("Sales Invoice without items")
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _number(row: Mapping[str, object], field: str) -> Decimal:
+    value = row.get(field) or 0
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ErpNextError(f"Sales Invoice Item without a numeric {field}")
+    return Decimal(str(value))
+
+
+def _optional_text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def _not_shipped(_order: StoredOrder, event: StoredEvent) -> _Done:
