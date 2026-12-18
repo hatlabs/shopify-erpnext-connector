@@ -1422,6 +1422,8 @@ _EDIT_AGREEMENT = "OrderEditAgreement"
 # The record entry of an event that needs no document.
 _NOTED = "noted"
 _NO_DOCUMENT = "no document"
+# The detail of a credit note's entry holding the cash its total follows.
+_PAID_BACK = "paid back"
 # The detail of a placement's entry holding the totals booked, by field.
 BOOKED_TOTALS = "totals"
 # The details of a placement's entry holding the tax on its sales, and
@@ -1887,6 +1889,8 @@ class _Booking:
             BOOKED_TOTALS: {field: str(value) for field, value in wanted.items()},
             "returned units": [[code, qty] for code, qty in note.returned],
         }
+        if cash is not None:
+            detail[_PAID_BACK] = str(cash)
         refund = event.data.get("refund")
         if isinstance(refund, str):
             detail["refund"] = refund
@@ -2950,8 +2954,12 @@ def _refund_cash(members: Sequence[StoredEvent]) -> Decimal | None:
 
 
 def _counts(credited: Mapping[str, object], members: Sequence[StoredEvent]) -> bool:
-    """Whether the credit note's total is what the refund's agreements,
-    those after it included, return, within a cent per agreement."""
+    """Whether the credit note counts the refund's agreements, those after
+    it included: its total follows the refund's cash, which the
+    agreements' sales cannot change, or is what they return, within a cent
+    per agreement."""
+    if _PAID_BACK in credited:
+        return True
     agreements = [
         e
         for e in members

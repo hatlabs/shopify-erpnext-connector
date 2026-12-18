@@ -3102,12 +3102,56 @@ def test_a_cash_agreement_after_its_credit_note_is_counted_in_it(world: World) -
     assert_balanced(world)
 
 
-def test_an_agreement_after_its_credit_note_not_counting_it_is_manual(
+def test_a_late_agreement_of_a_refund_credited_by_its_cash_is_counted(
     world: World,
 ) -> None:
     order = Refunds(world)
     world.run()
-    _cash_first(order, "18.50")
+    # On foreign-presentment orders the lines agreement nets to cents and
+    # the agreements' sales do not sum to the cash paid back.
+    first = [*ONE_UNIT, adjustment(1, "15.60")]
+    order.add_refund(9, REFUNDED, [first], [refund_event(8, amount="18.50")])
+    world.run(REFUNDED + MINUTE)
+    (credit_note,) = credit_notes(world)
+    assert credit_note["grand_total"] == -18.5
+    late = REFUNDED + timedelta(hours=24)
+    second = [adjustment(2, "-15.60")]
+    order.agreements.append(agreement(901, "REFUND", REFUNDED, second, refund=9))
+    order.read(late)
+
+    world.run(late + MINUTE)
+
+    assert credit_notes(world) == [credit_note]
+    assert world.statuses()["gid://shopify/RefundAgreement/901"] is (
+        EventStatus.APPLIED
+    )
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert (entry.action, dict(entry.detail)) == (
+        "noted",
+        {
+            "event": "gid://shopify/RefundAgreement/901",
+            "outcome": f"counted in credit note {credit_note['name']}",
+        },
+    )
+    # The order's later refunds book as any other.
+    after = late + 2 * MINUTE
+    order.add_refund(10, after, [SHIPPING_BACK], [refund_event(21, after, "10.00")])
+
+    world.run(after + MINUTE)
+
+    assert len(credit_notes(world)) == 2
+    assert len(refund_payments(world)) == 2
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
+def test_an_agreement_after_its_credit_note_not_counting_it_is_manual(
+    world: World,
+) -> None:
+    # Without money moved the credit note totals what the agreements return.
+    order = Refunds(world, paid=False)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [])
     world.run(REFUNDED + MINUTE)
     late = REFUNDED + timedelta(hours=24)
     order.agreements.append(
