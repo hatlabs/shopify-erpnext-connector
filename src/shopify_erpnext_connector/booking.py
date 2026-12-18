@@ -1721,7 +1721,7 @@ class _Booking:
             if outcome is not _Outcome.APPLIED:
                 return outcome
         for agreement in late:
-            if _counts(credited, members):
+            if _counts(credited, members, agreement):
                 self._done(order, agreement, _counted(agreement, credited))
             else:
                 self._make_manual(
@@ -2955,11 +2955,21 @@ def _refund_cash(members: Sequence[StoredEvent]) -> Decimal | None:
     return sum(paid, Decimal(0)) if paid else None
 
 
-def _counts(credited: Mapping[str, object], members: Sequence[StoredEvent]) -> bool:
-    """Whether the credit note counts the refund's agreements, those after
-    it included: its total follows the refund's cash, which the
-    agreements' sales cannot change, or is what they return, within a cent
-    per agreement."""
+def _counts(
+    credited: Mapping[str, object],
+    members: Sequence[StoredEvent],
+    late: StoredEvent,
+) -> bool:
+    """Whether the credit note counts `late`, an agreement of its refund
+    recorded after it. Never when `late` returns a line or shipping, whose
+    units and tax the credit note cannot hold. Its adjustments are counted
+    when the total follows the refund's cash, which they cannot change, or
+    is what the refund's agreements return, within a cent per agreement."""
+    sales = late.data.get("sales")
+    if not isinstance(sales, list) or not all(
+        isinstance(sale, dict) and sale.get("lineType") == _ADJUSTMENT for sale in sales
+    ):
+        return False
     if _PAID_BACK in credited:
         return True
     agreements = [

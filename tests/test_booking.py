@@ -3145,6 +3145,37 @@ def test_a_late_agreement_of_a_refund_credited_by_its_cash_is_counted(
     assert open_problems(world.store) == []
 
 
+def test_a_lines_agreement_after_a_credit_note_of_its_cash_is_manual(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(
+        9, REFUNDED, [[adjustment(2, "-18.00")]], [refund_event(8, amount="18.00")]
+    )
+    world.run(REFUNDED + MINUTE)
+    (credit_note,) = credit_notes(world)
+    late = REFUNDED + timedelta(hours=24)
+    # The returned unit's VAT and units are not in the cash's credit note.
+    lines = [*ONE_UNIT, adjustment(1, "18.00")]
+    order.agreements.append(agreement(901, "REFUND", REFUNDED, lines, refund=9))
+    order.read(late)
+
+    world.run(late + MINUTE)
+
+    assert credit_notes(world) == [credit_note]
+    assert world.statuses()["gid://shopify/RefundAgreement/901"] is (EventStatus.MANUAL)
+    entries = order_record(world.store, ORDER_ID)
+    assert not any(
+        e.action == "noted"
+        and e.detail.get("event") == "gid://shopify/RefundAgreement/901"
+        for e in entries
+    )
+    assert entries[-1].action == "manual"
+    assert entries[-1].detail["events"] == ["gid://shopify/RefundAgreement/901"]
+    assert open_problems(world.store) == []
+
+
 def test_an_agreement_after_its_credit_note_not_counting_it_is_manual(
     world: World,
 ) -> None:
