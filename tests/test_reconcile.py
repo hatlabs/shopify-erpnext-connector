@@ -1531,6 +1531,33 @@ def test_another_refund_after_a_skipped_credited_payment_is_manual(
     assert statuses[NEXT_PAYMENT] is EventStatus.MANUAL
 
 
+def test_a_credited_refunds_new_payment_books_beside_a_manual_refund(
+    world: World,
+) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    world.run(SKIPPED_AT + MINUTE)
+    later = SKIPPED_AT + 2 * MINUTE
+    payments = [refund_event(8), refund_event(9, amount="10.00")]
+    extra = refund_event(22, later, "5.00")
+    order.transactions.append(extra)
+    order.refunds[-1] = refund(9, REFUNDED, [*payments, extra])
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[NEXT_AGREEMENT] is EventStatus.MANUAL
+    assert statuses[NEXT_PAYMENT] is EventStatus.MANUAL
+    assert statuses[EXTRA_PAYMENT] is EventStatus.APPLIED
+    assert statuses[REFUND_PAYMENT] is EventStatus.SKIPPED
+    (credit_note,) = credit_notes(world)
+    _, payment = refund_payments(world)
+    assert payment["paid_amount"] == 5.0
+    references = payment["references"]
+    assert isinstance(references, list)
+    assert [r["reference_name"] for r in references] == [credit_note["name"]]
+
+
 EDIT = "gid://shopify/OrderEditAgreement/500"
 CANCELLATION = "gid://shopify/Order/1001#CANCELLED"
 

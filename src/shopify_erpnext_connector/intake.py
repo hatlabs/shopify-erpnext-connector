@@ -1254,16 +1254,21 @@ def _has_manual_accounting(
     event of such an order. Nor do the skipped payments of `refund`, the
     refund being decided: once its credit note is applied, a skipped
     payment stands for that payment alone, and before it intake skips the
-    whole refund."""
+    whole refund. Nor, once that credit note is applied, do events recorded
+    after it: the refund's later payments pay back that credit note, which
+    nothing recorded after it changes."""
     failed = {
         refund.refund_id
         for refund in order_refunds(connection, order_id)
         if payments_all_failed(refund)
     }
+    later = _recorded_after_credit(connection, order_id, refund)
     events = [
         e
         for e in order_events(connection, order_id)
-        if e.stream is Stream.ACCOUNTING and e.data.get("refund") not in failed
+        if e.stream is Stream.ACCOUNTING
+        and e.data.get("refund") not in failed
+        and (e.source_id, e.state) not in later
     ]
     placement_skipped = any(
         e.status is EventStatus.SKIPPED and not is_order_change(e)
@@ -1284,6 +1289,28 @@ def _has_manual_accounting(
         )
         for e in events
     )
+
+
+def _recorded_after_credit(
+    connection: sqlite3.Connection, order_id: str, refund: str | None
+) -> set[tuple[str, str]]:
+    """The (source ID, state) pairs of the order's events recorded after
+    the refund's credit note was applied; none without one."""
+    credited = [
+        entry.recorded_at
+        for entry in order_record(connection, order_id)
+        if entry.action == CREDITED_RECORD_ACTION
+        and refund is not None
+        and entry.detail.get("refund") == refund
+    ]
+    if not credited:
+        return set()
+    rows = connection.execute(
+        "SELECT source_id, state FROM order_events"
+        " WHERE order_id = ? AND recorded_at > ?",
+        (order_id, utc_timestamp(min(credited))),
+    ).fetchall()
+    return {(source_id, state) for source_id, state in rows}
 
 
 def _skip_outcome(connection: sqlite3.Connection, read: _OrderRead) -> str:
