@@ -17,12 +17,13 @@ that does not restock leaves the unfulfilled quantity unchanged, so either
 condition alone would miss orders. An order whose line items and
 fulfillments no read has stored yet waits for one. A Sales Order already
 Closed, Completed or cancelled has its mark cleared with nothing written.
-The close is recorded before it is sent, so that one whose answer is lost
-still lets booking reopen the Sales Order. A refused close is recorded,
-which booking does not count as the connector's close, opens a problem and
-keeps the mark, so the next read of the order tries again; a retry adds a
-request to the record only if its answer is lost, and a refused retry adds
-nothing. An ERPNext outage ends the check with the marks kept.
+The close is recorded before it is sent, a retry's too, so that one whose
+answer is lost or whose process dies still lets booking reopen the Sales
+Order. A refused close is recorded, which booking does not count as the
+connector's close, opens a problem and keeps the mark, so the next read of
+the order tries again; a refused retry withdraws its request, so the record
+stops growing while ERPNext refuses. An ERPNext outage ends the check with
+the marks kept.
 """
 
 import logging
@@ -118,12 +119,9 @@ def close_finished_orders(
         if not _open(statuses.get(sales_order)):
             _clear(connection, order, now)
         elif _nothing_left(connection, order):
-            # A retry after a refusal records its request only if its answer
-            # is lost, so that the record stops growing while ERPNext refuses.
             last = _last_close_action(connection, order.order_id)
             retry = last == CLOSE_REFUSED_RECORD_ACTION
-            if not retry:
-                _requested(connection, order, sales_order, now)
+            _requested(connection, order, sales_order, now)
             try:
                 erpnext.close_sales_order(sales_order)
             except ErpNextError as error:
@@ -133,8 +131,6 @@ def close_finished_orders(
                 ):
                     _refused(connection, order, sales_order, error, now, retry=retry)
                     continue
-                if retry:
-                    _requested(connection, order, sales_order, now)
                 _ended(order, sales_order, error)
                 return
             _closed(connection, order, sales_order, now)
@@ -268,7 +264,9 @@ def _refused(
     retry: bool,
 ) -> None:
     """A refused close, recorded once however often the retries are refused,
-    so that booking does not count it as the connector's close."""
+    so that booking does not count it as the connector's close: a refused
+    retry withdraws the request it recorded, the one exception to the
+    record's appending only, and leaves the earlier refusal last."""
     refused = error.detail.exc_type if error.detail is not None else None
     what = " ".join(str(part) for part in (error.status, refused) if part)
     details: Mapping[str, str] = {
@@ -278,7 +276,9 @@ def _refused(
     }
     problem = Problem(ProblemKind.ORDER_CLOSE_FAILED, order.order_id, details)
     with transaction(connection):
-        if not retry:
+        if retry:
+            _withdraw_request(connection, order)
+        else:
             append_record(
                 connection,
                 order.order_id,
@@ -292,6 +292,14 @@ def _refused(
         order.order_id,
         sales_order,
         what,
+    )
+
+
+def _withdraw_request(connection: sqlite3.Connection, order: StoredOrder) -> None:
+    connection.execute(
+        "DELETE FROM order_records WHERE id = (SELECT max(id) FROM order_records"
+        " WHERE order_id = ? AND action = ?)",
+        (order.order_id, CLOSE_REQUESTED_RECORD_ACTION),
     )
 
 

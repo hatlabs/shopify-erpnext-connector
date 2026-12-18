@@ -356,6 +356,36 @@ def test_a_retry_after_a_refusal_whose_answer_is_lost_counts_as_closed(
     assert closed_by_connector(store, ORDER_ID)
 
 
+class Killed(BaseException):
+    """The process dying while a request is in flight."""
+
+
+def test_a_retry_applied_before_the_process_dies_counts_as_closed(
+    store: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    documents: FakeDocuments,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    documents.status_refusals = 1
+    close_finished_orders(store, erpnext, NOW)
+    close = erpnext.close_sales_order
+
+    def applied_then_killed(name: str) -> None:
+        close(name)
+        raise Killed
+
+    monkeypatch.setattr(erpnext, "close_sales_order", applied_then_killed)
+    read_again(store, NOW + SECOND)
+
+    with pytest.raises(Killed):
+        close_finished_orders(store, erpnext, NOW + SECOND)
+
+    assert status(documents) == "Closed"
+    assert closed_by_connector(store, ORDER_ID)
+
+
 def test_a_refused_close_is_tried_again_and_its_problem_resolves(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:
@@ -374,6 +404,7 @@ def test_a_refused_close_is_tried_again_and_its_problem_resolves(
     assert [e.action for e in order_record(store, ORDER_ID)] == [
         "close requested",
         "close refused",
+        "close requested",
         "closed",
     ]
     assert closed_by_connector(store, ORDER_ID)
