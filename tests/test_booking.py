@@ -2877,6 +2877,40 @@ def test_an_edit_on_a_paid_order_and_its_refund_are_left_manual(world: World) ->
     assert open_problems(world.store) == []
 
 
+SHIPPING_SWAP = [
+    returned(shipping_sale(1, "-10.00", "-2.03")),
+    shipping_sale(2, "10.00", "2.03"),
+]
+
+
+def test_a_shipping_method_swapped_at_the_same_price_is_noted(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.agreements.append(agreement(500, "ORDER_EDIT", EDITED, SHIPPING_SWAP))
+    order.read(EDITED)
+
+    world.run(EDITED + MINUTE)
+
+    assert credit_notes(world) == []
+    statuses = world.statuses()
+    assert statuses["gid://shopify/OrderEditAgreement/500"] is EventStatus.APPLIED
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert entry.action == "noted"
+    assert entry.detail["event"] == "gid://shopify/OrderEditAgreement/500"
+    # A later refund of the order books as any other.
+    order.add_refund(9, EDITED + MINUTE, [ONE_UNIT], [refund_event(8, EDITED + MINUTE)])
+
+    world.run(EDITED + 2 * MINUTE)
+
+    (credit_note,) = credit_notes(world)
+    assert credit_note["grand_total"] == -18.0
+    (payment,) = refund_payments(world)
+    assert payment["paid_amount"] == 18.0
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
 def test_an_unpaid_cancellation_credits_every_line(world: World) -> None:
     order = Refunds(world, paid=False)
     world.run()

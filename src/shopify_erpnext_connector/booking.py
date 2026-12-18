@@ -102,6 +102,7 @@ from shopify_erpnext_connector.intake import (
     order_record,
     order_refunds,
     stored_order,
+    swaps_shipping,
 )
 from shopify_erpnext_connector.problems import (
     EVENT_KEY_DETAIL,
@@ -1644,13 +1645,16 @@ class _Booking:
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
     ) -> _Outcome:
         """An edit, refund or cancellation. A cancellation makes no document,
-        nor does a failed refund payment; a refund agreement or payment
-        books its whole refund."""
+        nor does a failed refund payment or a shipping method changed at the
+        same price; a refund agreement or payment books its whole refund."""
         if event.source is Source.CANCELLATION or (
             event.source is Source.TRANSACTION and event.state in _FAILED_STATES
         ):
             return self._apply(order, event, _no_document)
         if event.data.get("type") == _EDIT_AGREEMENT:
+            sales = event.data.get("sales")
+            if isinstance(sales, list) and swaps_shipping(sales):
+                return self._apply(order, event, _no_document)
 
             def credit_edit(order: StoredOrder, event: StoredEvent) -> _Done:
                 return self._credit(order, event, [event], None, placement)
