@@ -3296,6 +3296,32 @@ def test_a_shipment_cancelled_after_a_cancellation_closes_the_order_again(
     world.store.close()
 
 
+@pytest.mark.parametrize("failure", ["lost", "refused"])
+def test_a_shipment_cancel_whose_reopen_failed_is_retried_with_one_reopen(
+    tmp_path: Path, failure: str
+) -> None:
+    world = booked_world(tmp_path)
+    shipped_then_closed(world, cancelled=False)
+    cancel_shipment(world, current=1, unfulfilled=1)
+    if failure == "lost":
+        world.erpnext.documents.lost_statuses = 1
+    else:
+        world.erpnext.documents.status_refusals = 1
+    world.worker.run_pass(BOOKED + 2 * POLL)
+    (note,) = world.erpnext.documents.of("Delivery Note")
+    assert note["docstatus"] == 1
+
+    world.worker.run_pass(BOOKED + 2 * POLL + MAX_RETRY_BACKOFF)
+
+    (note,) = world.erpnext.documents.of("Delivery Note")
+    assert note["docstatus"] == 2
+    reopens = [u for u in status_updates(world) if u[1] == "Draft"]
+    assert len(reopens) == 1
+    assert sales_order_status(world) == "To Deliver and Bill"
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+    world.store.close()
+
+
 def test_a_reopen_retried_in_a_plain_pass_closes_the_order_again(
     tmp_path: Path,
 ) -> None:
