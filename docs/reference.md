@@ -40,6 +40,7 @@ Reads are `GET` with their parameters in the query string. Mutations are `POST` 
 | `/order/skip` | POST | `{"order": ..., "event": <event key>, "reason": <text>}` | `order-skip` |
 | `/order/accept` | POST | `{"order": ...}` | `order-accept` |
 | `/order-mode` | POST | `{"mode": "off" \| "dry-run" \| "on"}`, optionally `"cutover"`: ISO 8601 with a UTC offset | `order-mode` |
+| `/refund-booking` | POST | `{"on": true \| false}` | `refund-booking` |
 
 [Operations](operations.md#operator-cli) describes what each does.
 
@@ -50,6 +51,7 @@ A pass holds the worker's writer lock from start to end. Every mutation but `/dr
 - `/push`, `/rerun` and `/order/rerun` then release the lock, ask the worker for a pass and wait up to 120 seconds for it to end. Their answer's `pass` is `completed`, `ended early` (an ERPNext or Shopify error stopped it, or no full pass has succeeded since start, so the work asked for may not have happened) or `not finished`. A pass not finished in time still answers 200: the request stands and the worker runs it.
 - `/bindings/accept-sku-change` and `/order/skip` ask for a pass and answer without waiting for it.
 - `/order/accept` reads the order's documents from ERPNext under the lock but before its transaction opens, so SQLite's write lock is never held while ERPNext answers. It starts no read after 60 seconds and then answers 503 without accepting anything; a read already started runs to its own timeouts.
+- `/refund-booking` with `on` reads the refund items from ERPNext the same way, under the lock and before its transaction opens.
 
 ### Statuses
 
@@ -68,7 +70,7 @@ The connector checks a request in this order and answers with the first status t
 | 400 | a request lacks a parameter or field it needs or holds a wrong value |
 | 404 | the problem, variant, order or event named does not exist |
 | 409 | the request conflicts with the connector's state, such as an order the connector does not own, an event that has not failed, or a SKU that changed since `bindings` showed it |
-| 502 | `/order/accept` could not read ERPNext |
+| 502 | `/order/accept` or `/refund-booking` could not read ERPNext |
 | 503 | `/order/accept` passed its read deadline |
 | 500 | anything unexpected; the connector's log has the details, the answer does not |
 | 200 | otherwise |
@@ -102,6 +104,7 @@ The connector checks a request in this order and answers with the first status t
    - the connector's ERPNext user cannot read one of the order doctypes or one of the [custom fields](install.md#custom-fields). Frappe answers a field that does not exist like one the user may not read, so the message says the field is missing or unreadable, naming the doctype and field. A Frappe version that instead drops such a field from the rows it returns is caught only on a doctype that already has a document;
    - a `connector_key` field is not unique, not No Copy or not at permission level 0, read from each doctype's metadata as ERPNext's desk loads it, which any logged-in user may read;
    - a configured company, cost center, customer group, default customer, account or item (only an item that is set) does not exist, or cannot be used: a disabled one, a group, an account or cost center of another company, or a stock item as the shipping or adjustment item;
+   - refund booking is on and `orders.shipping_item` or `orders.adjustment_item` is not set;
    - a configured account has the wrong type for its role: a VAT account needs account type `Tax`, the debtors account `Receivable`, a payment account `Bank` or `Cash`, and the income and shipping income accounts root type `Income`.
 
    The Shopify checks stop at the first problem. The ERPNext checks name every problem they find in one message. If Shopify or ERPNext fails during the checks, it prints `cannot check the order setup: ...`. The checks only read.
