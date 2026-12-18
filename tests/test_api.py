@@ -2382,12 +2382,14 @@ def test_order_accept_records_the_documents_and_closes_the_divergence(
     assert body["documents"] == [
         {
             "doctype": "Sales Order",
+            "kind": "Sales Order",
             "booked": "SO-0001",
             "accepted": "SO-0001",
             "totals": BOOKED_TOTALS,
         },
         {
             "doctype": "Sales Invoice",
+            "kind": "Sales Invoice",
             "booked": "SI-0001",
             "accepted": "SI-0001-1",
             "totals": {"grand_total": "50.00"},

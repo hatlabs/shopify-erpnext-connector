@@ -2184,6 +2184,38 @@ def test_order_accept_names_a_document_none_stands_for(
     assert state.posted == [("/order/accept", {"order": ORDER_NAME})]
 
 
+def test_order_accept_names_a_credit_note_as_one(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "order": {"order_id": ORDER_ID, "name": ORDER_NAME},
+            "documents": [
+                {
+                    "doctype": "Sales Invoice",
+                    "kind": "Credit Note",
+                    "booked": "SI-0002",
+                    "accepted": "SI-0002-1",
+                    "totals": {"grand_total": "-18.00"},
+                }
+            ],
+            "problems": [],
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "order-accept", ORDER_NAME)
+
+    assert code == 0, err
+    assert "  Credit Note SI-0002: SI-0002-1 (grand_total -18.00)" in (out.splitlines())
+
+
 @pytest.mark.parametrize("orders_config", [make_orders_config()])
 @pytest.mark.usefixtures("connected")
 def test_order_mode_dry_run_names_its_start(

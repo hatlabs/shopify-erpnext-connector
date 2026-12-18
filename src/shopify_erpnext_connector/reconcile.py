@@ -24,8 +24,9 @@ An operator who corrected an order's documents on purpose accepts their
 state (`standing_documents`): the order's record then names, for each
 document booked, the live document that stands for it, found by its key or
 name or through its amendments, with its totals, or that none does. An
-accepted Sales Invoice other than the one booked needs each Payment Entry
-booked for the order allocated to it.
+accepted invoice other than the one booked needs each payment booked for the
+order allocated to it, and an accepted credit note other than the one booked
+each refund payment booked from it.
 Reconciliation checks an accepted document by that name against the
 accepted totals, and no longer checks one accepted as gone.
 
@@ -43,8 +44,10 @@ from decimal import Decimal, InvalidOperation
 
 from shopify_erpnext_connector.booking import (
     BOOKED_TOTALS,
+    CREDIT_NOTE,
     MADE_BY_HAND,
     RECORDED_DOCUMENTS,
+    REFUNDED_RECORD_ACTION,
     cents,
     differing_totals,
     document_key,
@@ -103,6 +106,8 @@ _SELLING = ("Sales Order", "Sales Invoice")
 _SALES_INVOICE = "Sales Invoice"
 _PAYMENT_ENTRY = "Payment Entry"
 _AMENDED_FROM = "amended_from"
+# The detail of a refund payment's record entry naming its credit note.
+_CREDIT_NOTE_DETAIL = "credit note"
 
 _log = logging.getLogger(__name__)
 
@@ -115,25 +120,31 @@ class _Booked:
     accepted that none stands for it. `key` is None for a document found by
     its name: a Delivery Note made by hand, or an accepted document.
     `totals` are a Sales Order's or Sales Invoice's totals by field, as
-    booked or as accepted."""
+    booked or as accepted. `kind` tells a credit note from the order's
+    invoice, as `RecordedDocument.kind` does; `against` is the booked name
+    of the credit note a refund Payment Entry pays back from."""
 
     doctype: str
+    kind: str
     booked: str
     name: str | None
     key: str | None
     totals: Mapping[str, Decimal]
+    against: str | None = None
     accepted: bool = False
 
 
 @dataclass(frozen=True)
 class StandingDocument:
     """What stands in ERPNext for the document booked as `booked`: the live
-    document `name` with its totals, or None if none does."""
+    document `name` with its totals, or None if none does. `kind` is what
+    the document is to the order, as `RecordedDocument.kind` names it."""
 
     doctype: str
     booked: str
     name: str | None
     totals: Mapping[str, Decimal]
+    kind: str
 
 
 class AcceptRefused(Exception):
@@ -381,24 +392,31 @@ def standing_documents(
     Raises AcceptRefused when more than one live document could stand for
     one, none stands for a Sales Order, Sales Invoice or Payment Entry, or
     one is not submitted, so reconciliation would find the order still
-    diverged as accepted; and when the Sales Invoice standing is not the one
-    booked and a Payment Entry standing is not allocated to it, which would
-    leave the payment off the invoice. ErpNextError when ERPNext cannot be
-    read; and ReadDeadlinePassed once the deadline has passed.
+    diverged as accepted; and when the invoice or credit note standing is
+    not the one booked and a Payment Entry standing is not allocated to it,
+    which would leave the payment off it: a payment of the order to its
+    invoice, a refund payment to its refund's credit note. ErpNextError when
+    ERPNext cannot be read; and ReadDeadlinePassed once the deadline has
+    passed.
     """
     booked = _booked(connection, order)
     standing = [_standing(erpnext, doc, deadline) for doc in booked]
+    moved = {
+        (doc.kind, doc.booked): found.name
+        for doc, found in zip(booked, standing, strict=True)
+        if doc.doctype == _SALES_INVOICE and found.name != doc.booked
+    }
     invoice = next(
-        (
-            doc.name
-            for doc in standing
-            if doc.doctype == _SALES_INVOICE and doc.name != doc.booked
-        ),
-        None,
+        (name for (kind, _), name in moved.items() if kind == _SALES_INVOICE), None
     )
     for doc, found in zip(booked, standing, strict=True):
         if doc.doctype == _PAYMENT_ENTRY:
-            _check_payment(erpnext, _label(doc), found, invoice, deadline)
+            target = (
+                invoice
+                if doc.against is None
+                else moved.get((CREDIT_NOTE, doc.against))
+            )
+            _check_payment(erpnext, _label(doc), found, target, deadline)
     return standing
 
 
@@ -408,6 +426,7 @@ def acceptance_detail(documents: Sequence[StandingDocument]) -> dict[str, object
         "documents": [
             {
                 "doctype": doc.doctype,
+                "kind": doc.kind,
                 "booked": doc.booked,
                 "accepted": doc.name,
                 "totals": {field: str(value) for field, value in doc.totals.items()},
@@ -432,7 +451,7 @@ def _standing(
         # Later bookings pay and deliver against the Sales Order and Invoice.
         if doc.doctype in _SELLING:
             raise AcceptRefused(f"{label}: no live document stands for it")
-        return StandingDocument(doc.doctype, doc.booked, None, {})
+        return StandingDocument(doc.doctype, doc.booked, None, {}, doc.kind)
     # The one way a document accepted by name would still diverge: compared
     # as accepted it is found live, by its name, with the totals read here.
     if found.get("docstatus") != _SUBMITTED:
@@ -446,7 +465,9 @@ def _standing(
         if amount is None:
             raise AcceptRefused(f"{label}: ERPNext's {field} is no number")
         totals[field] = amount
-    return StandingDocument(doc.doctype, doc.booked, str(found.get("name")), totals)
+    return StandingDocument(
+        doc.doctype, doc.booked, str(found.get("name")), totals, doc.kind
+    )
 
 
 def _check_payment(
@@ -457,9 +478,9 @@ def _check_payment(
     deadline: float,
 ) -> None:
     """Refuse a Payment Entry none stands for, and one not allocated to
-    `invoice`, the accepted Sales Invoice if it is not the one booked: the
-    order would otherwise show the invoice outstanding with nothing to
-    reopen it."""
+    `invoice`, the accepted invoice or credit note it pays if that is not
+    the one booked: the order would otherwise show the invoice outstanding
+    with nothing to reopen it."""
     if payment.name is None:
         advice = (
             ""
@@ -600,12 +621,17 @@ def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]
                 continue
             by_hand = entry.detail.get(MADE_BY_HAND) is True
             doctype = recorded.doctype
+            against = entry.detail.get(_CREDIT_NOTE_DETAIL)
             doc = _Booked(
                 doctype=doctype,
+                kind=recorded.kind,
                 booked=name,
                 name=name,
                 key=None if by_hand else document_key(event.key, recorded.kind),
                 totals=totals if doctype in _SELLING else {},
+                against=against
+                if entry.action == REFUNDED_RECORD_ACTION and isinstance(against, str)
+                else None,
             )
             acceptance = accepted.get((doctype, name))
             if acceptance is not None:
@@ -630,13 +656,14 @@ def _parse_acceptance(
         if not isinstance(doc, dict):
             continue
         doctype, booked = doc.get("doctype"), doc.get("booked")
-        name = doc.get("accepted")
+        name, kind = doc.get("accepted"), doc.get("kind")
         if isinstance(doctype, str) and isinstance(booked, str):
             found[(doctype, booked)] = StandingDocument(
                 doctype,
                 booked,
                 name if isinstance(name, str) else None,
                 _parse_totals(doc.get("totals")),
+                kind if isinstance(kind, str) else doctype,
             )
     return found
 

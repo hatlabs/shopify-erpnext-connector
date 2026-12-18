@@ -50,7 +50,8 @@ from shopify_erpnext_connector.store import set_refund_booking
 
 RERUN_RECORD_ACTION = "rerun"
 SKIP_RECORD_ACTION = "skipped"
-# The order's ledger column naming each document later bookings use.
+# The order's ledger column naming each document later bookings use, by
+# kind: a credit note is a Sales Invoice too, but never the order's invoice.
 _LEDGER_COLUMNS = {"Sales Order": "sales_order", "Sales Invoice": "sales_invoice"}
 
 
@@ -296,7 +297,7 @@ def accept_order(
     )
     # Later payments and deliveries are booked against the ledger's names.
     for doc in documents:
-        column = _LEDGER_COLUMNS.get(doc.doctype)
+        column = _LEDGER_COLUMNS.get(doc.kind)
         if column is not None and doc.name is not None:
             connection.execute(
                 f"UPDATE orders SET {column} = ? WHERE order_id = ?",

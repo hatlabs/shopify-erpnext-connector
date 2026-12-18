@@ -749,7 +749,9 @@ def _render_order_skip(document: JsonObject) -> str:
 
 
 def _accepted_line(accepted: JsonObject) -> str:
-    booked = f"{accepted.get('doctype')} {accepted.get('booked')}"
+    # An older connector answers with the doctype alone.
+    kind = accepted.get("kind") or accepted.get("doctype")
+    booked = f"{kind} {accepted.get('booked')}"
     name = accepted.get("accepted")
     if name is None:
         return f"{booked}: none"

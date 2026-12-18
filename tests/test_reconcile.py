@@ -605,6 +605,7 @@ ACCEPTED_SALES_ORDER = StandingDocument(
         "total_taxes_and_charges": Decimal("17.31"),
         "grand_total": Decimal("46.00"),
     },
+    "Sales Order",
 )
 
 
@@ -631,6 +632,7 @@ def test_an_accepted_amended_invoice_is_compared_with_its_accepted_totals(
                 "total_taxes_and_charges": Decimal("17.31"),
                 "grand_total": Decimal("50.00"),
             },
+            "Sales Invoice",
         ),
     ]
     assert diverged(world) is None
@@ -692,7 +694,9 @@ def test_a_document_accepted_as_gone_is_not_checked_again(world: World) -> None:
 
     (_, _, note) = accept(world)
 
-    assert note == StandingDocument("Delivery Note", "DN-0001", None, {})
+    assert note == StandingDocument(
+        "Delivery Note", "DN-0001", None, {}, "Delivery Note"
+    )
     world.erpnext.requests.clear()
     reconcile(world, LATER + 2 * HOUR)
     assert diverged(world) is None
@@ -935,6 +939,7 @@ def test_the_acceptance_is_recorded_with_the_operator(world: World) -> None:
     assert entry.detail["documents"] == [
         {
             "doctype": "Sales Order",
+            "kind": "Sales Order",
             "booked": "SO-0001",
             "accepted": "SO-0001",
             "totals": {
@@ -945,6 +950,7 @@ def test_the_acceptance_is_recorded_with_the_operator(world: World) -> None:
         },
         {
             "doctype": "Sales Invoice",
+            "kind": "Sales Invoice",
             "booked": "SI-0001",
             "accepted": "SI-0001-1",
             "totals": {
@@ -1228,9 +1234,7 @@ def test_a_failed_refund_does_not_stop_the_orders_checks(world: World) -> None:
     world.run()
     order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8, status="FAILURE")])
     world.run(REFUNDED + MINUTE)
-    assert world.statuses()["gid://shopify/RefundAgreement/900"] is (
-        EventStatus.MANUAL
-    )
+    assert world.statuses()["gid://shopify/RefundAgreement/900"] is (EventStatus.MANUAL)
     (invoice,) = world.erpnext.submitted("Sales Invoice")
     world.erpnext.cancel("Sales Invoice", invoice["name"])
 
@@ -1239,3 +1243,91 @@ def test_a_failed_refund_does_not_stop_the_orders_checks(world: World) -> None:
     found = diverged(world)
     assert found is not None
     assert found[f"Sales Invoice {invoice['name']}"] == "cancelled in ERPNext"
+
+
+def reallocate(payment: Document, invoice: str) -> None:
+    references = payment["references"]
+    assert isinstance(references, list)
+    payment["references"] = [
+        {**reference, "reference_name": invoice} for reference in references
+    ]
+
+
+def sale_payment(world: World) -> Document:
+    return next(
+        p
+        for p in world.erpnext.submitted("Payment Entry")
+        if p["payment_type"] == "Receive"
+    )
+
+
+def the_invoice(world: World) -> Document:
+    return next(
+        i for i in world.erpnext.submitted("Sales Invoice") if not i.get("is_return")
+    )
+
+
+def test_accepting_an_amended_credit_note_keeps_the_orders_invoice(
+    world: World,
+) -> None:
+    refunded(world)
+    invoice = the_invoice(world)
+    (credit_note,) = credit_notes(world)
+    (payment,) = refund_payments(world)
+    amendment = amend(world, "Sales Invoice", str(credit_note["name"]))
+    reallocate(payment, str(amendment["name"]))
+    reconcile(world, RECONCILED)
+    assert diverged(world) is not None
+
+    accepted = accept(world, RECONCILED + MINUTE)
+
+    note = next(d for d in accepted if d.booked == credit_note["name"])
+    assert (note.kind, note.name) == ("Credit Note", amendment["name"])
+    assert world.booked()[1] == invoice["name"]
+    (detail,) = acceptances(world)
+    assert isinstance(detail, dict)
+    assert {
+        "doctype": "Sales Invoice",
+        "kind": "Credit Note",
+        "booked": credit_note["name"],
+        "accepted": amendment["name"],
+        "totals": {
+            "grand_total": "-18.00",
+            "net_total": "-14.35",
+            "total_taxes_and_charges": "-3.65",
+        },
+    } in detail["documents"]
+    assert diverged(world) is None
+    reconcile(world, RECONCILED + HOUR)
+    assert diverged(world) is None
+
+
+def test_accepting_an_amended_credit_note_needs_its_refund_paid_from_it(
+    world: World,
+) -> None:
+    refunded(world)
+    (credit_note,) = credit_notes(world)
+    (payment,) = refund_payments(world)
+    amendment = amend(world, "Sales Invoice", str(credit_note["name"]))
+
+    with pytest.raises(AcceptRefused) as refused:
+        accept(world, RECONCILED)
+
+    assert str(refused.value) == (
+        f"Payment Entry {payment['name']}: not allocated to Sales Invoice"
+        f" {amendment['name']}; allocate it to that invoice first"
+    )
+
+
+def test_accepting_an_amended_invoice_leaves_refunds_on_their_credit_note(
+    world: World,
+) -> None:
+    refunded(world)
+    invoice = the_invoice(world)
+    amendment = amend(world, "Sales Invoice", str(invoice["name"]))
+    reallocate(sale_payment(world), str(amendment["name"]))
+
+    accepted = accept(world, RECONCILED)
+
+    assert world.booked()[1] == amendment["name"]
+    assert [d.kind for d in accepted if d.name != d.booked] == ["Sales Invoice"]
