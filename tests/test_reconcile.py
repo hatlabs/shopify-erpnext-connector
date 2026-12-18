@@ -1314,6 +1314,22 @@ def test_accepting_an_amended_credit_note_keeps_the_orders_invoice(
     assert diverged(world) is None
 
 
+def test_an_accepted_credit_note_with_another_total_is_not_compared_with_shopify(
+    world: World,
+) -> None:
+    refunded(world)
+    (credit_note,) = credit_notes(world)
+    (payment,) = refund_payments(world)
+    amendment = amend(world, "Sales Invoice", str(credit_note["name"]))
+    amendment["grand_total"] = -15.0
+    reallocate(payment, str(amendment["name"]))
+    accept(world, RECONCILED)
+
+    reconcile(world, RECONCILED + HOUR)
+
+    assert diverged(world) is None
+
+
 def test_accepting_an_amended_credit_note_needs_its_refund_paid_from_it(
     world: World,
 ) -> None:
