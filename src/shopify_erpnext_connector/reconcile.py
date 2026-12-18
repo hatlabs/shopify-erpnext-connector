@@ -17,7 +17,9 @@ booked from Shopify, to the cent. Documents meant to be cancelled are not
 checked: those of an order whose cancellation or edit was recorded as manual
 or skipped, which the operator corrects by hand (a refund whose payments all
 failed aside: it changed nothing), and the Delivery Note of a fulfillment
-cancelled in Shopify, which booking cancels if it is the connector's. And it
+cancelled in Shopify, which booking cancels if it is the connector's. An
+order with a booked edit, refund or cancellation whose documents are as
+booked is also compared with Shopify (`_against_shopify`). And it
 lists the open Sales Orders carrying the connector's key: each must belong to
 an order in the ledger that Shopify still has.
 
@@ -45,10 +47,15 @@ from decimal import Decimal, InvalidOperation
 
 from shopify_erpnext_connector.booking import (
     BOOKED_TOTALS,
+    CENT,
     CREDIT_NOTE,
+    CREDITED_RECORD_ACTION,
     MADE_BY_HAND,
+    PAID_BACK,
+    PLACED_LINE_ITEMS,
     RECORDED_DOCUMENTS,
     REFUNDED_RECORD_ACTION,
+    RETURNED_UNITS,
     cents,
     differing_totals,
     document_key,
@@ -67,17 +74,21 @@ from shopify_erpnext_connector.intake import (
     Classification,
     CustomerDataWithheld,
     EventStatus,
+    LineItem,
     Reread,
     Source,
     StoredEvent,
     StoredOrder,
+    Stream,
     check_erpnext_first,
     is_later_agreement,
+    is_order_change,
     order_events,
     order_record,
     order_refunds,
     payments_all_failed,
     reread_order,
+    sale_amount,
     stored_order,
 )
 from shopify_erpnext_connector.problems import (
@@ -107,6 +118,11 @@ _SELLING = ("Sales Order", "Sales Invoice")
 _SALES_INVOICE = "Sales Invoice"
 _PAYMENT_ENTRY = "Payment Entry"
 _AMENDED_FROM = "amended_from"
+_SALES_ORDER = "Sales Order"
+# The fields summed against Shopify's figures, by doctype.
+_SUMMED = {_SALES_INVOICE: ("grand_total",), _PAYMENT_ENTRY: ("paid_amount",)}
+# A credit note's returned units are (item code, units) pairs.
+_PAIR = 2
 # The detail of a refund payment's record entry naming its credit note.
 _CREDIT_NOTE_DETAIL = "credit note"
 
@@ -343,9 +359,10 @@ def _divergences(
     erpnext: ErpNextClient,
     orders: Sequence[StoredOrder],
 ) -> list[Problem]:
+    recorded = {order.order_id: _booked(connection, order) for order in orders}
     booked = {
-        order.order_id: [d for d in _booked(connection, order) if d.name is not None]
-        for order in orders
+        order_id: [d for d in docs if d.name is not None]
+        for order_id, docs in recorded.items()
     }
     every = [doc for docs in booked.values() for doc in docs]
     # A document's rows by its key, or by doctype and name if made by hand.
@@ -354,7 +371,10 @@ def _divergences(
     for doctype in sorted({doc.doctype for doc in every}):
         of_type = [doc for doc in every if doc.doctype == doctype]
         fields = ["name", "docstatus", CONNECTOR_KEY_FIELD]
-        fields += sorted({field for doc in of_type for field in doc.totals})
+        fields += sorted(
+            {field for doc in of_type for field in doc.totals}
+            | set(_SUMMED.get(doctype, ()))
+        )
         keys = [doc.key for doc in of_type if doc.key is not None]
         for row in _rows(erpnext, doctype, fields, CONNECTOR_KEY_FIELD, keys):
             by_key.setdefault(str(row.get(CONNECTOR_KEY_FIELD)), []).append(row)
@@ -364,6 +384,7 @@ def _divergences(
     found: list[Problem] = []
     for order in orders:
         details = {"Order": order.name}
+        live: list[tuple[_Booked, Document]] = []
         for doc in booked[order.order_id]:
             rows = (
                 by_name.get((doc.doctype, doc.name), [])
@@ -373,9 +394,186 @@ def _divergences(
             divergence = _divergence(doc, rows)
             if divergence is not None:
                 details[f"{doc.doctype} {doc.name}"] = divergence
+            else:
+                submitted = [r for r in rows if r.get("docstatus") == _SUBMITTED]
+                live += [(doc, row) for row in submitted]
+        docs = recorded[order.order_id]
+        if len(details) == 1 and docs and not any(doc.accepted for doc in docs):
+            details |= _against_shopify(connection, erpnext, order, live)
         if len(details) > 1:
             found.append(Problem(ProblemKind.ORDER_DIVERGED, order.order_id, details))
     return found
+
+
+def _against_shopify(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    order: StoredOrder,
+    live: Sequence[tuple[_Booked, Document]],
+) -> dict[str, str]:
+    """How the order's documents, each found `live` as booked, differ from
+    what Shopify last showed of an order with an edit, refund or
+    cancellation booked: its invoices less its credit notes from its
+    agreements' sales, its payments less its refund payments from its net
+    payment, each within a cent per agreement, and its Sales Order's
+    quantities from each line's current quantity and the units its credit
+    notes return, which stay on the billed Sales Order. A refund that paid
+    back cash is counted at that cash, which its credit note follows, not at
+    its sales. Nothing is compared while an accounting event of the order
+    is not applied: Shopify then shows what is not booked yet."""
+    accounting = [
+        e
+        for e in order_events(connection, order.order_id)
+        if e.stream is Stream.ACCOUNTING
+    ]
+    if (
+        order.net_payment is None
+        or order.line_items is None
+        or any(e.status is not EventStatus.APPLIED for e in accounting)
+        or not any(is_order_change(e) for e in accounting)
+    ):
+        return {}
+    agreements = [e for e in accounting if e.source is Source.AGREEMENT]
+    sold = {e.key: _sales(e) for e in agreements}
+    record = order_record(connection, order.order_id)
+    credited = [e.detail for e in record if e.action == CREDITED_RECORD_ACTION]
+    placed = next(
+        (e.detail.get(PLACED_LINE_ITEMS) for e in record if e.action == "booked"),
+        None,
+    )
+    if any(total is None for total in sold.values()) or not isinstance(placed, dict):
+        return {}
+    sales = sum((total or Decimal(0) for total in sold.values()), Decimal(0))
+    tolerance = CENT * len(agreements)
+    found: dict[str, str] = {}
+    invoiced = sum(
+        (
+            _amount(row, "grand_total")
+            for doc, row in live
+            if doc.doctype == _SALES_INVOICE
+        ),
+        Decimal(0),
+    )
+    beyond = sum(
+        (_beyond_sales(entry, agreements, sold) for entry in credited), Decimal(0)
+    )
+    if abs(invoiced - sales - beyond) > tolerance:
+        found["Invoices"] = (
+            f"ERPNext's invoices less credit notes total {invoiced:.2f},"
+            f" Shopify's sales {sales:.2f}"
+            + (
+                f", {sales + beyond:.2f} counting each refund at the cash it paid back"
+                if beyond
+                else ""
+            )
+        )
+    paid = sum(
+        (
+            # A refund payment, which pays back from a credit note, counts negative.
+            _amount(row, "paid_amount") * (1 if doc.against is None else -1)
+            for doc, row in live
+            if doc.doctype == _PAYMENT_ENTRY
+        ),
+        Decimal(0),
+    )
+    if abs(paid - order.net_payment) > tolerance:
+        found["Payments"] = (
+            f"ERPNext's payments less refund payments total {paid:.2f},"
+            f" Shopify's net payment {order.net_payment:.2f}"
+        )
+    sales_order = next((doc for doc, _ in live if doc.kind == _SALES_ORDER), None)
+    if sales_order is not None and sales_order.name is not None:
+        differing = _quantities_differ(
+            erpnext.get_doc(_SALES_ORDER, sales_order.name),
+            _expected_units(order.line_items, placed, credited),
+        )
+        if differing:
+            found[f"Sales Order {sales_order.name} quantities"] = "; ".join(differing)
+    return found
+
+
+def _sales(event: StoredEvent) -> Decimal | None:
+    """The total of the agreement's sales; None if one cannot be read."""
+    sales = event.data.get("sales")
+    if not isinstance(sales, list):
+        return None
+    amounts = [sale_amount(sale) if isinstance(sale, dict) else None for sale in sales]
+    if any(amount is None for amount in amounts):
+        return None
+    return sum((amount or Decimal(0) for amount in amounts), Decimal(0))
+
+
+def _beyond_sales(
+    entry: Mapping[str, object],
+    agreements: Sequence[StoredEvent],
+    sold: Mapping[str, Decimal | None],
+) -> Decimal:
+    """How far the credit note of a refund that paid back cash, totalling
+    that cash, is from the sales of every agreement of its refund."""
+    cash, refund = entry.get(PAID_BACK), entry.get("refund")
+    if not isinstance(cash, str) or not isinstance(refund, str):
+        return Decimal(0)
+    refund_sales = sum(
+        (
+            sold[e.key] or Decimal(0)
+            for e in agreements
+            if e.data.get("refund") == refund
+        ),
+        Decimal(0),
+    )
+    return -Decimal(cash) - refund_sales
+
+
+def _expected_units(
+    lines: Sequence[LineItem],
+    placed: Mapping[object, object],
+    credited: Sequence[Mapping[str, object]],
+) -> dict[str, Decimal]:
+    """The units of each item the billed Sales Order should hold: those
+    Shopify still shows on the order's lines and those its credit notes
+    return."""
+    units: dict[str, Decimal] = {}
+    for line in lines:
+        code = placed.get(line.line_item_id)
+        if isinstance(code, str):
+            units[code] = units.get(code, Decimal(0)) + line.current_quantity
+    for entry in credited:
+        returned = entry.get(RETURNED_UNITS)
+        for pair in returned if isinstance(returned, list) else []:
+            if isinstance(pair, list) and len(pair) == _PAIR:
+                code, qty = pair
+                if isinstance(code, str) and isinstance(qty, int):
+                    units[code] = units.get(code, Decimal(0)) + qty
+    return units
+
+
+def _quantities_differ(
+    sales_order: Document, expected: Mapping[str, Decimal]
+) -> list[str]:
+    """Each item whose units on the Sales Order are not `expected`."""
+    rows = sales_order.get("items")
+    held: dict[str, Decimal] = {}
+    for row in rows if isinstance(rows, list) else []:
+        code = row.get("item_code") if isinstance(row, dict) else None
+        if isinstance(code, str):
+            held[code] = held.get(code, Decimal(0)) + _amount(row, "qty")
+    return [
+        f"Item {code}: {_units(held.get(code, Decimal(0)))} on the Sales Order,"
+        f" {_units(expected.get(code, Decimal(0)))} in Shopify and its credit notes"
+        for code in sorted(held.keys() | expected.keys())
+        if held.get(code, Decimal(0)) != expected.get(code, Decimal(0))
+    ]
+
+
+def _amount(row: Mapping[str, object], field: str) -> Decimal:
+    amount = cents(row.get(field))
+    if amount is None:
+        raise ErpNextError(f"ERPNext's {field} is no number")
+    return amount
+
+
+def _units(quantity: Decimal) -> str:
+    return f"{quantity.normalize():f}"
 
 
 def standing_documents(

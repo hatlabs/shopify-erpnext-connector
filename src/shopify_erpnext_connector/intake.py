@@ -1311,13 +1311,13 @@ def swaps_shipping(sales: Sequence[object]) -> bool:
         amount
         for sale in sales
         if isinstance(sale, dict) and sale.get("lineType") == _SHIPPING_LINE
-        for amount in [_sale_amount(sale)]
+        for amount in [sale_amount(sale)]
         if amount is not None
     ]
     return len(amounts) == len(sales) and sum(amounts, Decimal(0)) == 0
 
 
-def _sale_amount(sale: Mapping[str, object]) -> Decimal | None:
+def sale_amount(sale: Mapping[str, object]) -> Decimal | None:
     """The sale's shop money total; None if it cannot be read."""
     money = sale.get("totalAmount")
     shop = money.get("shopMoney") if isinstance(money, dict) else None

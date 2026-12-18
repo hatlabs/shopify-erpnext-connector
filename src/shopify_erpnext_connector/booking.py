@@ -1372,7 +1372,7 @@ _SET_VALUE = "frappe.client.set_value"
 # The record entries of a placement's booking, and the key of their map of
 # line item ID to the item code booked.
 _PLACED = ("booked", "would book")
-_LINE_ITEMS = "line items"
+PLACED_LINE_ITEMS = "line items"
 _PLACEMENT_SKIPPED = "the order's placement was skipped"
 # What dry-run names the Sales Order it has not made.
 _DRY_RUN_SALES_ORDER = "the order's Sales Order"
@@ -1423,7 +1423,10 @@ _EDIT_AGREEMENT = "OrderEditAgreement"
 _NOTED = "noted"
 _NO_DOCUMENT = "no document"
 # The detail of a credit note's entry holding the cash its total follows.
-_PAID_BACK = "paid back"
+PAID_BACK = "paid back"
+# The detail of a credit note's entry holding the units of each item it
+# returns.
+RETURNED_UNITS = "returned units"
 # The detail of a placement's entry holding the totals booked, by field.
 BOOKED_TOTALS = "totals"
 # The details of a placement's entry holding the tax on its sales, and
@@ -1851,7 +1854,7 @@ class _Booking:
             if not isinstance(found, list):
                 raise RefundUnbookable(["Shopify's agreement has an unexpected shape"])
             sales += found
-        placed = self._placed(order, placement).get(_LINE_ITEMS)
+        placed = self._placed(order, placement).get(PLACED_LINE_ITEMS)
         if not isinstance(placed, dict):
             raise BookingBlocked(["The order's record names no placed line items"])
         invoice_name = self._sales_invoice(order.order_id)
@@ -1887,10 +1890,10 @@ class _Booking:
             "credit note": name,
             "total": str(note.total),
             BOOKED_TOTALS: {field: str(value) for field, value in wanted.items()},
-            "returned units": [[code, qty] for code, qty in note.returned],
+            RETURNED_UNITS: [[code, qty] for code, qty in note.returned],
         }
         if cash is not None:
-            detail[_PAID_BACK] = str(cash)
+            detail[PAID_BACK] = str(cash)
         refund = event.data.get("refund")
         if isinstance(refund, str):
             detail["refund"] = refund
@@ -2217,7 +2220,7 @@ class _Booking:
     def _fulfilled_lines(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
     ) -> list[tuple[str, int]]:
-        placed = self._placed(order, placement).get(_LINE_ITEMS)
+        placed = self._placed(order, placement).get(PLACED_LINE_ITEMS)
         if not isinstance(placed, dict):
             raise BookingBlocked(["The order's record names no placed line items"])
         return fulfilled_lines(placed, event.data)
@@ -2452,7 +2455,7 @@ class _Booking:
                 [line.item_code, line.qty, str(line.rate)] for line in placement.lines
             ],
             # What fulfillments deliver, whatever the bindings become.
-            _LINE_ITEMS: placed_line_items(sales, self._bound),
+            PLACED_LINE_ITEMS: placed_line_items(sales, self._bound),
         }
         shopify = shopify_totals(payload)
         if shopify:
@@ -2974,7 +2977,7 @@ def _counts(
         isinstance(sale, dict) and sale.get("lineType") == _ADJUSTMENT for sale in sales
     ):
         return False
-    if _PAID_BACK in credited:
+    if PAID_BACK in credited:
         return True
     agreements = [
         e

@@ -10,14 +10,18 @@ from order_fixtures import (
     agreement,
     order_gid,
     order_node,
+    refund,
     shopify_time,
     transaction,
 )
+from refund_fixtures import REFUND_FIXTURES, RefundFixture
 from test_booking import (
     AFTER,
     CREATED,
     DOMESTIC,
+    FIXTURE_NOW,
     HELSINKI,
+    MANUAL_EDITS,
     MINUTE,
     ONE_UNIT,
     ORDER_ID,
@@ -27,6 +31,8 @@ from test_booking import (
     Refunds,
     World,
     credit_notes,
+    fixture_order_world,
+    item,
     pair,
     refund_event,
     refund_payments,
@@ -1440,5 +1446,145 @@ def test_an_order_whose_refund_was_skipped_is_not_checked(world: World) -> None:
     world.erpnext.cancel("Sales Invoice", str(invoice["name"]))
 
     reconcile(world, SKIPPED_AT + HOUR)
+
+    assert diverged(world) is None
+
+
+# Comparing a refunded or edited order with Shopify
+
+
+@pytest.fixture
+def every_order_recent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reconcile_module, "RECENT_ORDERS", timedelta(days=3650))
+
+
+@pytest.mark.usefixtures("every_order_recent")
+@pytest.mark.parametrize(
+    "fixture", list(REFUND_FIXTURES.values()), ids=lambda f: f.shape
+)
+def test_each_real_shape_reconciles_as_booked(
+    tmp_path: Path, fixture: RefundFixture
+) -> None:
+    world = fixture_order_world(tmp_path / "connector.sqlite3", fixture)
+    try:
+        order_id = str(fixture.order["legacyResourceId"])
+        world.run(FIXTURE_NOW)
+        world.run(FIXTURE_NOW + MINUTE)
+
+        reconcile(world, FIXTURE_NOW + HOUR)
+
+        assert diverged(world, order_id) is None
+        # The order was checked, unless an edit left it to the operator.
+        invoice = str(the_invoice(world)["name"])
+        world.erpnext.cancel("Sales Invoice", invoice)
+        reconcile(world, FIXTURE_NOW + 2 * HOUR)
+        expected = (
+            None
+            if fixture.shape in MANUAL_EDITS
+            else {
+                "Order": str(fixture.order["name"]),
+                f"Sales Invoice {invoice}": "cancelled in ERPNext",
+            }
+        )
+        assert diverged(world, order_id) == expected
+    finally:
+        world.store.close()
+
+
+def test_cash_above_the_returned_lines_is_no_divergence(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8, amount="18.50")])
+    world.run(REFUNDED + MINUTE)
+
+    reconcile(world, RECONCILED)
+
+    assert diverged(world) is None
+
+
+def edited(world: World) -> None:
+    """Order 1001, unpaid, with one unit of item 1 removed by an edit."""
+    order = Refunds(world, paid=False)
+    world.run()
+    order.agreements.append(agreement(500, "ORDER_EDIT", REFUNDED, ONE_UNIT))
+    order.refunds.append(refund(5, REFUNDED, []))
+    order.read(REFUNDED)
+    world.run(REFUNDED + MINUTE)
+    assert len(credit_notes(world)) == 1
+
+
+def test_an_edited_orders_sales_order_is_compared_by_its_quantities(
+    world: World,
+) -> None:
+    edited(world)
+
+    reconcile(world, RECONCILED)
+
+    # The billed Sales Order keeps the removed unit and its total.
+    assert diverged(world) is None
+
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    rows = sales_order["items"]
+    assert isinstance(rows, list)
+    rows[0]["qty"] = 2
+    reconcile(world, RECONCILED + HOUR)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        f"Sales Order {sales_order['name']} quantities": (
+            f"Item {item(1)}: 3 on the Sales Order, 2 in Shopify and its credit notes"
+        ),
+    }
+
+
+def test_invoices_that_differ_from_shopifys_sales_flag_the_order(
+    world: World,
+) -> None:
+    edited(world)
+    world.store.execute(
+        "UPDATE order_events SET data = json_set(data,"
+        " '$.sales[0].totalAmount.shopMoney.amount', '-19.00')"
+        " WHERE source_id = 'gid://shopify/OrderEditAgreement/500'"
+    )
+
+    reconcile(world, RECONCILED)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Invoices": (
+            "ERPNext's invoices less credit notes total 28.00, Shopify's sales 27.00"
+        ),
+    }
+
+
+def test_a_refund_payment_changed_by_hand_flags_the_order(world: World) -> None:
+    refunded(world)
+    (payment,) = refund_payments(world)
+    payment["paid_amount"] = 17.0
+
+    reconcile(world, RECONCILED)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Payments": (
+            "ERPNext's payments less refund payments total 29.00, Shopify's net"
+            " payment 28.00"
+        ),
+    }
+
+
+def test_an_order_with_an_event_still_to_book_is_not_compared(
+    world: World,
+) -> None:
+    order = refunded(world)
+    later = REFUNDED + 2 * MINUTE
+    unknown = sale_event(20, later, "5.00")
+    unknown["gateway"] = "unknown_gateway"
+    order.transactions.append(unknown)
+    order.read(later)
+    world.run(later + MINUTE)
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) != []
+
+    reconcile(world, RECONCILED)
 
     assert diverged(world) is None
