@@ -1956,6 +1956,8 @@ class _Booking:
             detail["outcome"] = "waits for the payment's final state"
             return _Done(_NOTED, detail)
         amount = _amount(event)
+        if amount == 0:
+            return _no_document(order, event)
         gateway = event.data.get("gateway")
         account = self._orders.payment_accounts.get(str(gateway))
         if account is None:

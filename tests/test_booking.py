@@ -3429,6 +3429,27 @@ def test_a_refund_payment_no_refund_lists_is_left_manual(world: World) -> None:
     assert open_problems(world.store) == []
 
 
+def test_a_zero_refund_payment_books_nothing(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    zero = refund_event(12, REFUNDED + SECOND, amount="0.00")
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8), zero])
+
+    world.run(REFUNDED + MINUTE)
+
+    (payment,) = refund_payments(world)
+    assert payment["paid_amount"] == 18.0
+    assert world.statuses()["gid://shopify/OrderTransaction/12#SUCCESS"] is (
+        EventStatus.APPLIED
+    )
+    assert {
+        "event": "gid://shopify/OrderTransaction/12#SUCCESS",
+        "outcome": "no document",
+    } in [e.detail for e in order_record(world.store, ORDER_ID)]
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
 def test_a_refund_that_also_sells_something_is_left_manual(world: World) -> None:
     order = Refunds(world)
     world.run()
