@@ -122,11 +122,28 @@ def test_documents_come_from_the_order_and_its_booking_record(
         {"event": FULFILLMENT, "delivery note": "DN-1"},
     )
 
+    append_record(
+        store,
+        ORDER_ID,
+        NOW,
+        "credited",
+        {"event": REFUND_AGREEMENT, "credit note": "SI-0002"},
+    )
+    append_record(
+        store,
+        ORDER_ID,
+        NOW,
+        "refunded",
+        {"event": REFUND_PAYMENT, "payment entry": "PE-2"},
+    )
+
     assert order_documents(store, ORDER_ID) == [
         OrderDocument("Sales Order", "SO-0001", PLACEMENT),
         OrderDocument("Sales Invoice", "SI-0001", PLACEMENT),
         OrderDocument("Payment Entry", "PE-1", PAYMENT),
         OrderDocument("Delivery Note", "DN-1", FULFILLMENT),
+        OrderDocument("Sales Invoice", "SI-0002", REFUND_AGREEMENT),
+        OrderDocument("Payment Entry", "PE-2", REFUND_PAYMENT),
     ]
 
 

@@ -592,16 +592,17 @@ def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]
         if entry is None:
             continue
         totals = _parse_totals(entry.detail.get(BOOKED_TOTALS))
-        for doctype, detail in RECORDED_DOCUMENTS[entry.action]:
-            name = entry.detail.get(detail)
+        for recorded in RECORDED_DOCUMENTS[entry.action]:
+            name = entry.detail.get(recorded.detail)
             if not isinstance(name, str):
                 continue
             by_hand = entry.detail.get(MADE_BY_HAND) is True
+            doctype = recorded.doctype
             doc = _Booked(
                 doctype=doctype,
                 booked=name,
                 name=name,
-                key=None if by_hand else document_key(event.key, doctype),
+                key=None if by_hand else document_key(event.key, recorded.kind),
                 totals=totals if doctype in _SELLING else {},
             )
             acceptance = accepted.get((doctype, name))

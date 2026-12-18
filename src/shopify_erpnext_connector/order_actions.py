@@ -118,13 +118,15 @@ def order_documents(
         if entry.detail.get(MADE_BY_HAND):
             continue
         event = entry.detail.get("event")
-        for doctype, key in RECORDED_DOCUMENTS.get(entry.action, ()):
-            name = entry.detail.get(key)
+        for recorded in RECORDED_DOCUMENTS.get(entry.action, ()):
+            name = entry.detail.get(recorded.detail)
             if isinstance(name, str) and name:
                 found.setdefault(
-                    (doctype, name),
+                    (recorded.doctype, name),
                     OrderDocument(
-                        doctype, name, event if isinstance(event, str) else None
+                        recorded.doctype,
+                        name,
+                        event if isinstance(event, str) else None,
                     ),
                 )
     order = stored_order(connection, order_id)

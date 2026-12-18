@@ -1044,12 +1044,38 @@ _LINE_ITEMS = "line items"
 _PLACEMENT_SKIPPED = "the order's placement was skipped"
 # What dry-run names the Sales Order it has not made.
 _DRY_RUN_SALES_ORDER = "the order's Sales Order"
-# The record entries of applied events that made documents, with the detail
-# naming each document; a Delivery Note made by hand carries no key of ours.
-RECORDED_DOCUMENTS: Mapping[str, tuple[tuple[str, str], ...]] = {
-    "booked": (("Sales Order", "sales order"), ("Sales Invoice", "sales invoice")),
-    "paid": (("Payment Entry", "payment entry"),),
-    "delivered": ((_DELIVERY_NOTE, "delivery note"),),
+CREDITED_RECORD_ACTION = "credited"
+REFUNDED_RECORD_ACTION = "refunded"
+# What a credit note's connector key names it: a return Sales Invoice.
+CREDIT_NOTE = "Credit Note"
+
+
+@dataclass(frozen=True)
+class RecordedDocument:
+    """A document a record entry names: its ERPNext doctype, the entry's
+    detail naming it, and what its connector key names it, `document_key`'s
+    `kind`."""
+
+    doctype: str
+    detail: str
+    kind: str
+
+
+# The record entries of applied events that made documents, with the
+# documents each names; a Delivery Note made by hand carries no key of ours.
+RECORDED_DOCUMENTS: Mapping[str, tuple[RecordedDocument, ...]] = {
+    "booked": (
+        RecordedDocument("Sales Order", "sales order", "Sales Order"),
+        RecordedDocument("Sales Invoice", "sales invoice", "Sales Invoice"),
+    ),
+    "paid": (RecordedDocument("Payment Entry", "payment entry", "Payment Entry"),),
+    "delivered": (RecordedDocument(_DELIVERY_NOTE, "delivery note", _DELIVERY_NOTE),),
+    CREDITED_RECORD_ACTION: (
+        RecordedDocument("Sales Invoice", "credit note", CREDIT_NOTE),
+    ),
+    REFUNDED_RECORD_ACTION: (
+        RecordedDocument("Payment Entry", "payment entry", "Payment Entry"),
+    ),
 }
 MADE_BY_HAND = "made by hand"
 # The record entry of an event refund booking has yet to book: booking its
@@ -1070,12 +1096,14 @@ _KEY_SUFFIXES = {
     "Sales Invoice": "sales-invoice",
     "Payment Entry": "payment-entry",
     _DELIVERY_NOTE: "delivery-note",
+    CREDIT_NOTE: "credit-note",
 }
 
 
-def document_key(event_key: str, doctype: str) -> str:
-    """The connector key of the document booking makes for the event."""
-    return f"{event_key}:{_KEY_SUFFIXES[doctype]}"
+def document_key(event_key: str, kind: str) -> str:
+    """The connector key of the document booking makes for the event: a
+    doctype, or `CREDIT_NOTE`. An event makes at most one of each."""
+    return f"{event_key}:{_KEY_SUFFIXES[kind]}"
 
 
 def book_orders(

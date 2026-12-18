@@ -28,7 +28,11 @@ from test_booking import (
 )
 
 from shopify_erpnext_connector import reconcile as reconcile_module
-from shopify_erpnext_connector.booking import book_orders
+from shopify_erpnext_connector.booking import (
+    CREDITED_RECORD_ACTION,
+    REFUNDED_RECORD_ACTION,
+    book_orders,
+)
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
     Document,
@@ -36,6 +40,7 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.intake import (
     EventStatus,
+    append_record,
     order_events,
     order_record,
     stored_order,
@@ -54,6 +59,7 @@ from shopify_erpnext_connector.store import (
     OrderMode,
     OrderSettings,
     order_settings,
+    utc_timestamp,
 )
 from shopify_erpnext_connector.store import (
     transaction as store_transaction,
@@ -1079,3 +1085,66 @@ def test_reconciliation_needs_orders_on(world: World) -> None:
             OrderSettings(OrderMode.OFF, (), None, None),
             LATER,
         )
+
+
+# Refund booking's documents (step B2)
+
+CREDIT_EVENT = "gid://shopify/RefundAgreement/2"
+REFUND_EVENT = "gid://shopify/OrderTransaction/3#SUCCESS"
+
+
+def credited_and_refunded(world: World) -> None:
+    """The order's refund recorded as booked: a credit note and a refund
+    Payment Entry, applied as refund booking records them."""
+    stamp = utc_timestamp(AFTER)
+    for source_id, state, source in (
+        (CREDIT_EVENT, "", "agreement"),
+        ("gid://shopify/OrderTransaction/3", "SUCCESS", "transaction"),
+    ):
+        world.store.execute(
+            "INSERT INTO order_events (source_id, state, order_id, source, kind,"
+            " stream, occurred_at, recorded_at, status, data)"
+            " VALUES (?, ?, ?, ?, 'REFUND', 'accounting', ?, ?, 'applied', '{}')",
+            (source_id, state, ORDER_ID, source, stamp, stamp),
+        )
+    with store_transaction(world.store):
+        append_record(
+            world.store,
+            ORDER_ID,
+            LATER,
+            CREDITED_RECORD_ACTION,
+            {"event": CREDIT_EVENT, "credit note": "SI-0009"},
+        )
+        append_record(
+            world.store,
+            ORDER_ID,
+            LATER,
+            REFUNDED_RECORD_ACTION,
+            {"event": REFUND_EVENT, "payment entry": "PE-0009"},
+        )
+
+
+def test_credit_notes_and_refund_payments_are_checked_by_their_keys(
+    world: World,
+) -> None:
+    booked_order(world)
+    credited_and_refunded(world)
+
+    reconcile(world)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Sales Invoice SI-0009": "missing in ERPNext",
+        "Payment Entry PE-0009": "missing in ERPNext",
+    }
+
+    for doctype, name, key in (
+        ("Sales Invoice", "SI-0009", f"{CREDIT_EVENT}:credit-note"),
+        ("Payment Entry", "PE-0009", f"{REFUND_EVENT}:payment-entry"),
+    ):
+        world.erpnext.docs.setdefault(doctype, []).append(
+            {"name": name, "docstatus": 1, CONNECTOR_KEY_FIELD: key}
+        )
+    reconcile(world, LATER + HOUR)
+
+    assert diverged(world) is None

@@ -2526,9 +2526,7 @@ def test_refund_events_wait_not_built_while_payments_still_book(
     ]
     statuses = world.statuses()
     assert [statuses[key] for key in waiting] == [EventStatus.PENDING] * 3
-    assert statuses["gid://shopify/OrderTransaction/7#SUCCESS"] is (
-        EventStatus.APPLIED
-    )
+    assert statuses["gid://shopify/OrderTransaction/7#SUCCESS"] is EventStatus.APPLIED
     assert len(world.erpnext.submitted("Payment Entry")) == 2
     assert len(world.erpnext.submitted("Sales Invoice")) == 1
     entries = [
