@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from shopify_erpnext_connector.booking import (
+    BILLED_RECORD_ACTION,
     MADE_BY_HAND,
     MANUAL_RECORD_ACTION,
     RECORDED_DOCUMENTS,
@@ -56,7 +57,8 @@ SKIP_RECORD_ACTION = "skipped"
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
 _AFTER_SKIPPED_CHANGE = "An earlier change of the order was skipped"
 # The order's ledger column naming each document later bookings use, by
-# kind: a credit note is a Sales Invoice too, but never the order's invoice.
+# kind: a credit note is a Sales Invoice too, but never the order's invoice,
+# nor is an invoice billing an edit's added units.
 _LEDGER_COLUMNS = {"Sales Order": "sales_order", "Sales Invoice": "sales_invoice"}
 
 
@@ -351,10 +353,16 @@ def accept_order(
         acceptance_detail(documents),
         operator=operator,
     )
-    # Later payments and deliveries are booked against the ledger's names.
+    # Later payments and deliveries are booked against the ledger's names;
+    # booking reads an edit's invoice through the acceptance itself.
+    billed = {
+        entry.detail.get("sales invoice")
+        for entry in order_record(connection, order.order_id)
+        if entry.action == BILLED_RECORD_ACTION
+    }
     for doc in documents:
         column = _LEDGER_COLUMNS.get(doc.kind)
-        if column is not None and doc.name is not None:
+        if column is not None and doc.name is not None and doc.booked not in billed:
             connection.execute(
                 f"UPDATE orders SET {column} = ? WHERE order_id = ?",
                 (doc.name, order.order_id),

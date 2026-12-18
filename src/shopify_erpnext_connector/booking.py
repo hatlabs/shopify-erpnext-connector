@@ -93,6 +93,7 @@ from shopify_erpnext_connector.erpnext import (
     TotalsCheck,
 )
 from shopify_erpnext_connector.intake import (
+    ACCEPTED_RECORD_ACTION,
     CANCELLED_STATE,
     CREDITED_RECORD_ACTION,
     ORDER_REASON,
@@ -2340,16 +2341,11 @@ class _Booking:
         if invoice is not None:
             found.append(BilledInvoice(invoice, None, _billed_lines(placement)))
         events = {e.key: e for e in order_events(self._connection, order.order_id)}
-        for entry in order_record(self._connection, order.order_id):
-            if entry.action != BILLED_RECORD_ACTION:
-                continue
-            key = _text(entry.detail.get("event"), "Sales Invoice")
+        for name, key in self._edit_invoices(order.order_id):
             edit = events.get(key)
             found.append(
                 BilledInvoice(
-                    _text(entry.detail.get("sales invoice"), "Sales Invoice"),
-                    key,
-                    frozenset() if edit is None else _billed_lines(edit),
+                    name, key, frozenset() if edit is None else _billed_lines(edit)
                 )
             )
         return found
@@ -3492,12 +3488,30 @@ class _Booking:
         """The order's invoices, oldest first: the placement's, then each
         that billed an edit's added units."""
         placed = self._sales_invoice(order_id)
-        billed = [
-            _text(entry.detail.get("sales invoice"), "Sales Invoice")
-            for entry in order_record(self._connection, order_id)
-            if entry.action == BILLED_RECORD_ACTION
-        ]
+        billed = [name for name, _ in self._edit_invoices(order_id)]
         return ([] if placed is None else [placed]) + billed
+
+    def _edit_invoices(self, order_id: str) -> list[tuple[str, str]]:
+        """Each invoice that billed an edit's added units, oldest first, and
+        the edit's key: by the name the order's latest acceptance gives it,
+        else as booked. The ledger names the order's own invoice."""
+        record = order_record(self._connection, order_id)
+        accepted = next(
+            (
+                _accepted_invoices(e.detail)
+                for e in reversed(record)
+                if e.action == ACCEPTED_RECORD_ACTION
+            ),
+            {},
+        )
+        found: list[tuple[str, str]] = []
+        for entry in record:
+            if entry.action != BILLED_RECORD_ACTION:
+                continue
+            name = _text(entry.detail.get("sales invoice"), "Sales Invoice")
+            key = _text(entry.detail.get("event"), "Sales Invoice")
+            found.append((accepted.get(name, name), key))
+        return found
 
     def _entry(
         self, order: StoredOrder, action: str, event: StoredEvent
@@ -3728,6 +3742,20 @@ def _counts(
                 sold += _money(sale, "totalAmount")[0]
     total = sum((parse_amount(entry.get("total")) for entry in credited), Decimal(0))
     return abs(total + sold) <= CENT * len(agreements)
+
+
+def _accepted_invoices(detail: Mapping[str, object]) -> dict[str, str]:
+    """The Sales Invoices an acceptance entry names, by the name booked, to
+    the name accepted; none accepted as gone, which acceptance refuses."""
+    documents = detail.get("documents")
+    found: dict[str, str] = {}
+    for doc in documents if isinstance(documents, list) else []:
+        if not isinstance(doc, dict) or doc.get("doctype") != "Sales Invoice":
+            continue
+        booked, accepted = doc.get("booked"), doc.get("accepted")
+        if isinstance(booked, str) and isinstance(accepted, str):
+            found[booked] = accepted
+    return found
 
 
 def _billed_lines(event: StoredEvent) -> frozenset[str]:

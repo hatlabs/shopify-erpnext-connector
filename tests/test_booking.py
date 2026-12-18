@@ -1,4 +1,5 @@
 import html
+import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -73,7 +74,7 @@ from shopify_erpnext_connector.intake import (
     stored_order,
 )
 from shopify_erpnext_connector.notify import render_body
-from shopify_erpnext_connector.order_actions import skip_event
+from shopify_erpnext_connector.order_actions import accept_order, skip_event
 from shopify_erpnext_connector.order_report import (
     Difference,
     OrderReport,
@@ -87,7 +88,7 @@ from shopify_erpnext_connector.problems import (
     get_problem,
     open_problems,
 )
-from shopify_erpnext_connector.reconcile import reconcile_orders
+from shopify_erpnext_connector.reconcile import reconcile_orders, standing_documents
 from shopify_erpnext_connector.shopify import ShopifyClient
 from shopify_erpnext_connector.store import (
     OrderMode,
@@ -4070,6 +4071,97 @@ def test_dry_run_writes_nothing_for_an_edit_adding_units(tmp_path: Path) -> None
         assert world.erpnext.item_updates == []
     finally:
         world.store.close()
+
+
+# Accepting an order whose edit was billed on an extra invoice
+
+ACCEPTED_AT = EDITED + 3 * MINUTE
+PAID_AFTER = EDITED + 4 * MINUTE
+
+
+def accept(world: World) -> None:
+    order = stored_order(world.store, ORDER_ID)
+    assert order is not None
+    documents = standing_documents(
+        world.store, world.erpnext_client, order, time.monotonic() + 60
+    )
+    with store_transaction(world.store):
+        accept_order(world.store, order, documents, ACCEPTED_AT, "alice")
+
+
+def unpaid_and_added(world: World) -> Refunds:
+    """Order 1001 unpaid, then edit 500 adding `NEW_LINE`; both booked."""
+    order = Refunds(world, paid=False)
+    world.run()
+    add_edit(order, NEW_LINE)
+    world.run(EDITED + 2 * MINUTE)
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    return order
+
+
+def pay_in_full(order: Refunds) -> None:
+    order.transactions.append(sale_event(20, PAID_AFTER, "72.52"))
+    order.read(PAID_AFTER)
+
+
+def test_accepting_an_order_with_an_extra_invoice_keeps_its_own_invoice(
+    world: World,
+) -> None:
+    order = unpaid_and_added(world)
+    placed, extra = invoices(world)
+    accept(world)
+    pay_in_full(order)
+
+    world.run(PAID_AFTER + MINUTE)
+
+    (payment,) = receipts(world)
+    assert references(payment) == [(placed["name"], 46.0), (extra["name"], 26.52)]
+    assert world.booked()[1] == placed["name"]
+    assert open_problems(world.store) == []
+
+
+def test_an_accepted_amended_extra_invoice_is_paid_and_credited_by_its_name(
+    world: World,
+) -> None:
+    order = unpaid_and_added(world)
+    placed, extra = invoices(world)
+    world.erpnext.cancel("Sales Invoice", extra["name"])
+    amended = extra | {
+        "name": f"{extra['name']}-1",
+        "amended_from": extra["name"],
+        "docstatus": 1,
+        CONNECTOR_KEY_FIELD: None,
+    }
+    world.erpnext.docs["Sales Invoice"].append(amended)
+    accept(world)
+    pay_in_full(order)
+
+    world.run(PAID_AFTER + MINUTE)
+
+    (payment,) = receipts(world)
+    assert references(payment) == [(placed["name"], 46.0), (amended["name"], 26.52)]
+    assert world.booked()[1] == placed["name"]
+
+    refunded = PAID_AFTER + 2 * MINUTE
+    order.add_refund(9, refunded, [ADDED_BACK], [refund_event(8, refunded, "26.52")])
+    world.run(refunded + MINUTE)
+
+    (credit_note,) = credit_notes(world)
+    assert credit_note["return_against"] == amended["name"]
+    (refund_payment,) = refund_payments(world)
+    assert references(refund_payment) == [(credit_note["name"], -26.52)]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    reconcile_orders(
+        world.store,
+        world.shopify_client,
+        world.erpnext_client,
+        world.config,
+        order_settings(world.store),
+        refunded + 60 * MINUTE,
+    )
+    assert open_problems(world.store) == []
+    # A second acceptance reads the order as booking left it.
+    accept(world)
 
 
 # Crediting units an edit added: one credit note per invoice
