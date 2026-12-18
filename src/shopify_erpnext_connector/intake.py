@@ -273,8 +273,10 @@ class EventStatus(StrEnum):
 
 # An event booking may still apply.
 OPEN_STATUSES = (EventStatus.PENDING.value, EventStatus.FAILED.value)
-# The record outcome of an event of a refund the operator skipped.
+# The record outcome of an event of a refund the operator skipped, and of
+# an event of an order whose placement the operator skipped.
 _REFUND_SKIPPED = "the operator skipped its refund"
+PLACEMENT_SKIPPED = "the order's placement was skipped"
 
 
 # Within a stream, events of one time apply in this order of source.
@@ -1079,7 +1081,7 @@ def _record_order(
                 read.order_id,
                 now,
                 "skipped",
-                {"event": event.key, "outcome": _REFUND_SKIPPED},
+                {"event": event.key, "outcome": _skip_outcome(connection, read)},
             )
         refund = event.data.get("refund")
         if inserted and isinstance(refund, str):
@@ -1259,6 +1261,22 @@ def _has_manual_accounting(connection: sqlite3.Connection, order_id: str) -> boo
         )
         for e in events
     )
+
+
+def _skip_outcome(connection: sqlite3.Connection, read: _OrderRead) -> str:
+    """Why an event of a skipped refund is skipped: the operator skipped
+    the order's placement, which skips all its events, or the refund."""
+    row = connection.execute(
+        "SELECT 1 FROM order_events WHERE order_id = ? AND source = ?"
+        " AND kind = ? AND status = ? LIMIT 1",
+        (
+            read.order_id,
+            Source.AGREEMENT.value,
+            ORDER_REASON,
+            EventStatus.SKIPPED.value,
+        ),
+    ).fetchone()
+    return _REFUND_SKIPPED if row is None else PLACEMENT_SKIPPED
 
 
 def _refund_skipped(

@@ -86,6 +86,7 @@ from shopify_erpnext_connector.erpnext import (
 from shopify_erpnext_connector.intake import (
     CANCELLED_STATE,
     ORDER_REASON,
+    PLACEMENT_SKIPPED,
     REFUND_KIND,
     STREAM_FAILURES,
     Classification,
@@ -1373,7 +1374,6 @@ _SET_VALUE = "frappe.client.set_value"
 # line item ID to the item code booked.
 _PLACED = ("booked", "would book")
 PLACED_LINE_ITEMS = "line items"
-_PLACEMENT_SKIPPED = "the order's placement was skipped"
 # What dry-run names the Sales Order it has not made.
 _DRY_RUN_SALES_ORDER = "the order's Sales Order"
 CREDITED_RECORD_ACTION = "credited"
@@ -1588,7 +1588,7 @@ class _Booking:
             # operator who skipped the placement books the order by hand.
             for event in events:
                 if event.status in _OPEN:
-                    detail = {"event": event.key, "outcome": _PLACEMENT_SKIPPED}
+                    detail = {"event": event.key, "outcome": PLACEMENT_SKIPPED}
                     self._done(
                         order,
                         event,

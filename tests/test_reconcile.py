@@ -1459,6 +1459,63 @@ def test_skipping_a_credited_refunds_payment_leaves_its_other_payments(
     assert open_problems(world.store) == []
 
 
+PLACEMENT = "gid://shopify/OrderAgreement/1001"
+PLACEMENT_SKIPPED = "the order's placement was skipped"
+
+
+def skipped_placement(world: World) -> Refunds:
+    """Order 1001 whose placement ERPNext refuses, with refund 9 open
+    behind it, then skipped."""
+    world.erpnext.refusals["Sales Order"] = 100
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [LINES], [refund_event(8)])
+    world.run(REFUNDED + 2 * MINUTE)
+    assert world.statuses()[PLACEMENT] is EventStatus.FAILED
+    skip(world, PLACEMENT, SKIPPED_AT)
+    assert set(world.statuses().values()) == {EventStatus.SKIPPED}
+    return order
+
+
+def outcomes(world: World) -> dict[object, object]:
+    return {
+        e.detail["event"]: e.detail.get("outcome")
+        for e in order_record(world.store, ORDER_ID)
+        if e.action == "skipped" and "outcome" in e.detail
+    }
+
+
+def test_a_later_event_of_a_refund_behind_a_skipped_placement_says_so(
+    world: World,
+) -> None:
+    order = skipped_placement(world)
+    later = SKIPPED_AT + MINUTE
+    order.agreements.append(agreement(901, "REFUND", REFUNDED, CASH, refund=9))
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    assert world.statuses()[SECOND_AGREEMENT] is EventStatus.SKIPPED
+    assert outcomes(world)[SECOND_AGREEMENT] == PLACEMENT_SKIPPED
+
+
+def test_a_refund_after_a_skipped_placement_is_skipped_not_manual(
+    world: World,
+) -> None:
+    order = skipped_placement(world)
+    later = SKIPPED_AT + MINUTE
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[NEXT_AGREEMENT] is EventStatus.SKIPPED
+    assert statuses[NEXT_PAYMENT] is EventStatus.SKIPPED
+    assert outcomes(world)[NEXT_AGREEMENT] == PLACEMENT_SKIPPED
+    assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
+    assert open_problems(world.store) == []
+
+
 def test_a_refund_after_a_skipped_refund_is_manual(world: World) -> None:
     order = refused_refund(world)
     skip(world, FIRST_AGREEMENT, SKIPPED_AT)
