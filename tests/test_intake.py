@@ -1718,6 +1718,7 @@ SHIPPING_SWAP = [
     shipping_sale(2, "8.88", "0.00"),
     sale_with(shipping_sale(1, "-8.88", "0.00"), "RETURN"),
 ]
+SHIPPING_REMOVAL = [sale_with(shipping_sale(1, "-8.88", "0.00"), "RETURN")]
 
 
 @pytest.mark.parametrize(
@@ -1733,12 +1734,14 @@ SHIPPING_SWAP = [
             ],
             "CAPTURE",
         ),
+        (SHIPPING_REMOVAL, None),
     ],
     ids=[
         "removes units of an unpaid order",
         "swaps shipping on a paid order",
         "swaps shipping on an unpaid order",
         "swaps free shipping on a captured order",
+        "removes shipping from an unpaid order",
     ],
 )
 def test_an_edit_booking_can_follow_is_pending(
@@ -1776,6 +1779,7 @@ def test_an_edit_booking_can_follow_is_pending(
         ([*SHIPPING_SWAP, *REMOVAL], "SALE"),
         ([*SHIPPING_SWAP, *ADDITION], None),
         ([sale_with(shipping_sale(1, "0.00", "0.00"), "UPDATE")], None),
+        (SHIPPING_REMOVAL, "SALE"),
     ],
     ids=[
         "adds a line",
@@ -1792,6 +1796,7 @@ def test_an_edit_booking_can_follow_is_pending(
         "swaps shipping and removes from a paid order",
         "swaps shipping and adds a line",
         "updates shipping",
+        "removes shipping from a paid order",
     ],
 )
 def test_an_edit_booking_cannot_follow_is_manual_without_a_problem(
