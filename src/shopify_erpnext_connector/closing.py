@@ -50,8 +50,10 @@ from shopify_erpnext_connector.problems import (
 )
 from shopify_erpnext_connector.store import transaction, utc_timestamp
 
-# The order record entries of a Sales Order the connector closed, and of one
-# it reopened for a fulfillment booked after the close.
+# The order record entries of a close the connector sent, written before it
+# is sent so that a close whose answer is lost still counts, of a Sales Order
+# it closed, and of one it reopened for a fulfillment booked after the close.
+CLOSE_REQUESTED_RECORD_ACTION = "close requested"
 CLOSED_RECORD_ACTION = "closed"
 REOPENED_RECORD_ACTION = "reopened"
 # Statuses of a submitted Sales Order with nothing left to close.
@@ -96,6 +98,14 @@ def close_finished_orders(
         if not _open(statuses.get(sales_order)):
             _clear(connection, order, now)
         elif _nothing_left(connection, order):
+            with transaction(connection):
+                append_record(
+                    connection,
+                    order.order_id,
+                    now,
+                    CLOSE_REQUESTED_RECORD_ACTION,
+                    {"sales order": sales_order},
+                )
             try:
                 erpnext.close_sales_order(sales_order)
             except ErpNextHTTPError as error:
@@ -122,9 +132,10 @@ def _ended(order: StoredOrder, sales_order: str, error: ErpNextError) -> None:
 
 
 def closed_by_connector(connection: sqlite3.Connection, order_id: str) -> bool:
-    """Whether the connector closed the order's Sales Order and has not
-    reopened it since."""
-    actions = (CLOSED_RECORD_ACTION, REOPENED_RECORD_ACTION)
+    """Whether the connector closed, or asked ERPNext to close, the order's
+    Sales Order and has not reopened it since."""
+    closes = (CLOSE_REQUESTED_RECORD_ACTION, CLOSED_RECORD_ACTION)
+    actions = (*closes, REOPENED_RECORD_ACTION)
     last = next(
         (
             entry.action
@@ -133,7 +144,7 @@ def closed_by_connector(connection: sqlite3.Connection, order_id: str) -> bool:
         ),
         None,
     )
-    return last == CLOSED_RECORD_ACTION
+    return last in closes
 
 
 def _statuses(

@@ -19,7 +19,7 @@ from order_ledger import (
     add_placement,
 )
 
-from shopify_erpnext_connector.closing import close_finished_orders
+from shopify_erpnext_connector.closing import close_finished_orders, closed_by_connector
 from shopify_erpnext_connector.erpnext import ErpNextClient
 from shopify_erpnext_connector.intake import EventStatus, append_record, order_record
 from shopify_erpnext_connector.problems import ProblemKind, get_problem
@@ -305,7 +305,7 @@ def test_a_refused_close_opens_a_problem_and_keeps_the_mark(
         "Sales Order": SALES_ORDER,
         "Reason": "ERPNext refused to close the Sales Order (417 PermissionError)",
     }
-    assert [e.action for e in order_record(store, ORDER_ID)] == []
+    assert [e.action for e in order_record(store, ORDER_ID)] == ["close requested"]
 
 
 def test_a_refused_close_is_tried_again_and_its_problem_resolves(
@@ -367,3 +367,19 @@ def test_a_close_with_a_lost_answer_is_not_resent_and_keeps_the_mark(
     assert documents.status_updates == [(SALES_ORDER, "Closed")]
     assert marked(store)
     assert close_problem(store) is None
+
+
+def test_a_close_with_a_lost_answer_counts_as_closed_by_the_connector(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    documents.lost_statuses = 1
+    close_finished_orders(store, erpnext, NOW)
+    later = NOW + SECOND
+    store.execute("UPDATE orders SET read_at = ?", (utc_timestamp(later),))
+
+    close_finished_orders(store, erpnext, later)
+
+    assert not marked(store)
+    assert closed_by_connector(store, ORDER_ID)

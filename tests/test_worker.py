@@ -3144,7 +3144,14 @@ def test_a_fulfillment_after_the_close_reopens_delivers_and_closes_again(
     assert sales_order_status(world) == "Closed"
     assert not close_check_due(world)
     actions = [e.action for e in order_record(world.store, order_id(1))]
-    assert actions[-4:] == ["closed", "reopened", "delivered", "closed"]
+    assert actions[-6:] == [
+        "close requested",
+        "closed",
+        "reopened",
+        "delivered",
+        "close requested",
+        "closed",
+    ]
     assert open_kinds(world) == BOOKING_NOTICES
     world.store.close()
 
@@ -3261,6 +3268,46 @@ def test_a_reopen_retried_in_a_plain_pass_closes_the_order_again(
     assert not close_check_due(world)
     # The open Sales Order would reserve its undelivered unit.
     assert world.shopify.available(1) == 5
+    world.store.close()
+
+
+def test_a_close_whose_answer_was_lost_is_reopened_for_a_fulfillment(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    world.erpnext.documents.lost_statuses = 1
+    cancelled = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1, cancelled, cancelledAt=shopify_time(cancelled), cancelReason="CUSTOMER"
+    )
+    world.worker.run_pass(BOOKED + POLL)
+    assert sales_order_status(world) == "Closed"
+    assert close_check_due(world)
+    world.worker.request_pass(full=True)
+    rechecked = BOOKED + 2 * POLL
+    world.worker.run_pass(rechecked)
+    assert not close_check_due(world)
+
+    shipped = rechecked + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1,
+        shipped,
+        fulfillments=[fulfillment(1, "SUCCESS", shipped)],
+        lineItems=lines(current=2, unfulfilled=1),
+    )
+    world.worker.run_pass(rechecked + POLL)
+
+    assert len(world.erpnext.documents.submitted("Delivery Note")) == 1
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+    assert sales_order_status(world) == "Closed"
+    actions = [e.action for e in order_record(world.store, order_id(1))]
+    assert actions[-5:] == [
+        "close requested",
+        "reopened",
+        "delivered",
+        "close requested",
+        "closed",
+    ]
     world.store.close()
 
 
