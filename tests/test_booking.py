@@ -3206,6 +3206,107 @@ def test_a_refused_credit_note_fails_while_a_later_sale_books(world: World) -> N
     assert_balanced(world)
 
 
+def _refund_then_another(order: Refunds) -> datetime:
+    """Refund 9 of one unit, then a sale and refund 10 of the shipping a
+    minute later; returns when the later ones happened."""
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+    later = REFUNDED + MINUTE
+    order.transactions.append(sale_event(20, later, "5.00"))
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+    return later
+
+
+def _paid_back(world: World) -> list[object]:
+    """The credit note each refund payment is allocated to."""
+    return [
+        reference["reference_name"]
+        for payment in refund_payments(world)
+        for reference in _nodes(payment["references"])
+    ]
+
+
+def test_a_refused_refund_payment_fails_and_holds_the_next_refund(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    later = _refund_then_another(order)
+    world.erpnext.refusals["Payment Entry"] = 1
+
+    result = world.run(later + MINUTE)
+
+    assert result == BookingPass(failed=(ORDER_ID,))
+    (credit_note,) = credit_notes(world)
+    assert refund_payments(world) == []
+    statuses = world.statuses()
+    assert [
+        statuses[key]
+        for key in (
+            "gid://shopify/RefundAgreement/900",
+            "gid://shopify/OrderTransaction/8#SUCCESS",
+            "gid://shopify/OrderTransaction/20#SUCCESS",
+            "gid://shopify/RefundAgreement/1000",
+            "gid://shopify/OrderTransaction/21#SUCCESS",
+        )
+    ] == [
+        EventStatus.APPLIED,
+        EventStatus.FAILED,
+        EventStatus.APPLIED,
+        EventStatus.PENDING,
+        EventStatus.PENDING,
+    ]
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert (
+        problem.details["Reason"]
+        == "ERPNext refused the Payment Entry (417 ValidationError)"
+    )
+
+    world.run(later + 2 * MINUTE)
+
+    first, second = credit_notes(world)
+    assert first == credit_note
+    assert _paid_back(world) == [first["name"], second["name"]]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert_balanced(world)
+
+
+def test_a_refund_payment_submit_committed_unanswered_is_found_by_its_key(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    later = _refund_then_another(order)
+    world.erpnext.lost_submits["Payment Entry"] = 1
+
+    first_pass = world.run(later + MINUTE)
+
+    assert first_pass == BookingPass(unsettled=(ORDER_ID,))
+    (credit_note,) = credit_notes(world)
+    statuses = world.statuses()
+    assert [
+        statuses[key]
+        for key in (
+            "gid://shopify/RefundAgreement/900",
+            "gid://shopify/OrderTransaction/8#SUCCESS",
+            "gid://shopify/RefundAgreement/1000",
+        )
+    ] == [EventStatus.APPLIED, EventStatus.PENDING, EventStatus.PENDING]
+    world.erpnext.commit_late()
+
+    world.run(later + 2 * MINUTE)
+
+    first, second = credit_notes(world)
+    assert first == credit_note
+    assert _paid_back(world) == [first["name"], second["name"]]
+    # The two sales' payments, the lost one and the next refund's: the
+    # lost one was found by its key, not inserted again.
+    assert world.erpnext.writes.count(("insert", "Payment Entry")) == 4
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
 def test_a_failed_refund_payment_books_nothing_and_raises_nothing(
     world: World,
 ) -> None:
