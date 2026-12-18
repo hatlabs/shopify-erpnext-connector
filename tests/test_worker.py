@@ -3271,6 +3271,28 @@ def test_a_reopen_retried_in_a_plain_pass_closes_the_order_again(
     world.store.close()
 
 
+def test_a_refused_close_is_retried_by_reconciliation_and_resolves(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    world.erpnext.documents.status_refusals = 1
+    cancelled = BOOKED + SECOND
+    world.shopify.order_shop.update(
+        ORDER_1, cancelled, cancelledAt=shopify_time(cancelled), cancelReason="CUSTOMER"
+    )
+    world.worker.run_pass(BOOKED + POLL)
+    assert world.open_of(ProblemKind.ORDER_CLOSE_FAILED) == [order_id(1)]
+    assert sales_order_status(world) == "To Deliver and Bill"
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(BOOKED + 2 * POLL)
+
+    assert sales_order_status(world) == "Closed"
+    assert world.open_of(ProblemKind.ORDER_CLOSE_FAILED) == []
+    assert world.shopify.available(1) == 5
+    world.store.close()
+
+
 def test_a_close_whose_answer_was_lost_is_reopened_for_a_fulfillment(
     tmp_path: Path,
 ) -> None:

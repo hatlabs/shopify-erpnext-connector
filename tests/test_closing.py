@@ -13,6 +13,7 @@ from order_ledger import (
     NOW,
     ORDER_ID,
     ORDER_NAME,
+    OTHER_ORDER_ID,
     SECOND,
     add_event,
     add_order,
@@ -400,3 +401,87 @@ def test_an_order_not_read_since_the_upgrade_is_not_closed(
 
     assert documents.status_updates == []
     assert marked(store)
+
+
+def test_an_order_without_a_sales_order_waits_for_one(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    store.execute("UPDATE orders SET sales_order = NULL")
+
+    close_finished_orders(store, erpnext, NOW)
+
+    assert documents.requests == []
+    assert marked(store)
+
+    store.execute(
+        "UPDATE orders SET sales_order = ?, read_at = ?",
+        (SALES_ORDER, utc_timestamp(NOW + SECOND)),
+    )
+    close_finished_orders(store, erpnext, NOW + SECOND)
+
+    assert status(documents) == "Closed"
+    assert not marked(store)
+
+
+OTHER_SALES_ORDER = "SO-0002"
+
+
+def seed_two(store: sqlite3.Connection, documents: FakeDocuments) -> None:
+    """Orders #1001 and #1002, both cancelled, marked and read in the pass."""
+    add_order(store, OTHER_ORDER_ID, "#1002", sales_order=OTHER_SALES_ORDER)
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    add_event(
+        store,
+        f"gid://shopify/Order/{OTHER_ORDER_ID}",
+        order_id=OTHER_ORDER_ID,
+        state="CANCELLED",
+        source="cancellation",
+        kind="CANCELLATION",
+        status=EventStatus.MANUAL,
+    )
+    documents.docs["Sales Order"].append(
+        {
+            "name": OTHER_SALES_ORDER,
+            "docstatus": 1,
+            "status": "To Deliver and Bill",
+            "items": [],
+        }
+    )
+
+
+def marked_order(store: sqlite3.Connection, order_id: str) -> bool:
+    row = store.execute(
+        "SELECT close_check_due FROM orders WHERE order_id = ?", (order_id,)
+    ).fetchone()
+    return bool(row[0])
+
+
+def test_a_refused_close_does_not_hold_the_next_order(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed_two(store, documents)
+    documents.status_refusals = 1
+
+    close_finished_orders(store, erpnext, NOW)
+
+    assert close_problem(store) is not None
+    assert marked_order(store, ORDER_ID)
+    assert documents.doc("Sales Order", OTHER_SALES_ORDER)["status"] == "Closed"
+    assert not marked_order(store, OTHER_ORDER_ID)
+
+
+def test_a_close_with_a_lost_answer_ends_the_check(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed_two(store, documents)
+    documents.lost_statuses = 1
+
+    close_finished_orders(store, erpnext, NOW)
+
+    assert documents.status_updates == [(SALES_ORDER, "Closed")]
+    assert close_problem(store) is None
+    assert marked_order(store, ORDER_ID)
+    assert marked_order(store, OTHER_ORDER_ID)
