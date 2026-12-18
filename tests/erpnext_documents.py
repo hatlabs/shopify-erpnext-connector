@@ -6,7 +6,14 @@ Sales Invoice totals, an invoice's outstanding amount and status, a Sales
 Order's delivered quantities and status after a Delivery Note, and after
 its cancellation, by hand or through `frappe.client.cancel`, and a Sales
 Order's status after `update_status` closes or reopens it. A Closed Sales
-Order reserves nothing and takes no Delivery Note. A return Sales Invoice
+Order reserves nothing and takes no Delivery Note. `update_child_qty_rate`
+replaces a submitted Sales Order's rows with those sent, as observed on
+staging: a row without a docname is new, an omitted row is deleted, the
+totals follow the items while Actual tax rows keep their amounts, and a
+Completed order goes back to To Deliver and Bill while a Closed one stays
+Closed. A Sales Order row's `billed_amt` follows the submitted invoices
+linked to it by `so_detail`, and an invoice billing a row beyond its amount
+is refused. A return Sales Invoice
 (`is_return`, `return_against`) takes only negative rows, and a row linked
 to the original's by `sales_invoice_item` no higher rate and no more units
 than are left to return; its `discount_amount` takes the sign of its
@@ -54,6 +61,7 @@ _CLOSED_BODY = {"exc_type": "InvalidStatusError", "_server_messages": "[]"}
 _OVER_RETURN_BODY = {"exc_type": "StockOverReturnError", "_server_messages": "[]"}
 _CANCEL = "frappe.client.cancel"
 _UPDATE_STATUS = "erpnext.selling.doctype.sales_order.sales_order.update_status"
+_UPDATE_ITEMS = "erpnext.controllers.accounts_controller.update_child_qty_rate"
 _CLOSED = "Closed"
 # The statuses of a Sales Order whose lines reserve no stock.
 _UNRESERVED = (_CLOSED, "On Hold")
@@ -84,7 +92,9 @@ class FakeDocuments:
     Closed Sales Order is refused on insert. `update_status` closes a
     submitted Sales Order or reopens it with status Draft; `status_refusals`
     answers its next calls 417 with `status_refusal_type`, `lost_statuses`
-    commits them and answers 500.
+    commits them and answers 500. `item_refusals` answers the next
+    `update_child_qty_rate` calls 417, `lost_item_updates` commits them and
+    answers 500; `item_updates` lists each call's Sales Order and rows.
     With `down` every request answers 503. `requests` lists each request's
     method and doctype. `hold`, if set, runs once a request is listed and
     before it is answered, as a slow ERPNext would."""
@@ -113,6 +123,9 @@ class FakeDocuments:
     status_refusal_type: str = "ValidationError"
     lost_statuses: int = 0
     status_updates: list[tuple[str, str]] = field(default_factory=list)
+    item_refusals: int = 0
+    lost_item_updates: int = 0
+    item_updates: list[tuple[str, list[Document]]] = field(default_factory=list)
     held_submits: list[tuple[str, Document]] = field(default_factory=list)
     set_values: list[Document] = field(default_factory=list)
     writes: list[tuple[str, str]] = field(default_factory=list)
@@ -143,7 +156,13 @@ class FakeDocuments:
         path = request.url.path
         if path.startswith("/api/method/"):
             return path.endswith(
-                ("get_time_zone", "set_value", _CANCEL, _UPDATE_STATUS)
+                (
+                    "get_time_zone",
+                    "set_value",
+                    _CANCEL,
+                    _UPDATE_STATUS,
+                    _UPDATE_ITEMS,
+                )
             )
         doctype = _doctype(path)
         return doctype in _PREFIXES or doctype in ("Country", "Item")
@@ -166,6 +185,8 @@ class FakeDocuments:
             return self._cancel_method(json.loads(request.content))
         if path.endswith(_UPDATE_STATUS):
             return self._update_status(json.loads(request.content))
+        if path.endswith(_UPDATE_ITEMS):
+            return self._update_items(json.loads(request.content))
         doctype = _doctype(path)
         name = _name(path)
         if request.method == "GET" and name is None:
@@ -240,6 +261,15 @@ class FakeDocuments:
                 left = _float(billed["qty"]) - self._returned(linked)
                 if -_float(row["qty"]) > left:
                     return httpx.Response(417, json=_OVER_RETURN_BODY)
+        if doctype == "Sales Invoice" and not body.get("is_return"):
+            for row in _rows(body):
+                if row.get("so_detail") is None:
+                    continue
+                order = self.doc("Sales Order", row["sales_order"])
+                (line,) = [r for r in _rows(order) if r["name"] == row["so_detail"]]
+                billed = _float(row["qty"]) * _float(row["rate"])
+                if _float(line["billed_amt"]) + billed > _float(line["amount"]) + 0.005:
+                    return httpx.Response(417, json=_VALIDATION_BODY)
         if doctype == "Payment Entry":
             for reference in _references(body):
                 invoice = self.doc("Sales Invoice", reference["reference_name"])
@@ -361,6 +391,75 @@ class FakeDocuments:
             return httpx.Response(500, json={})
         return _ok("message", None)
 
+    def _update_items(self, body: Document) -> httpx.Response:
+        """Replace a submitted Sales Order's rows with `trans_items`, as
+        observed: Actual tax rows keep their amounts, a Completed order goes
+        back to To Deliver and Bill, a Closed one stays Closed. Refused for
+        a row below what is delivered or billed, as ERPNext refuses it."""
+        self.writes.append(("update_child_qty_rate", "Sales Order"))
+        assert body["parent_doctype"] == "Sales Order"
+        assert body["child_docname"] == "items"
+        name = str(body["parent_doctype_name"])
+        sent = json.loads(str(body["trans_items"]))
+        assert isinstance(sent, list)
+        self.item_updates.append((name, sent))
+        if self.item_refusals:
+            self.item_refusals -= 1
+            return httpx.Response(417, json=_VALIDATION_BODY)
+        order = self.doc("Sales Order", name)
+        if order["docstatus"] != _SUBMITTED:
+            return httpx.Response(417, json=_VALIDATION_BODY)
+        existing = {row["name"]: row for row in _rows(order)}
+        kept = {item["docname"] for item in sent if item.get("docname")}
+        for row_name, row in existing.items():
+            if row_name not in kept and (
+                _float(row["delivered_qty"]) or _float(row["billed_amt"])
+            ):
+                return httpx.Response(417, json=_VALIDATION_BODY)
+        rows: list[Document] = []
+        added = len(existing)
+        for item in sent:
+            if item.get("docname"):
+                row = dict(existing[item["docname"]])
+            else:
+                added += 1
+                row = {
+                    "name": f"{name}-I{added}",
+                    "item_code": item["item_code"],
+                    "warehouse": order["set_warehouse"],
+                    "delivery_date": item["delivery_date"],
+                    "delivered_qty": 0,
+                    "billed_amt": 0,
+                }
+            row["qty"] = _float(item["qty"])
+            row["rate"] = _float(item["rate"])
+            amount = (Decimal(str(row["qty"])) * Decimal(str(row["rate"]))).quantize(
+                _CENT
+            )
+            if row["qty"] < _float(row["delivered_qty"]) or float(amount) < _float(
+                row["billed_amt"]
+            ):
+                return httpx.Response(417, json=_VALIDATION_BODY)
+            row["amount"] = float(amount)
+            rows.append(row)
+        for index, row in enumerate(rows, start=1):
+            row["idx"] = index
+        order["items"] = rows
+        taxes = order.get("taxes", [])
+        assert isinstance(taxes, list)
+        net = sum((Decimal(str(r["amount"])) for r in rows), Decimal(0))
+        charged = sum((Decimal(str(t["tax_amount"])) for t in taxes), Decimal(0))
+        order["net_total"] = float(net)
+        order["total_taxes_and_charges"] = float(charged)
+        order["grand_total"] = float(net + charged)
+        if order["status"] != _CLOSED:
+            order["status"] = _delivery_status(order)
+        _progress(order)
+        if self.lost_item_updates:
+            self.lost_item_updates -= 1
+            return httpx.Response(500, json={})
+        return _ok("message", None)
+
     def _cancel(self, doctype: str, doc: Document) -> None:
         doc["docstatus"] = _CANCELLED
         if doctype == "Delivery Note":
@@ -370,14 +469,18 @@ class FakeDocuments:
         if doctype == "Sales Order":
             for row in _rows(doc):
                 row["delivered_qty"] = 0
+                row["billed_amt"] = 0
             doc["status"] = "To Deliver and Bill"
+            _progress(doc)
         if doctype == "Delivery Note":
             self._deliver(doc)
         if doctype == "Sales Invoice" and doc.get("is_return"):
             self._credit(doc)
         elif doctype == "Sales Invoice":
             doc["outstanding_amount"] = doc["grand_total"]
-            doc["status"] = "Unpaid"
+            # Observed: a zero-total invoice is Paid at once.
+            doc["status"] = "Paid" if doc["grand_total"] == 0 else "Unpaid"
+            self._bill(doc)
         if doctype == "Payment Entry":
             self._settle(doc)
 
@@ -400,6 +503,15 @@ class FakeDocuments:
             credit_note["outstanding_amount"] = float(total)
         credit_note["status"] = "Return"
 
+    def _bill(self, invoice: Document) -> None:
+        for row in _rows(invoice):
+            if row.get("so_detail") is None:
+                continue
+            order = self.doc("Sales Order", row["sales_order"])
+            (line,) = [r for r in _rows(order) if r["name"] == row["so_detail"]]
+            line["billed_amt"] = _float(line["billed_amt"]) + _float(row["amount"])
+            _progress(order)
+
     def _deliver(self, note: Document, sign: int = 1) -> None:
         for row in _rows(note):
             order = self.doc("Sales Order", row["against_sales_order"])
@@ -407,6 +519,7 @@ class FakeDocuments:
             delivered = sign * _float(row["qty"])
             line["delivered_qty"] = _float(line["delivered_qty"]) + delivered
             order["status"] = _delivery_status(order)
+            _progress(order)
 
     def _settle(self, payment: Document) -> None:
         for reference in _references(payment):
@@ -453,6 +566,18 @@ def _delivery_status(order: Document) -> str:
     rows = _rows(order)
     done = all(_float(r["delivered_qty"]) >= _float(r["qty"]) for r in rows)
     return "Completed" if done else "To Deliver and Bill"
+
+
+def _progress(order: Document) -> None:
+    """`per_billed` by amount over the net total, `per_delivered` by
+    quantity, as observed."""
+    rows = _rows(order)
+    net = sum(_float(r["amount"]) for r in rows)
+    billed = sum(_float(r["billed_amt"]) for r in rows)
+    ordered = sum(_float(r["qty"]) for r in rows)
+    delivered = sum(_float(r["delivered_qty"]) for r in rows)
+    order["per_billed"] = round(100 * billed / net, 2) if net else 100.0
+    order["per_delivered"] = round(100 * delivered / ordered, 2) if ordered else 0.0
 
 
 def _float(value: object) -> float:
