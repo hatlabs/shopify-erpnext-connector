@@ -6,8 +6,15 @@ Sales Invoice totals, an invoice's outstanding amount and status, a Sales
 Order's delivered quantities and status after a Delivery Note, and after
 its cancellation, by hand or through `frappe.client.cancel`, and a Sales
 Order's status after `update_status` closes or reopens it. A Closed Sales
-Order reserves nothing and takes no Delivery Note. Names are synthetic;
-customer data comes from the synthetic order fixtures.
+Order reserves nothing and takes no Delivery Note. A return Sales Invoice
+(`is_return`, `return_against`) takes only negative rows, and a row linked
+to the original's by `sales_invoice_item` no higher rate and no more units
+than are left to return; its `discount_amount` takes the sign of its
+amounts. Submitted with `update_outstanding_for_self` off and within the
+original's outstanding, it lowers that; otherwise the flag is set and the
+return owes its own total. A Payment Entry is refused a positive allocation
+to a return. Names are synthetic; customer data comes from the synthetic
+order fixtures.
 """
 
 import json
@@ -43,6 +50,8 @@ _VALIDATION_BODY = {"exc_type": "ValidationError", "_server_messages": "[]"}
 _SHORTFALL_BODY = {"exc_type": "NegativeStockError", "_server_messages": "[]"}
 # How Frappe answers a document against a closed Sales Order (observed).
 _CLOSED_BODY = {"exc_type": "InvalidStatusError", "_server_messages": "[]"}
+# How Frappe answers a return of more units than were billed (observed).
+_OVER_RETURN_BODY = {"exc_type": "StockOverReturnError", "_server_messages": "[]"}
 _CANCEL = "frappe.client.cancel"
 _UPDATE_STATUS = "erpnext.selling.doctype.sales_order.sales_order.update_status"
 _CLOSED = "Closed"
@@ -197,6 +206,9 @@ class FakeDocuments:
             for row in _rows(body)
         ):
             return httpx.Response(417, json=_CLOSED_BODY)
+        refused = self._refused(doctype, body)
+        if refused is not None:
+            return refused
         docs = self.docs.setdefault(doctype, [])
         key = body.get(CONNECTOR_KEY_FIELD)
         if any(d.get(CONNECTOR_KEY_FIELD) == key for d in docs):
@@ -211,6 +223,42 @@ class FakeDocuments:
             self.nameless[doctype] -= 1
             return _ok("data", {k: v for k, v in doc.items() if k != "name"})
         return _ok("data", doc)
+
+    def _refused(self, doctype: str, body: Document) -> httpx.Response | None:
+        """ERPNext's refusal of a return's rows or a refund's allocation."""
+        if doctype == "Sales Invoice" and body.get("is_return"):
+            original = self.doc("Sales Invoice", body["return_against"])
+            for row in _rows(body):
+                if _float(row["qty"]) >= 0:
+                    return httpx.Response(417, json=_VALIDATION_BODY)
+                linked = row.get("sales_invoice_item")
+                if linked is None:
+                    continue
+                (billed,) = [r for r in _rows(original) if r["name"] == linked]
+                if _float(row["rate"]) > _float(billed["rate"]):
+                    return httpx.Response(417, json=_VALIDATION_BODY)
+                left = _float(billed["qty"]) - self._returned(linked)
+                if -_float(row["qty"]) > left:
+                    return httpx.Response(417, json=_OVER_RETURN_BODY)
+        if doctype == "Payment Entry":
+            for reference in _references(body):
+                invoice = self.doc("Sales Invoice", reference["reference_name"])
+                if (
+                    invoice.get("is_return")
+                    and _float(reference["allocated_amount"]) > 0
+                ):
+                    return httpx.Response(417, json=_VALIDATION_BODY)
+        return None
+
+    def _returned(self, row_name: object) -> float:
+        """The units of an invoice row submitted returns have taken back."""
+        return -sum(
+            _float(row["qty"])
+            for doc in self.submitted("Sales Invoice")
+            if doc.get("is_return")
+            for row in _rows(doc)
+            if row.get("sales_invoice_item") == row_name
+        )
 
     def _compute(self, doc: Document) -> None:
         items = doc["items"]
@@ -227,7 +275,8 @@ class FakeDocuments:
         charged = sum((Decimal(str(t["tax_amount"])) for t in taxes), Decimal(0))
         doc["net_total"] = float(net + self.shift)
         doc["total_taxes_and_charges"] = float(charged - self.shift)
-        doc["grand_total"] = float(net + charged + self.drift)
+        discount = Decimal(str(doc.get("discount_amount") or 0))
+        doc["grand_total"] = float(net + charged - discount + self.drift)
 
     def _delete(self, doctype: str, name: object) -> httpx.Response:
         self.writes.append(("delete", doctype))
@@ -324,11 +373,32 @@ class FakeDocuments:
             doc["status"] = "To Deliver and Bill"
         if doctype == "Delivery Note":
             self._deliver(doc)
-        if doctype == "Sales Invoice":
+        if doctype == "Sales Invoice" and doc.get("is_return"):
+            self._credit(doc)
+        elif doctype == "Sales Invoice":
             doc["outstanding_amount"] = doc["grand_total"]
             doc["status"] = "Unpaid"
         if doctype == "Payment Entry":
             self._settle(doc)
+
+    def _credit(self, credit_note: Document) -> None:
+        """Lower the original's outstanding by the return, or, with
+        `update_outstanding_for_self` set or a return above the original's
+        outstanding, leave the return owing its own total."""
+        original = self.doc("Sales Invoice", credit_note["return_against"])
+        total = Decimal(str(credit_note["grand_total"]))
+        outstanding = Decimal(str(original["outstanding_amount"]))
+        for_self = credit_note.get("update_outstanding_for_self", 1)
+        if not for_self and outstanding + total >= 0:
+            left = outstanding + total
+            original["outstanding_amount"] = float(left)
+            # Not observed for an outstanding brought to 0.
+            original["status"] = "Partly Paid" if left else "Credit Note Issued"
+            credit_note["outstanding_amount"] = 0
+        else:
+            credit_note["update_outstanding_for_self"] = 1
+            credit_note["outstanding_amount"] = float(total)
+        credit_note["status"] = "Return"
 
     def _deliver(self, note: Document, sign: int = 1) -> None:
         for row in _rows(note):
@@ -339,9 +409,7 @@ class FakeDocuments:
             order["status"] = _delivery_status(order)
 
     def _settle(self, payment: Document) -> None:
-        references = payment["references"]
-        assert isinstance(references, list)
-        for reference in references:
+        for reference in _references(payment):
             invoice = self.doc("Sales Invoice", reference["reference_name"])
             left = Decimal(str(invoice["outstanding_amount"])) - Decimal(
                 str(reference["allocated_amount"])
@@ -373,6 +441,12 @@ def _rows(doc: Mapping[str, object]) -> list[Document]:
     rows = doc["items"]
     assert isinstance(rows, list)
     return rows
+
+
+def _references(payment: Mapping[str, object]) -> list[Document]:
+    references = payment["references"]
+    assert isinstance(references, list)
+    return references
 
 
 def _delivery_status(order: Document) -> str:
