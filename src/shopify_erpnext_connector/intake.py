@@ -1084,10 +1084,11 @@ def _redecide_refund(
     connection: sqlite3.Connection, read: _OrderRead, refund_id: str, now: datetime
 ) -> list[str]:
     """Make the refund's open events manual together once booking cannot
-    follow it: the order has a manual accounting event, or all the refund's
-    payments failed. Each event is decided when first recorded and a refund
-    is read in parts, so without this half a refund could be booked. Return
-    the keys made manual."""
+    follow it: the order has a manual accounting event that
+    `_has_manual_accounting` counts, or all the refund's payments failed.
+    Each event is decided when first recorded and a refund is read in parts,
+    so without this half a refund could be booked. Return the keys made
+    manual."""
     refund = next((r for r in read.refunds if r.refund_id == refund_id), None)
     if not _has_manual_accounting(connection, read.order_id) and not (
         refund is not None and _payments_all_failed(refund)
@@ -1212,12 +1213,20 @@ def _initial_status(
 
 
 def _has_manual_accounting(connection: sqlite3.Connection, order_id: str) -> bool:
-    row = connection.execute(
-        "SELECT 1 FROM order_events WHERE order_id = ? AND stream = ?"
-        " AND status = ? LIMIT 1",
+    """Whether the order has a manual payment, refund, edit or cancellation,
+    other than an event of a refund whose payments all failed: such a refund
+    moved no money, so it leaves nothing for later bookings to miss."""
+    failed = {
+        refund.refund_id
+        for refund in order_refunds(connection, order_id)
+        if _payments_all_failed(refund)
+    }
+    rows = connection.execute(
+        "SELECT json_extract(data, '$.refund') FROM order_events"
+        " WHERE order_id = ? AND stream = ? AND status = ?",
         (order_id, Stream.ACCOUNTING.value, EventStatus.MANUAL.value),
-    ).fetchone()
-    return row is not None
+    )
+    return any(refund not in failed for (refund,) in rows)
 
 
 def _booking_follows(

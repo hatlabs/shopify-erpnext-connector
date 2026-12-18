@@ -1986,9 +1986,9 @@ def test_a_refund_whose_payment_fails_after_a_pending_read_is_all_manual(
     assert manual[-1].detail == {
         "events": [
             PAIRED_AGREEMENT,
-            f"{REFUND_PAYMENT}#FAILURE",
             f"{REFUND_PAYMENT}#PENDING",
             REFUND_AGREEMENT,
+            f"{REFUND_PAYMENT}#FAILURE",
         ]
     }
 
@@ -2042,6 +2042,85 @@ def test_a_failed_refund_payment_read_before_its_agreements_is_all_manual(
     assert status_of(world, f"{REFUND_PAYMENT}#FAILURE") is EventStatus.MANUAL
     assert status_of(world, REFUND_AGREEMENT) is EventStatus.MANUAL
     assert status_of(world, PAIRED_AGREEMENT) is EventStatus.MANUAL
+
+
+RETRY_KEYS = (
+    "gid://shopify/RefundAgreement/5",
+    "gid://shopify/RefundAgreement/6",
+    "gid://shopify/OrderTransaction/11#PENDING",
+    "gid://shopify/OrderTransaction/11#SUCCESS",
+)
+FAILED_KEYS = (REFUND_AGREEMENT, PAIRED_AGREEMENT, f"{REFUND_PAYMENT}#FAILURE")
+
+
+def failed_then_retried(at: datetime, retry: str | None) -> Node:
+    """Order 1001 paid at `at` and Refund 9 a minute later, whose only
+    payment failed. With `retry` "waiting", the merchant's retry, Refund 10,
+    follows a minute later with its first agreement and its payment PENDING;
+    with "settled", a minute after that come its paired agreement and its
+    payment's SUCCESS."""
+    paid = transaction(1001, "SALE", "SUCCESS", at)
+    failed_at = at + MINUTE
+    failed = transaction(8, "REFUND", "FAILURE", failed_at, "-10.00")
+    agreements = [
+        agreement(1, "ORDER", at),
+        agreement(2, "REFUND", failed_at, refund=9),
+        agreement(3, "REFUND", failed_at, refund=9),
+    ]
+    transactions = [paid, failed]
+    refunds = [refund(9, failed_at, [failed])]
+    updated_at = failed_at
+    if retry is not None:
+        retried_at = at + 2 * MINUTE
+        waiting = transaction(11, "REFUND", "PENDING", retried_at, "-10.00")
+        agreements.append(agreement(5, "REFUND", retried_at, refund=10))
+        transactions.append(waiting)
+        listed = waiting
+        updated_at = retried_at
+        if retry == "settled":
+            updated_at = at + 3 * MINUTE
+            listed = transaction(11, "REFUND", "SUCCESS", updated_at, "-10.00")
+            agreements.append(agreement(6, "REFUND", updated_at, refund=10))
+            transactions.append(listed)
+        refunds.append(refund(10, retried_at, [listed]))
+    return order_node(
+        1001,
+        created_at=at,
+        updated_at=updated_at,
+        agreements=agreements,
+        transactions=transactions,
+        refunds=refunds,
+    )
+
+
+def test_a_retry_read_with_a_failed_refund_is_pending(world: World) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    world.shop.add(failed_then_retried(at, "settled"))
+
+    world.poll()
+
+    assert [status_of(world, key) for key in FAILED_KEYS] == [EventStatus.MANUAL] * 3
+    assert [status_of(world, key) for key in RETRY_KEYS] == [EventStatus.PENDING] * 4
+
+
+def test_a_retry_read_in_parts_after_a_failed_refund_stays_pending(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    world.shop.add(failed_then_retried(at, None))
+    world.poll()
+    assert [status_of(world, key) for key in FAILED_KEYS] == [EventStatus.MANUAL] * 3
+
+    world.shop.add(failed_then_retried(at, "waiting"))
+    world.poll(NOW + SECOND)
+    assert status_of(world, RETRY_KEYS[0]) is EventStatus.PENDING
+
+    world.shop.add(failed_then_retried(at, "settled"))
+    world.poll(NOW + 2 * SECOND)
+
+    assert [status_of(world, key) for key in RETRY_KEYS] == [EventStatus.PENDING] * 4
 
 
 def test_a_refund_read_in_parts_that_settles_stays_pending(world: World) -> None:
