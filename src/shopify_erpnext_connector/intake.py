@@ -128,6 +128,7 @@ _EDIT_AGREEMENT = "OrderEditAgreement"
 _ADDED = "ORDER"
 _RETURNED = "RETURN"
 _SHIPPING_LINE = "SHIPPING"
+_PRODUCT_LINE = "PRODUCT"
 
 _SEARCH_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -1357,8 +1358,8 @@ def _booking_follows(
 ) -> bool:
     """Whether refund booking can follow the order change: a refund agreement
     of a refund whose payments did not all fail, an edit that only removes
-    units of an order not paid or only swaps shipping lines at no cost, a
-    refund payment or a cancellation."""
+    units of an order not paid, only swaps shipping lines at no cost or adds
+    product units (`_adds_products`), a refund payment or a cancellation."""
     if event.source is not Source.AGREEMENT:
         return True
     agreement_type = event.data.get("type")
@@ -1373,8 +1374,60 @@ def _booking_follows(
         actions = {_sale_action(sale) for sale in sales}
         if actions == {_RETURNED}:
             return not _paid(connection, read.order_id)
-        return swaps_shipping(sales)
+        return swaps_shipping(sales) or _adds_products(connection, read, sales)
     return False
+
+
+def _adds_products(
+    connection: sqlite3.Connection, read: _OrderRead, sales: Sequence[object]
+) -> bool:
+    """Whether the edit's sales add product units, none of them a custom
+    item, with nothing beside them but added shipping lines and, on an order
+    not paid, returns the removal path books. Not on an order whose
+    documents the operator accepted or whose cancellation is recorded.
+    Whether each variant is bound to an Item is left to booking."""
+    added = [sale for sale in sales if _sale_action(sale) == _ADDED]
+    products = [
+        sale
+        for sale in added
+        if isinstance(sale, dict) and sale.get("lineType") == _PRODUCT_LINE
+    ]
+    shipping = [
+        sale
+        for sale in added
+        if isinstance(sale, dict) and sale.get("lineType") == _SHIPPING_LINE
+    ]
+    returns = any(_sale_action(sale) == _RETURNED for sale in sales)
+    return (
+        bool(products)
+        and len(products) + len(shipping) == len(added)
+        and all(_sale_action(sale) in (_ADDED, _RETURNED) for sale in sales)
+        and not any(_custom_item(sale) for sale in products)
+        and not (returns and _paid(connection, read.order_id))
+        and not _accepted(connection, read.order_id)
+        and not _cancellation_recorded(connection, read.order_id)
+    )
+
+
+def _custom_item(sale: Mapping[str, object]) -> bool:
+    """Whether the product sale's line has no Shopify variant."""
+    line = sale.get("lineItem")
+    return not isinstance(line, dict) or line.get("variant") is None
+
+
+def _accepted(connection: sqlite3.Connection, order_id: str) -> bool:
+    return any(
+        entry.action == ACCEPTED_RECORD_ACTION
+        for entry in order_record(connection, order_id)
+    )
+
+
+def _cancellation_recorded(connection: sqlite3.Connection, order_id: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM order_events WHERE order_id = ? AND source = ? LIMIT 1",
+        (order_id, Source.CANCELLATION.value),
+    ).fetchone()
+    return row is not None
 
 
 def swaps_shipping(sales: Sequence[object]) -> bool:

@@ -37,13 +37,9 @@ FIXTURES = list(REFUND_FIXTURES.values())
 
 # How intake records each shape's edits, refunds and cancellations once
 # refund booking is on: pending for what booking follows (refund pairs,
-# cancellations and net-zero shipping swaps), manual otherwise.
-EDIT_MANUAL = {
-    "edit_adds_line_paid_by_second_sale",
-    "edit_adds_line_after_failed_sales",
-    "edit_adds_free_line",
-    "edit_swaps_line_manual",
-}
+# cancellations, net-zero shipping swaps, added lines and a line swapped on
+# an unpaid order), manual otherwise: the added line is a custom item.
+EDIT_MANUAL = {"edit_adds_line_after_failed_sales"}
 _PAID = {"SALE", "CAPTURE"}
 
 

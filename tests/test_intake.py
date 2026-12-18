@@ -33,6 +33,7 @@ from shopify_erpnext_connector import intake
 from shopify_erpnext_connector.config import Config
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import (
+    ACCEPTED_RECORD_ACTION,
     ORDER_POLL_OVERLAP,
     Classification,
     CustomerDataWithheld,
@@ -42,6 +43,7 @@ from shopify_erpnext_connector.intake import (
     RefundTransaction,
     Reread,
     Stream,
+    append_record,
     held_order_ids,
     order_events,
     order_record,
@@ -1712,6 +1714,12 @@ def sale_with(sale: Node, action: str) -> Node:
 EDIT = "gid://shopify/OrderEditAgreement/4"
 REMOVAL = [product_sale(1, -1, "-10.00", "RETURN")]
 ADDITION = [product_sale(5, 1, "10.00")]
+# A discount added to the placement's line: booking never follows it.
+PRICE_CHANGE = [sale_with(product_sale(1, 1, "-2.00"), "UPDATE")]
+CUSTOM_ITEM = {
+    **product_sale(5, 1, "9.00"),
+    "lineItem": {"id": "gid://shopify/LineItem/5", "sku": None, "variant": None},
+}
 # Shopify's shape when an edit swaps the shipping method: the new shipping
 # line is added and the old one returned, at the same price.
 SHIPPING_SWAP = [
@@ -1735,6 +1743,13 @@ SHIPPING_REMOVAL = [sale_with(shipping_sale(1, "-8.88", "0.00"), "RETURN")]
             "CAPTURE",
         ),
         (SHIPPING_REMOVAL, None),
+        (ADDITION, "SALE"),
+        (ADDITION, None),
+        ([product_sale(1, 2, "20.00")], "SALE"),
+        ([*ADDITION, shipping_sale(2, "8.88", "0.00")], "SALE"),
+        ([product_sale(5, 1, "0.00")], "SALE"),
+        (ADDITION + REMOVAL, None),
+        ([*SHIPPING_SWAP, *ADDITION], None),
     ],
     ids=[
         "removes units of an unpaid order",
@@ -1742,6 +1757,13 @@ SHIPPING_REMOVAL = [sale_with(shipping_sale(1, "-8.88", "0.00"), "RETURN")]
         "swaps shipping on an unpaid order",
         "swaps free shipping on a captured order",
         "removes shipping from an unpaid order",
+        "adds a line to a paid order",
+        "adds a line to an unpaid order",
+        "raises a line's quantity",
+        "adds a line and shipping",
+        "adds a free line",
+        "swaps a line on an unpaid order",
+        "swaps shipping and adds a line on an unpaid order",
     ],
 )
 def test_an_edit_booking_can_follow_is_pending(
@@ -1759,8 +1781,11 @@ def test_an_edit_booking_can_follow_is_pending(
 @pytest.mark.parametrize(
     ("sales", "paid_by"),
     [
-        (ADDITION, None),
-        (ADDITION + REMOVAL, None),
+        (ADDITION + REMOVAL, "SALE"),
+        (ADDITION + REMOVAL, "CAPTURE"),
+        ([CUSTOM_ITEM], "SALE"),
+        ([*ADDITION, CUSTOM_ITEM], None),
+        ([*ADDITION, *PRICE_CHANGE], "SALE"),
         (REMOVAL, "SALE"),
         (REMOVAL, "CAPTURE"),
         ([sale_with(product_sale(1, 1, "-2.00"), "UPDATE")], None),
@@ -1777,13 +1802,16 @@ def test_an_edit_booking_can_follow_is_pending(
             "SALE",
         ),
         ([*SHIPPING_SWAP, *REMOVAL], "SALE"),
-        ([*SHIPPING_SWAP, *ADDITION], None),
+        ([*SHIPPING_SWAP, *ADDITION], "SALE"),
         ([sale_with(shipping_sale(1, "0.00", "0.00"), "UPDATE")], None),
         (SHIPPING_REMOVAL, "SALE"),
     ],
     ids=[
-        "adds a line",
-        "adds and removes",
+        "swaps a line on a paid order",
+        "swaps a line on a captured order",
+        "adds a custom item",
+        "adds a line and a custom item",
+        "adds a line and updates another",
         "removes from a paid order",
         "removes from a captured order",
         "updates a line",
@@ -1794,7 +1822,7 @@ def test_an_edit_booking_can_follow_is_pending(
         "adds free shipping to a paid order",
         "swaps shipping at another price",
         "swaps shipping and removes from a paid order",
-        "swaps shipping and adds a line",
+        "swaps shipping and adds a line on a paid order",
         "updates shipping",
         "removes shipping from a paid order",
     ],
@@ -1814,7 +1842,84 @@ def test_an_edit_booking_cannot_follow_is_manual_without_a_problem(
     assert [e.detail for e in manual] == [{"events": [EDIT]}]
 
 
-def test_an_edit_adding_a_line_makes_a_refund_in_the_same_read_manual(
+def test_an_edit_adding_a_line_is_manual_without_refund_booking(
+    world: World,
+) -> None:
+    world.shop.add(edited(1001, CUTOVER + MINUTE, ADDITION))
+
+    world.poll()
+
+    assert status_of(world, EDIT) is EventStatus.MANUAL
+
+
+def test_an_edit_adding_a_line_after_a_manual_edit_is_manual(world: World) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    world.shop.add(
+        placed(
+            1001,
+            at,
+            updated_at=at + 2 * MINUTE,
+            agreements=[
+                agreement(1, "ORDER", at),
+                agreement(3, "ORDER_EDIT", at + MINUTE, PRICE_CHANGE),
+                agreement(4, "ORDER_EDIT", at + 2 * MINUTE, ADDITION),
+            ],
+        )
+    )
+
+    world.poll()
+
+    assert status_of(world, EDIT) is EventStatus.MANUAL
+
+
+def test_an_edit_adding_a_line_after_an_acceptance_is_manual(world: World) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    world.shop.add(placed(1001, at))
+    world.poll()
+    with store_transaction(world.store):
+        append_record(world.store, "1001", NOW, ACCEPTED_RECORD_ACTION, {})
+    world.shop.update(
+        1001,
+        at + 2 * MINUTE,
+        agreements=[
+            agreement(1, "ORDER", at),
+            agreement(4, "ORDER_EDIT", at + 2 * MINUTE, ADDITION),
+        ],
+    )
+
+    world.poll(NOW + SECOND)
+
+    assert status_of(world, EDIT) is EventStatus.MANUAL
+    assert open_problems(world.store) == []
+
+
+def test_an_edit_adding_a_line_after_a_cancellation_is_manual(world: World) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    world.shop.add(
+        placed(
+            1001,
+            at,
+            updated_at=at + 2 * MINUTE,
+            cancelled_at=at + MINUTE,
+            agreements=[
+                agreement(1, "ORDER", at),
+                agreement(4, "ORDER_EDIT", at + 2 * MINUTE, ADDITION),
+            ],
+        )
+    )
+
+    world.poll()
+
+    assert status_of(world, "gid://shopify/Order/1001#CANCELLED") is (
+        EventStatus.PENDING
+    )
+    assert status_of(world, EDIT) is EventStatus.MANUAL
+
+
+def test_a_manual_edit_makes_a_refund_in_the_same_read_manual(
     world: World,
 ) -> None:
     at = CUTOVER + MINUTE
@@ -1825,7 +1930,7 @@ def test_an_edit_adding_a_line_makes_a_refund_in_the_same_read_manual(
         at + MINUTE,
         agreements=[
             agreement(1, "ORDER", at),
-            agreement(4, "ORDER_EDIT", at + 30 * SECOND, ADDITION),
+            agreement(4, "ORDER_EDIT", at + 30 * SECOND, PRICE_CHANGE),
             agreement(2, "REFUND", at + MINUTE, refund=9),
             agreement(3, "REFUND", at + MINUTE, refund=9),
         ],
@@ -1843,7 +1948,7 @@ def test_a_refund_after_the_switch_on_an_order_with_a_manual_edit_is_manual(
     world: World,
 ) -> None:
     at = CUTOVER + MINUTE
-    world.shop.add(edited(1001, at, ADDITION))
+    world.shop.add(edited(1001, at, PRICE_CHANGE))
     world.poll()
     assert status_of(world, EDIT) is EventStatus.MANUAL
     book_refunds_from(world, at + 2 * MINUTE)
@@ -1855,7 +1960,7 @@ def test_a_refund_after_the_switch_on_an_order_with_a_manual_edit_is_manual(
         refunded_at,
         agreements=[
             agreement(1, "ORDER", at),
-            agreement(4, "ORDER_EDIT", at + MINUTE, ADDITION),
+            agreement(4, "ORDER_EDIT", at + MINUTE, PRICE_CHANGE),
             agreement(2, "REFUND", refunded_at, refund=9),
         ],
         transactions=[transaction(1001, "SALE", "SUCCESS", at), returned],
@@ -1870,7 +1975,7 @@ def test_a_refund_after_the_switch_on_an_order_with_a_manual_edit_is_manual(
 def test_a_sale_after_a_manual_event_keeps_booking(world: World) -> None:
     at = CUTOVER + MINUTE
     book_refunds_from(world, at)
-    world.shop.add(edited(1001, at, ADDITION, paid_by=None))
+    world.shop.add(edited(1001, at, PRICE_CHANGE, paid_by=None))
     world.shop.update(
         1001,
         at + 2 * MINUTE,
@@ -1932,7 +2037,7 @@ def refund_read_in_parts(
     )
     world.poll()
     if edit:
-        first.append(agreement(4, "ORDER_EDIT", at + 2 * MINUTE, ADDITION))
+        first.append(agreement(4, "ORDER_EDIT", at + 2 * MINUTE, PRICE_CHANGE))
         world.shop.update(1001, at + 2 * MINUTE, agreements=first)
         world.poll(NOW + SECOND)
     settled_at = at + 3 * MINUTE
@@ -2150,7 +2255,7 @@ def test_a_failed_refund_beside_a_manual_edit_leaves_a_later_refund_manual(
     node = failed_then_retried(at, "settled")
     agreements = node["agreements"]
     assert isinstance(agreements, list)
-    agreements.insert(3, agreement(4, "ORDER_EDIT", at + 90 * SECOND, ADDITION))
+    agreements.insert(3, agreement(4, "ORDER_EDIT", at + 90 * SECOND, PRICE_CHANGE))
     world.shop.add(node)
 
     world.poll()

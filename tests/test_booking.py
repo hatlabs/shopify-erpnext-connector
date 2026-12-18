@@ -3665,7 +3665,7 @@ def test_a_credit_note_shopify_sales_do_not_fit_is_refused(
 # fall after the switch.
 FIXTURE_CUTOVER = datetime(2026, 9, 1, tzinfo=UTC)
 FIXTURE_NOW = datetime(2026, 12, 18, tzinfo=UTC)
-# Edits that add or change a line: intake leaves them to the operator.
+# Edits that add a line: booking leaves them to the operator.
 MANUAL_EDITS = {
     "edit_adds_line_paid_by_second_sale",
     "edit_adds_line_after_failed_sales",
