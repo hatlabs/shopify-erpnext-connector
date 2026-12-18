@@ -474,6 +474,104 @@ def test_a_cancellation_is_recorded_as_manual_without_a_problem(
     assert entries[1].detail["events"] == ["gid://shopify/Order/1001#CANCELLED"]
 
 
+# Orders marked for the close check
+
+
+def close_check_due(world: World, order_id: str) -> bool:
+    row = world.store.execute(
+        "SELECT close_check_due FROM orders WHERE order_id = ?", (order_id,)
+    ).fetchone()
+    return bool(row[0])
+
+
+def test_a_placed_paid_and_fulfilled_order_is_not_marked(world: World) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(
+        placed(1001, at, fulfillments=[fulfillment(5, "SUCCESS", at + MINUTE)])
+    )
+
+    world.poll()
+
+    assert not close_check_due(world, "1001")
+
+
+@pytest.mark.parametrize("reason", ["REFUND", "ORDER_EDIT"])
+def test_a_later_agreement_marks_a_connector_owned_order(
+    world: World, reason: str
+) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(placed(1001, at))
+    world.poll()
+    assert not close_check_due(world, "1001")
+
+    world.shop.update(
+        1001,
+        at + MINUTE,
+        agreements=[agreement(1001, "ORDER", at), agreement(2, reason, at + MINUTE)],
+    )
+    world.poll(NOW + SECOND)
+
+    assert close_check_due(world, "1001")
+
+
+def test_a_refund_transaction_alone_marks_the_order(world: World) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=at,
+            transactions=[
+                transaction(1001, "SALE", "SUCCESS", at),
+                transaction(3, "REFUND", "FAILURE", at + MINUTE),
+            ],
+        )
+    )
+
+    world.poll()
+
+    assert close_check_due(world, "1001")
+
+
+def test_a_cancellation_marks_the_order(world: World) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(placed(1001, at, cancelled_at=at + MINUTE))
+
+    world.poll()
+
+    assert close_check_due(world, "1001")
+
+
+def test_an_order_read_again_is_not_marked_again(world: World) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(placed(1001, at, cancelled_at=at + MINUTE))
+    world.poll()
+    world.store.execute("UPDATE orders SET close_check_due = 0")
+
+    world.shop.update(1001, at + 2 * MINUTE)
+    world.poll(NOW + SECOND)
+
+    assert not close_check_due(world, "1001")
+
+
+def test_a_refund_of_a_pre_cutover_order_does_not_mark_it(world: World) -> None:
+    before = CUTOVER - timedelta(days=1)
+    world.shop.add(placed(1001, before, updated_at=CUTOVER + MINUTE))
+    world.poll()
+
+    world.shop.update(
+        1001,
+        CUTOVER + 2 * MINUTE,
+        agreements=[
+            agreement(1001, "ORDER", before),
+            agreement(2, "REFUND", CUTOVER + 2 * MINUTE),
+        ],
+        cancelledAt=shopify_time(CUTOVER + 2 * MINUTE),
+    )
+    world.poll(NOW + SECOND)
+
+    assert not close_check_due(world, "1001")
+
+
 # Pre-cutover orders
 
 
