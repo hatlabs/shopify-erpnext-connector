@@ -15,7 +15,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from shopify_erpnext_connector.booking import MADE_BY_HAND, RECORDED_DOCUMENTS
+from shopify_erpnext_connector.booking import (
+    MADE_BY_HAND,
+    MANUAL_RECORD_ACTION,
+    RECORDED_DOCUMENTS,
+)
 from shopify_erpnext_connector.intake import (
     OPEN_STATUSES,
     ORDER_GID_PREFIX,
@@ -46,8 +50,6 @@ from shopify_erpnext_connector.store import set_refund_booking
 
 RERUN_RECORD_ACTION = "rerun"
 SKIP_RECORD_ACTION = "skipped"
-# Intake's record entry of events left to the operator.
-MANUAL_RECORD_ACTION = "manual"
 # The order's ledger column naming each document later bookings use.
 _LEDGER_COLUMNS = {"Sales Order": "sales_order", "Sales Invoice": "sales_invoice"}
 

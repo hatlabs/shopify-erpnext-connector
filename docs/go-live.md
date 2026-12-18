@@ -39,7 +39,7 @@ Order booking needs the `[orders]` section in the configuration; with it, the co
 
 When the connector first reads an order it classifies it, and the classification stays:
 
-- **Connector-owned:** created inside an ownership period (below). The connector books its placement, payments and fulfillments, and records its edits, refunds and cancellations as manual events, which raise no problem; correct them in ERPNext by hand. While [refund booking](operations.md#refund-booking) is on, those it can follow wait as pending instead. Once they leave Shopify nothing to fulfil on the order, the connector closes its Sales Order.
+- **Connector-owned:** created inside an ownership period (below). The connector books its placement, payments and fulfillments, and records its edits, refunds and cancellations as manual events, which raise no problem; correct them in ERPNext by hand. While [refund booking](operations.md#refund-booking) is on, those it can follow are booked instead, as credit notes and refund Payment Entries. Once they leave Shopify nothing to fulfil on the order, the connector closes its Sales Order.
 - **Pre-cutover:** created outside every ownership period, before the first cutover or while orders were off. The connector books nothing for it. Its fulfillments, edits, refunds and cancellations that happen inside an ownership period are recorded as manual events, which raise no problem; the rest are skipped. Its Delivery Notes are made by hand.
 - **ERPNext-first:** see [ERPNext-first orders](#erpnext-first-orders).
 

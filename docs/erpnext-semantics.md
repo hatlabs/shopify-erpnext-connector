@@ -179,3 +179,6 @@ Observed on 2026-12-18 on the staging ERPNext: ERPNext 16.63.0, Frappe 16.65.0, 
 - `delivery_status` after a failed send, the values Error and Expired, and whether the scheduled flush resends an orphaned Not Sent row.
 - Delivery from an outgoing account that does not force its own address as sender, or with an explicit `sender`.
 - `update_child_qty_rate` on a Closed or delivered Sales Order, and cancelling a Delivery Note after its Sales Order is closed.
+- A return's `discount_amount` beside Actual tax rows: how ERPNext spreads it over the rows' net amounts and whether it touches the tax rows. The connector's credit note with a discount sets `apply_discount_on` Net Total and checks only its grand total.
+- A Pay Payment Entry allocated to only part of a return's outstanding, and two Pay Payment Entries allocated to one return.
+- A credit note whose rows link to one original row split at two rates a cent apart, as the connector books a line whose net does not divide by its quantity: the connector returns each unit at no more than the rate of the row it links to.

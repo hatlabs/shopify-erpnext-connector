@@ -1250,15 +1250,15 @@ def _booking_follows(
         actions = {_sale_action(sale) for sale in sales}
         if actions == {_RETURNED}:
             return not _paid(connection, read.order_id)
-        return _swaps_shipping(sales, actions)
+        return swaps_shipping(sales)
     return False
 
 
-def _swaps_shipping(sales: Sequence[object], actions: set[object]) -> bool:
+def swaps_shipping(sales: Sequence[object]) -> bool:
     """Whether the edit's sales add and return shipping lines, and nothing
     else, summing to zero: Shopify's shape for a changed shipping method at
     the same price."""
-    if actions != {_ADDED, _RETURNED}:
+    if {_sale_action(sale) for sale in sales} != {_ADDED, _RETURNED}:
         return False
     amounts = [
         amount

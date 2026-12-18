@@ -235,8 +235,8 @@ class OrdersConfig:
     `vat_accounts` maps every EU member state (ISO 3166 alpha-2) to the VAT
     account of sales to it; `payment_accounts` maps a Shopify gateway name
     to the account its payments go to. `poll_interval` None polls every pass.
-    `shipping_item` and `adjustment_item` are reserved for refund booking,
-    which is not built; nothing reads them but the start-up checks.
+    `shipping_item` and `adjustment_item` are the service items of a credit
+    note's returned shipping and of its adjustment to the cash refunded.
     """
 
     company: str

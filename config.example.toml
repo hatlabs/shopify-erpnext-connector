@@ -63,9 +63,10 @@ cost_center = "Main - EX"
 customer_group = "Shopify Customers"
 # The Customer of orders placed without a Shopify customer.
 default_customer = "Shopify Guest"
-# Optional, reserved for refund booking, which is not built yet: non-stock
-# service items for shipping and for refunds without item lines. Each one set
-# is checked at start; nothing else uses them.
+# Non-stock items refund booking puts on credit notes: returned shipping, and
+# amount-only refunds and what a credit note adds to reach the cash refunded.
+# Required while refund booking is on, optional otherwise; each one set is
+# checked at start.
 # shipping_item = "SHIPPING"
 # adjustment_item = "ADJUSTMENT"
 # Optional tunables; the defaults are shown.
