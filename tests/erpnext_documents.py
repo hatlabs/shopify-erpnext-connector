@@ -4,8 +4,10 @@ Documents are kept per doctype. Inserts and submits compute what booking
 reads back, as ERPNext would for the connector's bodies: Sales Order and
 Sales Invoice totals, an invoice's outstanding amount and status, a Sales
 Order's delivered quantities and status after a Delivery Note, and after
-its cancellation, by hand or through `frappe.client.cancel`. Names are
-synthetic; customer data comes from the synthetic order fixtures.
+its cancellation, by hand or through `frappe.client.cancel`, and a Sales
+Order's status after `update_status` closes or reopens it. A Closed Sales
+Order reserves nothing and takes no Delivery Note. Names are synthetic;
+customer data comes from the synthetic order fixtures.
 """
 
 import json
@@ -42,6 +44,10 @@ _SHORTFALL_BODY = {"exc_type": "NegativeStockError", "_server_messages": "[]"}
 # How Frappe answers a document against a closed Sales Order (observed).
 _CLOSED_BODY = {"exc_type": "InvalidStatusError", "_server_messages": "[]"}
 _CANCEL = "frappe.client.cancel"
+_UPDATE_STATUS = "erpnext.selling.doctype.sales_order.sales_order.update_status"
+_CLOSED = "Closed"
+# The statuses of a Sales Order whose lines reserve no stock.
+_UNRESERVED = (_CLOSED, "On Hold")
 
 
 def fake_erpnext(config: Config, documents: "FakeDocuments") -> ErpNextClient:
@@ -65,7 +71,11 @@ class FakeDocuments:
     `commit_late`, as a submit ERPNext commits after the client gave up.
     A cancel is refused for a document that is not submitted and for a
     Delivery Note against a Closed Sales Order; `lost_cancels` commits the
-    next cancels of a doctype and answers them 500.
+    next cancels of a doctype and answers them 500. A Delivery Note against a
+    Closed Sales Order is refused on insert. `update_status` closes a
+    submitted Sales Order or reopens it with status Draft; `status_refusals`
+    answers its next calls 417 with `status_refusal_type`, `lost_statuses`
+    commits them and answers 500.
     With `down` every request answers 503. `requests` lists each request's
     method and doctype. `hold`, if set, runs once a request is listed and
     before it is answered, as a slow ERPNext would."""
@@ -90,6 +100,10 @@ class FakeDocuments:
     submit_refusals: dict[str, int] = field(default_factory=dict)
     lost_submits: dict[str, int] = field(default_factory=dict)
     lost_cancels: dict[str, int] = field(default_factory=dict)
+    status_refusals: int = 0
+    status_refusal_type: str = "ValidationError"
+    lost_statuses: int = 0
+    status_updates: list[tuple[str, str]] = field(default_factory=list)
     held_submits: list[tuple[str, Document]] = field(default_factory=list)
     set_values: list[Document] = field(default_factory=list)
     writes: list[tuple[str, str]] = field(default_factory=list)
@@ -118,7 +132,9 @@ class FakeDocuments:
     def handles(request: httpx.Request) -> bool:
         path = request.url.path
         if path.startswith("/api/method/"):
-            return path.endswith(("get_time_zone", "set_value", _CANCEL))
+            return path.endswith(
+                ("get_time_zone", "set_value", _CANCEL, _UPDATE_STATUS)
+            )
         doctype = _doctype(path)
         return doctype in _PREFIXES or doctype in ("Country", "Item")
 
@@ -138,6 +154,8 @@ class FakeDocuments:
             return _ok("message", {})
         if path.endswith(_CANCEL):
             return self._cancel_method(json.loads(request.content))
+        if path.endswith(_UPDATE_STATUS):
+            return self._update_status(json.loads(request.content))
         doctype = _doctype(path)
         name = _name(path)
         if request.method == "GET" and name is None:
@@ -173,6 +191,11 @@ class FakeDocuments:
         if self.lost.get(doctype):
             self.lost[doctype] -= 1
             return httpx.Response(500, json={})
+        if doctype == "Delivery Note" and any(
+            self.doc("Sales Order", row["against_sales_order"])["status"] == _CLOSED
+            for row in _rows(body)
+        ):
+            return httpx.Response(417, json=_CLOSED_BODY)
         docs = self.docs.setdefault(doctype, [])
         key = body.get(CONNECTOR_KEY_FIELD)
         if any(d.get(CONNECTOR_KEY_FIELD) == key for d in docs):
@@ -255,7 +278,7 @@ class FakeDocuments:
         if doc["docstatus"] != _SUBMITTED:
             return httpx.Response(417, json=_VALIDATION_BODY)
         if doctype == "Delivery Note" and any(
-            self.doc("Sales Order", row["against_sales_order"])["status"] == "Closed"
+            self.doc("Sales Order", row["against_sales_order"])["status"] == _CLOSED
             for row in _rows(doc)
         ):
             return httpx.Response(417, json=_CLOSED_BODY)
@@ -264,6 +287,29 @@ class FakeDocuments:
             self.lost_cancels[doctype] -= 1
             return httpx.Response(500, json={})
         return _ok("message", doc)
+
+    def _update_status(self, body: Document) -> httpx.Response:
+        """Close, or with Draft reopen, a submitted Sales Order, as
+        `update_status` does: closing again changes nothing."""
+        self.writes.append(("update_status", "Sales Order"))
+        name, status = str(body["name"]), str(body["status"])
+        if self.status_refusals:
+            self.status_refusals -= 1
+            refusal = {"exc_type": self.status_refusal_type, "_server_messages": "[]"}
+            return httpx.Response(417, json=refusal)
+        order = self.doc("Sales Order", name)
+        if order["docstatus"] != _SUBMITTED:
+            return httpx.Response(417, json=_VALIDATION_BODY)
+        self.status_updates.append((name, status))
+        if status == _CLOSED:
+            order["status"] = _CLOSED
+        else:
+            assert status == "Draft"
+            order["status"] = _delivery_status(order)
+        if self.lost_statuses:
+            self.lost_statuses -= 1
+            return httpx.Response(500, json={})
+        return _ok("message", None)
 
     def _cancel(self, doctype: str, doc: Document) -> None:
         doc["docstatus"] = _CANCELLED
@@ -289,9 +335,7 @@ class FakeDocuments:
             (line,) = [r for r in _rows(order) if r["name"] == row["so_detail"]]
             delivered = sign * _float(row["qty"])
             line["delivered_qty"] = _float(line["delivered_qty"]) + delivered
-            rows = _rows(order)
-            done = all(_float(r["delivered_qty"]) >= _float(r["qty"]) for r in rows)
-            order["status"] = "Completed" if done else "To Deliver and Bill"
+            order["status"] = _delivery_status(order)
 
     def _settle(self, payment: Document) -> None:
         references = payment["references"]
@@ -305,7 +349,8 @@ class FakeDocuments:
             invoice["status"] = "Paid" if left == 0 else "Partly Paid"
 
     def sales_order_lines(self) -> list[Document]:
-        """Submitted Sales Orders' lines, as phase A lists them."""
+        """Submitted Sales Orders' lines, as phase A lists them: those of
+        an order Closed or On Hold reserve nothing and are not listed."""
         return [
             {
                 "name": order["name"],
@@ -318,6 +363,7 @@ class FakeDocuments:
                 "delivered_by_supplier": 0,
             }
             for order in self.submitted("Sales Order")
+            if order["status"] not in _UNRESERVED
             for row in _rows(order)
         ]
 
@@ -326,6 +372,12 @@ def _rows(doc: Mapping[str, object]) -> list[Document]:
     rows = doc["items"]
     assert isinstance(rows, list)
     return rows
+
+
+def _delivery_status(order: Document) -> str:
+    rows = _rows(order)
+    done = all(_float(r["delivered_qty"]) >= _float(r["qty"]) for r in rows)
+    return "Completed" if done else "To Deliver and Bill"
 
 
 def _float(value: object) -> float:
