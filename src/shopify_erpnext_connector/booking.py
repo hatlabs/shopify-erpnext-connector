@@ -1173,20 +1173,39 @@ def placed_line_items(
 
 
 def fulfilled_lines(
-    placed: Mapping[str, str], fulfilled: Mapping[str, object]
+    booked: Mapping[str, str], fulfilled: Mapping[str, object]
 ) -> list[tuple[str, int]]:
     """The item codes a fulfillment ships with their quantities, each once.
 
-    `placed` maps the placement's line item IDs to the item codes they were
-    booked as; `fulfilled` is the fulfillment as order intake stored it.
-    Raises `BookingBlocked` for a line item outside the placement.
+    `booked` maps the line item IDs of the placement and of the edits that
+    added units to the Sales Order to the item codes they were booked as;
+    `fulfilled` is the fulfillment as order intake stored it. Raises
+    `BookingBlocked` for a line item none of them booked.
     """
+    reasons: list[str] = []
+    quantities: dict[str, int] = {}
+    for line_id, qty in _fulfillment_lines(fulfilled):
+        code = booked.get(line_id)
+        if code is None:
+            reasons.append(
+                f"Shopify line item {line_id.rpartition('/')[2]} is not on the"
+                " order's Sales Order: neither its placement nor an edit the"
+                " connector booked adds it"
+            )
+            continue
+        quantities[code] = quantities.get(code, 0) + qty
+    if reasons:
+        raise BookingBlocked(reasons)
+    return list(quantities.items())
+
+
+def _fulfillment_lines(fulfilled: Mapping[str, object]) -> list[tuple[str, int]]:
+    """The fulfillment's line item IDs with their quantities, as listed."""
     items = fulfilled.get("fulfillmentLineItems")
     nodes = items.get("nodes") if isinstance(items, dict) else None
     if not isinstance(nodes, list) or not nodes:
         raise BookingBlocked(["Shopify's fulfillment has an unexpected shape"])
-    reasons: list[str] = []
-    quantities: dict[str, int] = {}
+    lines: list[tuple[str, int]] = []
     for node in nodes:
         line = node.get("lineItem") if isinstance(node, dict) else None
         line_id = line.get("id") if isinstance(line, dict) else None
@@ -1198,17 +1217,8 @@ def fulfilled_lines(
             or qty <= 0
         ):
             raise BookingBlocked(["Shopify's fulfillment has an unexpected shape"])
-        code = placed.get(line_id)
-        if code is None:
-            reasons.append(
-                f"Shopify line item {line_id.rpartition('/')[2]} is not in the"
-                " order's placement, so not on its Sales Order"
-            )
-            continue
-        quantities[code] = quantities.get(code, 0) + qty
-    if reasons:
-        raise BookingBlocked(reasons)
-    return list(quantities.items())
+        lines.append((line_id, qty))
+    return lines
 
 
 def allocate_delivery(
@@ -1630,6 +1640,10 @@ MADE_BY_HAND = "made by hand"
 # The record entry of a refund that waits until its payments are final.
 _WAITS = "waits"
 _WAITS_FOR_REFUND = "waits for its refund's payments to be final"
+# The record entry of a fulfillment that waits for the edits adding the
+# units it ships to be booked: `_WAITS`, and this in dry-run.
+_WOULD_WAIT = "would wait"
+_WAITS_FOR_EDIT = "waits for the edit adding its line items to be booked"
 # How long after the connector recorded a refund it may wait to be booked,
 # twice the day Shopify Payments was seen to take; then it is left manual.
 REFUND_WAIT = timedelta(hours=48)
@@ -2277,18 +2291,21 @@ class _Booking:
         )
 
     def _known_line_items(
-        self, order: StoredOrder, placement: StoredEvent, event: StoredEvent
+        self,
+        order: StoredOrder,
+        placement: StoredEvent,
+        besides: StoredEvent | None = None,
     ) -> dict[str, str]:
-        """The item code each of the order's booked line items was booked
-        as: the placement's and those edits other than `event` added."""
+        """The item code each of the order's line items on its Sales Order
+        was booked as: the placement's and those the edits other than
+        `besides` added."""
         placed = self._placed(order, placement).get(PLACED_LINE_ITEMS)
         if not isinstance(placed, dict):
             raise BookingBlocked(["The order's record names no placed line items"])
         known = {str(k): str(v) for k, v in placed.items()}
         for entry in order_record(self._connection, order.order_id):
-            if (
-                entry.action == UNITS_ADDED_RECORD_ACTION
-                and entry.detail.get("event") != event.key
+            if entry.action == UNITS_ADDED_RECORD_ACTION and (
+                besides is None or entry.detail.get("event") != besides.key
             ):
                 added = entry.detail.get(PLACED_LINE_ITEMS)
                 if isinstance(added, dict):
@@ -2411,7 +2428,9 @@ class _Booking:
         in the same pass finds the cancelled one's quantities back on the
         Sales Order. A failed event holds back the later ones, except those
         of cancelled fulfillments: a withdrawal or a cancel makes no new
-        Delivery Note, so it does not depend on the stream's order."""
+        Delivery Note, so it does not depend on the stream's order. So does
+        a fulfillment shipping a line item an open edit adds units to, which
+        waits for the edit without failing."""
         if self._dry and any(e.status is EventStatus.FAILED for e in events):
             return _Outcome.WAITING
         cancelled = {e.source_id for e in events if e.state == CANCELLED_STATE}
@@ -2424,11 +2443,21 @@ class _Booking:
             return self._withdraw(order, event, placement)
 
         held = False
+        waited = False
         for event in events:
-            if event.status not in _OPEN or (held and event.source_id not in cancelled):
+            if event.status not in _OPEN or (
+                (held or waited) and event.source_id not in cancelled
+            ):
                 continue
-            if event.state == _SUCCESS:
-                action = withdraw if event.source_id in cancelled else deliver
+            if event.state == _SUCCESS and event.source_id not in cancelled:
+                edits = self._edits_awaited(order, event)
+                if edits:
+                    self._await_edits(order, event, edits)
+                    waited = True
+                    continue
+                action = deliver
+            elif event.state == _SUCCESS:
+                action = withdraw
             elif event.state == CANCELLED_STATE:
                 action = self._cancel_delivery
             else:
@@ -2440,7 +2469,9 @@ class _Booking:
                 held = True
             elif outcome is not _Outcome.APPLIED:
                 return outcome
-        return _Outcome.FAILED if held else _Outcome.APPLIED
+        if held:
+            return _Outcome.FAILED
+        return _Outcome.WAITING if waited else _Outcome.APPLIED
 
     def _deliver(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
@@ -2623,10 +2654,42 @@ class _Booking:
     def _fulfilled_lines(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
     ) -> list[tuple[str, int]]:
-        placed = self._placed(order, placement).get(PLACED_LINE_ITEMS)
-        if not isinstance(placed, dict):
-            raise BookingBlocked(["The order's record names no placed line items"])
-        return fulfilled_lines(placed, event.data)
+        return fulfilled_lines(self._known_line_items(order, placement), event.data)
+
+    def _edits_awaited(self, order: StoredOrder, event: StoredEvent) -> list[str]:
+        """The keys of the order's open edits adding units to a line item
+        the fulfillment ships, new or already on the order."""
+        try:
+            shipped = {line_id for line_id, _ in _fulfillment_lines(event.data)}
+        except BookingBlocked:
+            # Delivering it fails it for its shape.
+            return []
+        numbers = {line_id.rpartition("/")[2] for line_id in shipped}
+        return [
+            edit.key
+            for edit in order_events(self._connection, order.order_id)
+            if edit.stream is Stream.ACCOUNTING
+            and edit.status in _OPEN
+            and _edit_adds_units(edit)
+            and numbers & set(_added_line_items(edit))
+        ]
+
+    def _await_edits(
+        self, order: StoredOrder, event: StoredEvent, edits: Sequence[str]
+    ) -> None:
+        """Leave the fulfillment pending behind the edits adding its line
+        items, saying so once on the order's record, raising no problem."""
+        action = _WOULD_WAIT if self._dry else _WAITS
+        noted = any(
+            entry.action == action and entry.detail.get("event") == event.key
+            for entry in order_record(self._connection, order.order_id)
+        )
+        if not noted:
+            self._record(
+                order,
+                action,
+                {"event": event.key, "outcome": _WAITS_FOR_EDIT, "edits": list(edits)},
+            )
 
     def _dry_run_left(
         self, order: StoredOrder, placement: StoredEvent

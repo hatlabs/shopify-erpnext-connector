@@ -17,6 +17,7 @@ from order_fixtures import (
     Node,
     agreement,
     fulfillment,
+    line_item,
     order_gid,
     order_node,
     other_sale,
@@ -54,6 +55,7 @@ from shopify_erpnext_connector.booking import (
     split_rate,
     totals_match,
 )
+from shopify_erpnext_connector.closing import close_finished_orders
 from shopify_erpnext_connector.config import Config, Environment, OrdersConfig
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
@@ -62,7 +64,6 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.intake import (
     EventStatus,
-    Source,
     append_record,
     is_order_change,
     order_events,
@@ -1826,7 +1827,8 @@ def test_a_fulfilled_line_not_on_the_sales_order_is_flagged(world: World) -> Non
     assert world.erpnext.of("Delivery Note") == []
     (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
     assert problem.details["Reason"] == (
-        "Shopify line item 7 is not in the order's placement, so not on its Sales Order"
+        "Shopify line item 7 is not on the order's Sales Order: neither its"
+        " placement nor an edit the connector booked adds it"
     )
 
 
@@ -2529,6 +2531,8 @@ class Refunds:
         self.agreements: list[Node] = [agreement(1001, "ORDER", CREATED, DOMESTIC)]
         self.transactions: list[Node] = [sale_event(1)] if paid else []
         self.refunds: list[Node] = []
+        self.fulfillments: list[Node] = []
+        self.line_items: list[Node] | None = None
         self.cancelled_at: datetime | None = None
         self.country = "FI"
         with store_transaction(world.store):
@@ -2546,7 +2550,9 @@ class Refunds:
                 cancelled_at=self.cancelled_at,
                 agreements=self.agreements,
                 transactions=self.transactions,
+                fulfillments=self.fulfillments,
                 refunds=self.refunds,
+                line_items=self.line_items,
                 country=self.country,
             )
         )
@@ -4065,6 +4071,233 @@ def test_dry_run_writes_nothing_for_an_edit_adding_units(tmp_path: Path) -> None
         world.store.close()
 
 
+# Delivering the units an edit adds
+
+SHIPS = EDITED + MINUTE
+BOTH_LINES = [(1, 2), (2, 1)]
+
+
+def ship(order: Refunds, lines: list[tuple[int, int]]) -> None:
+    """Fulfillment 1 of `lines` at SHIPS, read with the order's next read."""
+    order.fulfillments.append(shipped(1, lines, at=SHIPS))
+
+
+def custom_sale(n: int, amount: str) -> Node:
+    sale = product_sale(n, 1, amount)
+    line_id = f"gid://shopify/LineItem/{n}"
+    sale["lineItem"] = {"id": line_id, "sku": None, "variant": None}
+    return sale
+
+
+def test_a_fulfillment_ships_original_and_added_lines_on_one_delivery_note(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, NEW_LINE, paid="26.52")
+    world.run(EDITED + 2 * MINUTE)
+    ship(order, BOTH_LINES)
+    order.read(EDITED + 3 * MINUTE)
+
+    result = world.run(EDITED + 4 * MINUTE)
+
+    assert result == BookingPass(progressed=(ORDER_ID,))
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    (note,) = world.erpnext.submitted("Delivery Note")
+    so = sales_order["name"]
+    assert rows_of(note) == [
+        (item(1), 1, so, f"{so}-I1"),
+        (item(1), 1, so, f"{so}-I2"),
+        (item(2), 1, so, _items(sales_order)[2]["name"]),
+    ]
+    assert sales_order["status"] == "Completed"
+    (delivered,) = entries(world, "delivered")
+    assert delivered["lines"] == [[item(1), 2], [item(2), 1]]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
+def test_a_fulfillment_read_with_the_edit_adding_its_line_books_after_it(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    ship(order, BOTH_LINES)
+    add_edit(order, NEW_LINE, paid="26.52")
+
+    result = world.run(EDITED + 2 * MINUTE)
+
+    assert result == BookingPass(progressed=(ORDER_ID,))
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert [row["item_code"] for row in _items(note)] == [item(1), item(1), item(2)]
+    actions = world.actions()
+    assert actions.index("billed") < actions.index("delivered")
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
+def test_a_fulfillment_waits_silently_for_a_failed_edit_adding_its_line(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    ship(order, BOTH_LINES)
+    add_edit(order, NEW_LINE, paid="26.52")
+    world.erpnext.item_refusals = 2
+
+    world.run(EDITED + 2 * MINUTE)
+    result = world.run(EDITED + 3 * MINUTE)
+
+    assert result == BookingPass(failed=(ORDER_ID,))
+    assert world.statuses()[EDIT_KEY] is EventStatus.FAILED
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+    assert world.erpnext.of("Delivery Note") == []
+    assert [p.kind for p in open_problems(world.store)] == [
+        ProblemKind.ORDER_EVENT_FAILED
+    ]
+    (waits,) = entries(world, "waits")
+    assert waits == {
+        "event": fulfillment_key(1),
+        "outcome": "waits for the edit adding its line items to be booked",
+        "edits": [EDIT_KEY],
+    }
+
+    result = world.run(EDITED + 4 * MINUTE)
+
+    assert result == BookingPass(progressed=(ORDER_ID,))
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert [row["item_code"] for row in _items(note)] == [item(1), item(1), item(2)]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
+def test_a_fulfillment_of_a_raised_quantity_waits_for_its_failed_edit(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    ship(order, [(1, 3)])
+    add_edit(order, [taxed_sale(1, 1, "18.00", "3.65")], paid="18.00")
+    world.erpnext.item_refusals = 1
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+    assert world.erpnext.of("Delivery Note") == []
+
+    world.run(EDITED + 3 * MINUTE)
+
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    (note,) = world.erpnext.submitted("Delivery Note")
+    so = sales_order["name"]
+    assert rows_of(note) == [
+        (item(1), 1, so, f"{so}-I1"),
+        (item(1), 2, so, f"{so}-I2"),
+    ]
+    assert sales_order["status"] == "Completed"
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
+def test_a_fulfillment_of_an_added_custom_item_fails_as_before(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    ship(order, [(1, 2), (7, 1)])
+    add_edit(order, [custom_sale(7, "5.00")], paid="5.00")
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert world.statuses()[EDIT_KEY] is EventStatus.MANUAL
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.FAILED
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"] == (
+        "Shopify line item 7 is not on the order's Sales Order: neither its"
+        " placement nor an edit the connector booked adds it"
+    )
+
+
+def test_a_fulfillment_of_a_line_a_skipped_edit_adds_fails_as_before(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    ship(order, BOTH_LINES)
+    add_edit(order, NEW_LINE, paid="26.52")
+    world.erpnext.item_refusals = 1
+    world.run(EDITED + 2 * MINUTE)
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+    (edit,) = [e for e in order_events(world.store, ORDER_ID) if e.key == EDIT_KEY]
+
+    skip_event(world.store, ORDER_ID, edit, "booked by hand", EDITED, "alice")
+    world.run(EDITED + 3 * MINUTE)
+
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.FAILED
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert "Shopify line item 2 is not on" in problem.details["Reason"]
+    assert world.erpnext.of("Delivery Note") == []
+
+
+def test_dry_run_records_once_that_a_fulfillment_would_wait_for_its_edit(
+    tmp_path: Path,
+) -> None:
+    world = World(tmp_path / "connector.sqlite3", mode=OrderMode.DRY_RUN)
+    try:
+        order = Refunds(world)
+        world.run()
+        ship(order, BOTH_LINES)
+        add_edit(order, NEW_LINE, paid="26.52")
+
+        world.run(EDITED + 2 * MINUTE)
+        world.run(EDITED + 3 * MINUTE)
+
+        assert world.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+        (waits,) = entries(world, "would wait")
+        assert waits["event"] == fulfillment_key(1)
+        assert entries(world, "would block") == []
+        assert world.erpnext.writes == []
+        assert open_problems(world.store) == []
+    finally:
+        world.store.close()
+
+
+def test_an_added_line_shipped_after_a_reopen_lets_the_close_check_close_again(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    # One unit refunded unshipped, the other shipped: Shopify has nothing
+    # left to fulfil, and the Sales Order still holds the refunded unit.
+    order.line_items = [line_item(1, 1, 0)]
+    order.fulfillments.append(shipped(1, [(1, 1)], at=REFUNDED))
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+    world.run(REFUNDED + MINUTE)
+    close_finished_orders(world.store, world.erpnext_client, REFUNDED + MINUTE)
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    name = sales_order["name"]
+    assert sales_order["status"] == "Closed"
+
+    edited = REFUNDED + 2 * MINUTE
+    order.line_items = [line_item(1, 1, 0), line_item(2, 1, 1)]
+    add_edit(order, NEW_LINE, at=edited, paid="26.52")
+    world.run(edited + 2 * MINUTE)
+    close_finished_orders(world.store, world.erpnext_client, edited + 2 * MINUTE)
+    assert world.erpnext.doc("Sales Order", name)["status"] == "To Deliver and Bill"
+
+    order.line_items = [line_item(1, 1, 0), line_item(2, 1, 0)]
+    order.fulfillments.append(shipped(2, [(2, 1)], at=edited + 3 * MINUTE))
+    order.read(edited + 3 * MINUTE)
+    world.run(edited + 4 * MINUTE)
+    close_finished_orders(world.store, world.erpnext_client, edited + 4 * MINUTE)
+
+    _, note = world.erpnext.submitted("Delivery Note")
+    assert [row["item_code"] for row in _items(note)] == [item(2)]
+    assert world.erpnext.doc("Sales Order", name)["status"] == "Closed"
+    assert world.actions()[-1] == "closed"
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
 # Real refund, edit and cancellation shapes (tests/refund_fixtures.py)
 
 # Before every exported order, so each is connector-owned and its changes
@@ -4089,6 +4322,12 @@ SHIPPING_SWAPS = {
 def _nodes(value: object) -> list[Node]:
     assert isinstance(value, list)
     return [node for node in value if isinstance(node, dict)]
+
+
+def _line(node: Node, key: str = "lineItem") -> Node:
+    found = node[key]
+    assert isinstance(found, dict)
+    return found
 
 
 @pytest.fixture
@@ -4187,14 +4426,9 @@ def test_each_real_refund_shape_books_as_intended(
         # made by hand settles it.
         expected = [ProblemKind.ORDER_DELIVERY_FAILED]
         (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
-        assert "is not in the order's placement" in problem.details["Reason"]
+        assert "is not on the order's Sales Order" in problem.details["Reason"]
     elif fixture.shape in ADD_EDITS:
-        accounting = {
-            e.key: e.status
-            for e in order_events(world.store, order_id)
-            if e.source is not Source.FULFILLMENT
-        }
-        assert set(accounting.values()) == {EventStatus.APPLIED}, accounting
+        assert set(statuses.values()) == {EventStatus.APPLIED}, statuses
         edits = [
             placed
             for placed in _nodes(order["agreements"])
@@ -4222,11 +4456,32 @@ def test_each_real_refund_shape_books_as_intended(
         assert [i["outstanding_amount"] for i in invoices(world)] == [0.0] * (
             1 + len(edits)
         )
-        # Delivering an added line is not built yet: its fulfillment is
-        # flagged as before.
-        expected = [ProblemKind.ORDER_DELIVERY_FAILED]
-        (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
-        assert "is not in the order's placement" in problem.details["Reason"]
+        # Each fulfillment, the added lines' included, is delivered on its
+        # own Delivery Note.
+        skus = {
+            str(_line(sale)["id"]): str(_line(sale)["sku"])
+            for placed in _nodes(order["agreements"])
+            for sale in _nodes(placed["sales"])
+            if sale["lineType"] == "PRODUCT"
+        }
+        fulfillments = _nodes(order["fulfillments"])
+        notes = world.erpnext.submitted("Delivery Note")
+        assert len(notes) == len(fulfillments)
+        for shipment in fulfillments:
+            wanted: dict[str, int] = {}
+            for node in _nodes(_line(shipment, "fulfillmentLineItems")["nodes"]):
+                code = skus[str(_line(node)["id"])]
+                wanted[code] = wanted.get(code, 0) + int(Decimal(str(node["quantity"])))
+            (note,) = [
+                n
+                for n in notes
+                if n["shopify_fulfillment_id"] == str(shipment["id"]).rpartition("/")[2]
+            ]
+            got: dict[str, int] = {}
+            for row in _items(note):
+                code = str(row["item_code"])
+                got[code] = got.get(code, 0) + int(Decimal(str(row["qty"])))
+            assert got == wanted, fixture.shape
     elif fixture.shape in SHIPPING_SWAPS:
         assert set(statuses.values()) == {EventStatus.APPLIED}, statuses
         (edit,) = changes
