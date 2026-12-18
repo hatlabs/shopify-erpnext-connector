@@ -2109,6 +2109,56 @@ def test_a_retry_read_with_a_failed_refund_is_pending(world: World) -> None:
     assert [status_of(world, key) for key in RETRY_KEYS] == [EventStatus.PENDING] * 4
 
 
+def test_a_refund_after_a_manual_refund_that_moved_money_is_manual(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(refunded(1001, at))
+    world.poll()
+    assert status_of(world, f"{REFUND_PAYMENT}#SUCCESS") is EventStatus.MANUAL
+    book_refunds_from(world, at + 2 * MINUTE)
+
+    refunded_at = at + MINUTE
+    later = at + 3 * MINUTE
+    returned = transaction(8, "REFUND", "SUCCESS", refunded_at, "-10.00")
+    again = transaction(11, "REFUND", "SUCCESS", later, "-10.00")
+    world.shop.update(
+        1001,
+        later,
+        agreements=[
+            agreement(1, "ORDER", at),
+            agreement(2, "REFUND", refunded_at, refund=9),
+            agreement(3, "REFUND", refunded_at, refund=9),
+            agreement(5, "REFUND", later, refund=10),
+            agreement(6, "REFUND", later, refund=10),
+        ],
+        transactions=[transaction(1001, "SALE", "SUCCESS", at), returned, again],
+        refunds=[refund(9, refunded_at, [returned]), refund(10, later, [again])],
+    )
+    world.poll(NOW + SECOND)
+
+    keys = (*RETRY_KEYS[:2], RETRY_KEYS[3])
+    assert [status_of(world, key) for key in keys] == [EventStatus.MANUAL] * 3
+    assert open_problems(world.store) == []
+
+
+def test_a_failed_refund_beside_a_manual_edit_leaves_a_later_refund_manual(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    book_refunds_from(world, at)
+    node = failed_then_retried(at, "settled")
+    agreements = node["agreements"]
+    assert isinstance(agreements, list)
+    agreements.insert(3, agreement(4, "ORDER_EDIT", at + 90 * SECOND, ADDITION))
+    world.shop.add(node)
+
+    world.poll()
+
+    assert status_of(world, EDIT) is EventStatus.MANUAL
+    assert [status_of(world, key) for key in RETRY_KEYS] == [EventStatus.MANUAL] * 4
+
+
 def test_a_retry_read_in_parts_after_a_failed_refund_stays_pending(
     world: World,
 ) -> None:
