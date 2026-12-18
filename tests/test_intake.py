@@ -1765,6 +1765,7 @@ def test_an_edit_booking_can_follow_is_pending(
         (REMOVAL + [sale_with(product_sale(2, 1, "-2.00"), "UPDATE")], None),
         ([], None),
         ([shipping_sale(2, "8.88", "0.00")], None),
+        ([shipping_sale(2, "0.00", "0.00")], "SALE"),
         (
             [
                 shipping_sale(2, "9.99", "0.00"),
@@ -1786,6 +1787,7 @@ def test_an_edit_booking_can_follow_is_pending(
         "removes and updates",
         "no sales",
         "adds shipping",
+        "adds free shipping to a paid order",
         "swaps shipping at another price",
         "swaps shipping and removes from a paid order",
         "swaps shipping and adds a line",

@@ -1246,9 +1246,10 @@ def _booking_follows(
 
 
 def _swaps_shipping(sales: Sequence[object], actions: set[object]) -> bool:
-    """Whether the edit's sales only add and return shipping lines and sum to
-    zero: Shopify's shape for a changed shipping method at the same price."""
-    if not sales or not actions <= {_ADDED, _RETURNED}:
+    """Whether the edit's sales add and return shipping lines, and nothing
+    else, summing to zero: Shopify's shape for a changed shipping method at
+    the same price."""
+    if actions != {_ADDED, _RETURNED}:
         return False
     amounts = [
         amount
