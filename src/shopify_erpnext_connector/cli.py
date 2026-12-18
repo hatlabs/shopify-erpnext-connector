@@ -805,7 +805,9 @@ def _render_refund_booking(document: JsonObject) -> str:
     lines = [_environment_line(document), f"Refund booking: {state}"]
     manual = _field(document, "manual", list)
     if manual:
-        lines.append("Left as manual, as their refunds were waiting:")
+        lines.append(
+            "Left as manual, as their refunds or edits adding units were waiting:"
+        )
         lines += [f"  {key}" for key in manual]
     return "\n".join(lines)
 

@@ -16,9 +16,11 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from shopify_erpnext_connector.booking import (
+    BILLED_RECORD_ACTION,
     MADE_BY_HAND,
     MANUAL_RECORD_ACTION,
     RECORDED_DOCUMENTS,
+    edit_adds_units,
 )
 from shopify_erpnext_connector.intake import (
     OPEN_STATUSES,
@@ -56,7 +58,8 @@ SKIP_RECORD_ACTION = "skipped"
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
 _AFTER_SKIPPED_CHANGE = "An earlier change of the order was skipped"
 # The order's ledger column naming each document later bookings use, by
-# kind: a credit note is a Sales Invoice too, but never the order's invoice.
+# kind: a credit note is a Sales Invoice too, but never the order's invoice,
+# nor is an invoice billing an edit's added units.
 _LEDGER_COLUMNS = {"Sales Order": "sales_order", "Sales Invoice": "sales_invoice"}
 
 
@@ -302,22 +305,42 @@ def switch_refund_booking_off(
 ) -> tuple[str, ...]:
     """Switch refund booking off and record as manual the open events of
     each refund waiting for booking, one with an open agreement, so that no
-    refund is booked partly; return their keys. Other events keep their
-    status. Failures and halts left without a failed or halted event are
-    resolved, as a skip resolves them."""
+    refund is booked partly, and each open edit adding units, so that the
+    sales, captures and fulfillments waiting for it are booked, with every
+    open edit, refund and cancellation after the first, as a skip leaves
+    them; return their keys. Other events keep their status. Failures and
+    halts left without a failed or halted event are resolved, as a skip
+    resolves them."""
     set_refund_booking(connection, None)
-    rows = connection.execute(
+    refunds = connection.execute(
         "SELECT order_id, source_id, state FROM order_events e"
         " WHERE status IN (?, ?) AND json_extract(data, '$.refund') IN ("
         "  SELECT json_extract(data, '$.refund') FROM order_events"
         "  WHERE source = ? AND status IN (?, ?)"
-        "  AND json_extract(data, '$.refund') IS NOT NULL)"
-        " ORDER BY order_id, occurred_at, source_id, state",
+        "  AND json_extract(data, '$.refund') IS NOT NULL)",
         (*OPEN_STATUSES, Source.AGREEMENT.value, *OPEN_STATUSES),
     ).fetchall()
+    chosen = {(source_id, state) for _, source_id, state in refunds}
+    orders = {order_id for order_id, _, _ in refunds}
+    edited = connection.execute(
+        "SELECT DISTINCT order_id FROM order_events"
+        " WHERE status IN (?, ?) AND source = ?",
+        (*OPEN_STATUSES, Source.AGREEMENT.value),
+    ).fetchall()
     events: dict[str, list[tuple[str, str]]] = {}
-    for order_id, source_id, state in rows:
-        events.setdefault(order_id, []).append((source_id, state))
+    for order_id in sorted(orders | {row[0] for row in edited}):
+        stored = order_events(connection, order_id)
+        adding = next(
+            (e for e in stored if e.status in _OPEN and edit_adds_units(e)), None
+        )
+        picked = chosen | set(_changes_after(stored, adding, ()) if adding else ())
+        made = [
+            (e.source_id, e.state)
+            for e in stored
+            if e.status in _OPEN and (e.source_id, e.state) in picked
+        ]
+        if made:
+            events[order_id] = made
     keys: dict[str, list[str]] = {}
     for order_id, made in events.items():
         manual = make_manual(connection, order_id, made, now)
@@ -351,10 +374,16 @@ def accept_order(
         acceptance_detail(documents),
         operator=operator,
     )
-    # Later payments and deliveries are booked against the ledger's names.
+    # Later payments and deliveries are booked against the ledger's names;
+    # booking reads an edit's invoice through the acceptance itself.
+    billed = {
+        entry.detail.get("sales invoice")
+        for entry in order_record(connection, order.order_id)
+        if entry.action == BILLED_RECORD_ACTION
+    }
     for doc in documents:
         column = _LEDGER_COLUMNS.get(doc.kind)
-        if column is not None and doc.name is not None:
+        if column is not None and doc.name is not None and doc.booked not in billed:
             connection.execute(
                 f"UPDATE orders SET {column} = ? WHERE order_id = ?",
                 (doc.name, order.order_id),
