@@ -74,7 +74,11 @@ from shopify_erpnext_connector.intake import (
     stored_order,
 )
 from shopify_erpnext_connector.notify import render_body
-from shopify_erpnext_connector.order_actions import accept_order, skip_event
+from shopify_erpnext_connector.order_actions import (
+    accept_order,
+    skip_event,
+    switch_refund_booking_off,
+)
 from shopify_erpnext_connector.order_report import (
     Difference,
     OrderReport,
@@ -4551,6 +4555,44 @@ def test_a_fulfillment_of_a_line_a_skipped_edit_adds_fails_as_before(
     (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
     assert "Shopify line item 2 is not on" in problem.details["Reason"]
     assert world.erpnext.of("Delivery Note") == []
+
+
+def test_refund_booking_off_leaves_a_failed_edit_adding_units_manual(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    ship(order, BOTH_LINES)
+    add_edit(order, NEW_LINE, paid="26.52")
+    world.erpnext.item_refusals = 1
+    world.run(EDITED + 2 * MINUTE)
+    sale = "gid://shopify/OrderTransaction/500#SUCCESS"
+    statuses = world.statuses()
+    assert statuses[EDIT_KEY] is EventStatus.FAILED
+    assert statuses[sale] is EventStatus.PENDING
+    assert statuses[fulfillment_key(1)] is EventStatus.PENDING
+
+    with store_transaction(world.store):
+        manual = switch_refund_booking_off(world.store, EDITED, "alice")
+
+    assert manual == (EDIT_KEY,)
+    assert world.statuses()[EDIT_KEY] is EventStatus.MANUAL
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    (entry,) = entries(world, "manual")
+    assert entry["events"] == [EDIT_KEY]
+
+    world.run(EDITED + 3 * MINUTE)
+
+    # The sale books as an advance, and the added line fails to deliver, as
+    # for any edit left manual.
+    assert world.statuses()[sale] is EventStatus.APPLIED
+    _, second = receipts(world)
+    assert references(second) == []
+    assert world.statuses()[fulfillment_key(1)] is EventStatus.FAILED
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert "Shopify line item 2 is not on" in problem.details["Reason"]
+    assert world.erpnext.of("Delivery Note") == []
+    assert len(invoices(world)) == 1
 
 
 def test_dry_run_records_once_that_a_fulfillment_would_wait_for_its_edit(

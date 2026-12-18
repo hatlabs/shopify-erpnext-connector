@@ -2005,12 +2005,12 @@ class _Booking:
             change = is_order_change(event)
             if change and (held or self._dry):
                 # Refund booking needs order mode on: none is open in dry-run.
-                sales_held = sales_held or _edit_adds_units(event)
+                sales_held = sales_held or edit_adds_units(event)
                 continue
             if change:
                 outcome = self._book_change(order, event, placement)
                 sales_held = sales_held or (
-                    _edit_adds_units(event)
+                    edit_adds_units(event)
                     and self._status(event.source_id, event.state) in _OPEN
                 )
             elif event.source is Source.TRANSACTION:
@@ -2042,7 +2042,7 @@ class _Booking:
             sales = event.data.get("sales")
             if isinstance(sales, list) and swaps_shipping(sales):
                 return self._apply(order, event, _no_document)
-            if _edit_adds_units(event):
+            if edit_adds_units(event):
 
                 def add(order: StoredOrder, event: StoredEvent) -> _Done:
                     return self._add_units(order, event, placement)
@@ -2895,7 +2895,7 @@ class _Booking:
             for edit in order_events(self._connection, order.order_id)
             if edit.stream is Stream.ACCOUNTING
             and edit.status in _OPEN
-            and _edit_adds_units(edit)
+            and edit_adds_units(edit)
             and numbers & set(_added_line_items(edit))
         ]
 
@@ -3772,7 +3772,8 @@ def _billed_lines(event: StoredEvent) -> frozenset[str]:
     return frozenset(found)
 
 
-def _edit_adds_units(event: StoredEvent) -> bool:
+def edit_adds_units(event: StoredEvent) -> bool:
+    """Whether the event is an edit whose sales add product units."""
     sales = event.data.get("sales")
     return (
         event.data.get("type") == _EDIT_AGREEMENT
