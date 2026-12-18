@@ -33,6 +33,9 @@ from shopify_erpnext_connector.erpnext import (
 from shopify_erpnext_connector.intake import (
     FULFILLMENT_LIMIT,
     FULFILLMENT_LINE_LIMIT,
+    LINE_ITEM_LIMIT,
+    REFUND_LIMIT,
+    REFUND_TRANSACTION_LIMIT,
     TRANSACTION_LIMIT,
 )
 from shopify_erpnext_connector.problems import (
@@ -249,9 +252,12 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         how_it_resolves=(
             "The connector reads the order again on every poll and closes this "
             "problem once a read succeeds; it then books the order as usual. "
-            "The reason says what stopped the read. An order with more than "
-            f"{TRANSACTION_LIMIT} transactions, {FULFILLMENT_LIMIT} fulfillments "
-            f"or {FULFILLMENT_LINE_LIMIT} lines in one fulfillment exceeds the "
+            "The reason says what stopped the read. An order with "
+            f"{TRANSACTION_LIMIT} or more transactions, {FULFILLMENT_LIMIT} or "
+            f"more fulfillments or {REFUND_LIMIT} or more refunds, or with more "
+            f"than {FULFILLMENT_LINE_LIMIT} lines in one fulfillment, "
+            f"{REFUND_TRANSACTION_LIMIT} transactions in one refund or "
+            f"{LINE_ITEM_LIMIT} line items, exceeds the "
             "connector's limits and stays unreadable until they change. A "
             "response in an unexpected shape is one the connector does not "
             "support, a defect for its maintainers."

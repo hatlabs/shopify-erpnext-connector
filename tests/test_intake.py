@@ -1,7 +1,9 @@
 import json
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -16,9 +18,12 @@ from order_fixtures import (
     Node,
     agreement,
     fulfillment,
+    line_item,
     order_gid,
     order_node,
     product_sale,
+    refund,
+    refund_gid,
     shopify_time,
     transaction,
 )
@@ -31,11 +36,15 @@ from shopify_erpnext_connector.intake import (
     Classification,
     CustomerDataWithheld,
     EventStatus,
+    LineItem,
+    Refund,
+    RefundTransaction,
     Reread,
     Stream,
     held_order_ids,
     order_events,
     order_record,
+    order_refunds,
     poll_orders,
     reread_order,
     stored_order,
@@ -47,7 +56,9 @@ from shopify_erpnext_connector.problems import (
 )
 from shopify_erpnext_connector.shopify import ShopifyClient, ShopifyError
 from shopify_erpnext_connector.store import (
+    MIGRATIONS,
     OrderMode,
+    migrate,
     open_store,
     order_settings,
     set_order_mode,
@@ -816,6 +827,280 @@ def test_orders_and_agreements_are_paged_fully(
     assert len(world.store.execute("SELECT * FROM orders").fetchall()) == 4
     events = order_events(world.store, "1004")
     assert [e.data["sales"] for e in events] == [sales, sales[:3], [ONE_SALE]]
+
+
+# Refunds and the order's state (step B2)
+
+
+def refunded(n: int, at: datetime, status: str = "SUCCESS") -> Node:
+    """Order `n` paid at `at` and refunded a minute later in Refund 9, whose
+    two refund agreements pair as real gateways make them."""
+    refunded_at = at + MINUTE
+    paid = transaction(n, "SALE", "SUCCESS", at)
+    returned = transaction(8, "REFUND", status, refunded_at, "-10.00")
+    return order_node(
+        n,
+        created_at=at,
+        updated_at=refunded_at,
+        agreements=[
+            agreement(1, "ORDER", at),
+            agreement(2, "REFUND", refunded_at, refund=9),
+            agreement(3, "REFUND", refunded_at, refund=9),
+        ],
+        transactions=[paid, returned],
+        refunds=[refund(9, refunded_at, [returned])],
+    )
+
+
+def event_data(world: World, key: str) -> Mapping[str, object]:
+    (event,) = [e for e in order_events(world.store, "1001") if e.key == key]
+    return event.data
+
+
+def test_both_agreements_of_a_paired_refund_carry_its_refund_id(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(refunded(1001, at))
+
+    world.poll()
+
+    data = {e.key: e.data for e in order_events(world.store, "1001")}
+    assert data["gid://shopify/OrderAgreement/1"]["refund"] is None
+    assert data["gid://shopify/RefundAgreement/2"]["refund"] == refund_gid(9)
+    assert data["gid://shopify/RefundAgreement/3"]["refund"] == refund_gid(9)
+    assert order_refunds(world.store, "1001") == [
+        Refund(
+            refund_id=refund_gid(9),
+            created_at=at + MINUTE,
+            transactions=(
+                RefundTransaction(
+                    "gid://shopify/OrderTransaction/8", "REFUND", "SUCCESS"
+                ),
+            ),
+        )
+    ]
+    assert open_problems(world.store) == []
+
+
+def test_a_refund_transaction_carries_the_refund_that_lists_it(
+    world: World,
+) -> None:
+    world.shop.add(refunded(1001, CUTOVER + MINUTE))
+
+    world.poll()
+
+    listed = event_data(world, "gid://shopify/OrderTransaction/8#SUCCESS")
+    assert listed["refund"] == refund_gid(9)
+    paid = event_data(world, "gid://shopify/OrderTransaction/1001#SUCCESS")
+    assert paid["refund"] is None
+
+
+def test_a_refund_reread_after_its_transaction_settles_shows_the_new_status(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(refunded(1001, at, status="PENDING"))
+    world.poll()
+    agreement_before = event_data(world, "gid://shopify/RefundAgreement/2")
+    statuses_before = world.statuses("1001")
+
+    settled = refunded(1001, at, status="SUCCESS")
+    world.shop.update(
+        1001,
+        at + HOUR,
+        transactions=settled["transactions"],
+        refunds=settled["refunds"],
+    )
+    world.poll(NOW + SECOND)
+
+    (stored,) = order_refunds(world.store, "1001")
+    assert [t.status for t in stored.transactions] == ["SUCCESS"]
+    assert event_data(world, "gid://shopify/RefundAgreement/2") == agreement_before
+    statuses = world.statuses("1001")
+    assert set(statuses_before) < set(statuses)
+    assert ("gid://shopify/OrderTransaction/8#SUCCESS", EventStatus.MANUAL) in (
+        statuses
+    )
+
+
+def test_a_refund_without_transactions_is_stored_with_none(world: World) -> None:
+    at = CUTOVER + MINUTE
+    # An edit that removes units makes a refund that moves no money.
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=at,
+            agreements=[
+                agreement(1, "ORDER", at),
+                agreement(2, "ORDER_EDIT", at + MINUTE),
+            ],
+            refunds=[refund(9, at + MINUTE, [])],
+        )
+    )
+
+    world.poll()
+
+    (stored,) = order_refunds(world.store, "1001")
+    assert stored.transactions == ()
+    assert event_data(world, "gid://shopify/OrderEditAgreement/2")["refund"] is None
+
+
+def test_an_order_read_stores_its_lines_fulfillments_and_net_payment(
+    world: World,
+) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=at,
+            transactions=[transaction(1, "SALE", "SUCCESS", at, "30.00")],
+            fulfillments=[fulfillment(5, "SUCCESS", at, lines=[(1, 1)])],
+            line_items=[line_item(1, 2, 1), line_item(2, 1, 0)],
+        )
+    )
+    world.poll()
+
+    order = stored_order(world.store, "1001")
+    assert order is not None
+    assert order.line_items == (
+        LineItem("gid://shopify/LineItem/1", 2, 1),
+        LineItem("gid://shopify/LineItem/2", 1, 0),
+    )
+    assert order.fulfillment_ids == ("gid://shopify/Fulfillment/5",)
+    assert order.net_payment == Decimal("30.00")
+
+    world.shop.update(
+        1001,
+        at + HOUR,
+        fulfillments=[
+            fulfillment(5, "SUCCESS", at, lines=[(1, 1)]),
+            fulfillment(6, "SUCCESS", at + HOUR, lines=[(1, 1)]),
+        ],
+        lineItems={
+            "nodes": [line_item(1, 2, 0)],
+            "pageInfo": {"hasNextPage": False},
+        },
+        netPaymentSet={"shopMoney": {"amount": "20.0", "currencyCode": "EUR"}},
+    )
+    world.poll(NOW + SECOND)
+
+    order = stored_order(world.store, "1001")
+    assert order is not None
+    assert order.line_items == (LineItem("gid://shopify/LineItem/1", 2, 0),)
+    assert order.fulfillment_ids == (
+        "gid://shopify/Fulfillment/5",
+        "gid://shopify/Fulfillment/6",
+    )
+    assert order.net_payment == Decimal("20.0")
+
+
+def test_a_refund_transaction_no_refund_lists_has_no_refund(world: World) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=at,
+            transactions=[
+                transaction(1, "SALE", "SUCCESS", at),
+                transaction(8, "REFUND", "SUCCESS", at + MINUTE, "-10.00"),
+            ],
+        )
+    )
+
+    world.poll()
+
+    assert event_data(world, "gid://shopify/OrderTransaction/8#SUCCESS")["refund"] is (
+        None
+    )
+    assert order_refunds(world.store, "1001") == []
+    assert open_problems(world.store) == []
+
+
+# The store version before refunds were kept.
+STORES_BEFORE_REFUNDS = 11
+
+
+def test_an_agreement_recorded_before_refund_ids_keeps_its_row(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "connector.sqlite3"
+    old = sqlite3.connect(path, isolation_level=None)
+    migrate(old, MIGRATIONS[:STORES_BEFORE_REFUNDS])
+    stamp = "2026-12-07T10:02:00.000000Z"
+    old.execute(
+        "INSERT INTO orders (order_id, name, created_at, updated_at,"
+        " classification, classified_at, dry_run)"
+        " VALUES ('1001', '#1001', '2026-12-07T10:01:00.000000Z', ?,"
+        " 'connector-owned', ?, 0)",
+        (stamp, stamp),
+    )
+    old.execute(
+        "INSERT INTO order_events (source_id, state, order_id, source, kind,"
+        " stream, occurred_at, recorded_at, status, data) VALUES"
+        " ('gid://shopify/RefundAgreement/2', '', '1001', 'agreement', 'REFUND',"
+        " 'accounting', ?, ?, 'manual', ?)",
+        (stamp, stamp, json.dumps({"sales": [], "type": "RefundAgreement"})),
+    )
+    old.close()
+    world = World(path)
+    query = "SELECT * FROM order_events WHERE source_id = ?"
+    agreement_id = ("gid://shopify/RefundAgreement/2",)
+    try:
+        before = world.store.execute(query, agreement_id).fetchall()
+
+        world.shop.add(refunded(1001, CUTOVER + MINUTE))
+        world.shop.update(1001, CUTOVER + HOUR)
+        world.poll(NOW + HOUR)
+
+        assert world.store.execute(query, agreement_id).fetchall() == before
+        assert len(order_refunds(world.store, "1001")) == 1
+    finally:
+        world.store.close()
+
+
+def test_an_order_with_too_many_refunds_is_unreadable(world: World) -> None:
+    at = CUTOVER + MINUTE
+    world.shop.add(
+        order_node(
+            1001,
+            created_at=at,
+            refunds=[refund(i, at, []) for i in range(intake.REFUND_LIMIT)],
+        )
+    )
+
+    world.poll()
+
+    assert stored_order(world.store, "1001") is None
+    (problem,) = world.open_of(ProblemKind.ORDER_UNREADABLE)
+    assert "more refunds" in problem.details["Reason"]
+
+
+def test_a_refund_with_too_many_transactions_is_unreadable(world: World) -> None:
+    at = CUTOVER + MINUTE
+    paged = refund(9, at, [])
+    paged["transactions"] = {"nodes": [], "pageInfo": {"hasNextPage": True}}
+    world.shop.add(order_node(1001, created_at=at, refunds=[paged]))
+
+    world.poll()
+
+    assert stored_order(world.store, "1001") is None
+    (problem,) = world.open_of(ProblemKind.ORDER_UNREADABLE)
+    assert "refund transactions" in problem.details["Reason"]
+
+
+def test_an_order_with_too_many_line_items_is_unreadable(world: World) -> None:
+    at = CUTOVER + MINUTE
+    node = order_node(1001, created_at=at)
+    node["lineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True}}
+    world.shop.add(node)
+
+    world.poll()
+
+    assert stored_order(world.store, "1001") is None
+    (problem,) = world.open_of(ProblemKind.ORDER_UNREADABLE)
+    assert "line items" in problem.details["Reason"]
+    assert world.store.execute("SELECT count(*) FROM order_events").fetchone() == (0,)
 
 
 # Failures and personal data
