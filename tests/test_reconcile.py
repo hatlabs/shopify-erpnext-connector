@@ -1422,6 +1422,39 @@ def test_skipping_a_refused_refund_skips_all_of_it_now_and_later(
     assert open_problems(world.store) == []
 
 
+SECOND_PAYMENT = "gid://shopify/OrderTransaction/9#SUCCESS"
+
+
+def test_skipping_a_credited_refunds_payment_leaves_its_other_payments(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(
+        9,
+        REFUNDED,
+        [[*ONE_UNIT, *SHIPPING_BACK]],
+        [refund_event(8), refund_event(9, amount="10.00")],
+    )
+    world.erpnext.refusals["Payment Entry"] = 1
+    world.run(REFUNDED + MINUTE)
+    statuses = world.statuses()
+    assert statuses[FIRST_AGREEMENT] is EventStatus.APPLIED
+    assert statuses[REFUND_PAYMENT] is EventStatus.FAILED
+    assert statuses[SECOND_PAYMENT] is EventStatus.PENDING
+
+    assert skip(world, REFUND_PAYMENT, SKIPPED_AT) == (REFUND_PAYMENT,)
+    world.run(SKIPPED_AT + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[REFUND_PAYMENT] is EventStatus.SKIPPED
+    assert statuses[SECOND_PAYMENT] is EventStatus.APPLIED
+    (payment,) = refund_payments(world)
+    assert payment["paid_amount"] == 10.0
+    assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
+    assert open_problems(world.store) == []
+
+
 def test_a_refund_after_a_skipped_refund_is_manual(world: World) -> None:
     order = refused_refund(world)
     skip(world, FIRST_AGREEMENT, SKIPPED_AT)

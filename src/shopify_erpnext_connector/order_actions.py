@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from shopify_erpnext_connector.booking import (
+    CREDITED_RECORD_ACTION,
     MADE_BY_HAND,
     MANUAL_RECORD_ACTION,
     RECORDED_DOCUMENTS,
@@ -220,25 +221,27 @@ def skip_event(
 
     Skipping the placement skips every open event of the order too: none
     can be booked without the connector's Sales Order, and booking skips
-    those recorded later. Skipping an event of a refund skips the refund's
-    other open events, so that no refund is booked partly, and intake skips
-    those recorded later. Skipping an edit, refund or cancellation leaves
-    the open ones after it manual, as intake leaves those recorded later:
-    the connector does not know what the operator booked for it. The
-    failures of a stream left with no failed event are resolved, and the
-    halt's problem once no event is halted.
+    those recorded later. Skipping an event of a refund before its credit
+    note is applied skips the refund's other open events, so that no refund
+    is booked partly, and intake skips those recorded later; once its
+    credit note is applied, skipping one of its payments leaves the others
+    to book. Skipping an edit, refund or cancellation leaves the open ones
+    of other changes after it manual, as intake leaves those recorded
+    later: the connector does not know what the operator booked for it.
+    The failures of a stream left with no failed event are resolved, and
+    the halt's problem once no event is halted.
     """
     events = order_events(connection, order_id)
     refund = event.data.get("refund") if is_order_change(event) else None
+    own = [
+        e.key for e in events if refund is not None and e.data.get("refund") == refund
+    ]
+    others = [e for e in events if e.key != event.key and e.status in _OPEN]
     skipped = [event]
-    if _is_placement(event) or refund is not None:
-        skipped += [
-            e
-            for e in events
-            if e.key != event.key
-            and e.status in _OPEN
-            and (refund is None or e.data.get("refund") == refund)
-        ]
+    if _is_placement(event):
+        skipped += others
+    elif isinstance(refund, str) and not _credited(connection, order_id, refund):
+        skipped += [e for e in others if e.key in own]
     for e in skipped:
         connection.execute(
             "UPDATE order_events SET status = ?, halted = 0"
@@ -247,7 +250,9 @@ def skip_event(
         )
     keys = tuple(e.key for e in skipped)
     manual = (
-        make_manual(connection, order_id, _changes_after(events, event, keys), now)
+        make_manual(
+            connection, order_id, _changes_after(events, event, [*keys, *own]), now
+        )
         if is_order_change(event)
         else []
     )
@@ -270,6 +275,14 @@ def skip_event(
             operator=operator,
         )
     return keys
+
+
+def _credited(connection: sqlite3.Connection, order_id: str, refund: str) -> bool:
+    """Whether the refund's credit note is applied."""
+    return any(
+        entry.action == CREDITED_RECORD_ACTION and entry.detail.get("refund") == refund
+        for entry in order_record(connection, order_id)
+    )
 
 
 def _changes_after(
