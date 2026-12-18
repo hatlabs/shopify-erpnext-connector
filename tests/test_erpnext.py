@@ -1197,6 +1197,24 @@ def test_close_sales_order_is_not_retried_after_a_server_error() -> None:
     assert len(recorder.requests) == 1
 
 
+def test_reopen_sales_order_sets_status_draft_as_desk_does() -> None:
+    recorder = Recorder(httpx.Response(200, json={"message": None}))
+
+    make_client(recorder).reopen_sales_order("SO-0001")
+
+    (request,) = recorder.requests
+    assert request.url.path == f"/api/method/{CLOSE_METHOD}"
+    assert json.loads(request.content) == {"status": "Draft", "name": "SO-0001"}
+
+
+def test_reopen_sales_order_is_not_retried_after_a_server_error() -> None:
+    recorder = Recorder(httpx.Response(500, json=SERVER_ERROR_BODY))
+
+    with pytest.raises(ErpNextHTTPError):
+        make_client(recorder).reopen_sales_order("SO-0001")
+    assert len(recorder.requests) == 1
+
+
 def test_cancel_calls_frappe_cancel_with_the_name_in_the_body() -> None:
     recorder = Recorder(httpx.Response(200, json={"message": None}))
 

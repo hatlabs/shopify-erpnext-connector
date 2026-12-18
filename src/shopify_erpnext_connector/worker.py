@@ -44,7 +44,10 @@ failed order read or booking is logged and retried at the next pass; it
 does not end the inventory part of the pass. An order whose event failed,
 or that ERPNext gave no answer for, waits before it is tried again, as a
 failed item does. Like pushes, booking waits for a full pass to have
-refreshed the bindings in this process.
+refreshed the bindings in this process. With orders on, booking is followed
+by the close check, which closes the Sales Orders of the orders read in the
+pass that Shopify has nothing left to fulfil on; closing moves their Items'
+Bins, so the inventory part of the pass recomputes them.
 ERPNext's time zone, in which documents are dated, is read before the first
 booking. A full pass also purges raw order payloads past their retention.
 
@@ -82,6 +85,7 @@ from shopify_erpnext_connector.bindings import (
     refresh_bindings,
 )
 from shopify_erpnext_connector.booking import book_orders
+from shopify_erpnext_connector.closing import close_finished_orders
 from shopify_erpnext_connector.config import Config
 from shopify_erpnext_connector.decisions import (
     PUSHED_ACTION,
@@ -579,6 +583,8 @@ class Worker:
         # Bindings stored before a restart may predate SKU changes.
         if self._last_full_pass_at is not None:
             self._book_orders(settings, now)
+            if settings.mode is OrderMode.ON:
+                close_finished_orders(self._connection, self._erpnext, now)
 
     def _book_orders(self, settings: OrderSettings, now: datetime) -> None:
         if self._time_zone is None:

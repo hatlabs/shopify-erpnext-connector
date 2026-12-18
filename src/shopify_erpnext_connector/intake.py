@@ -39,7 +39,8 @@ be added after the order is created. A connector-owned order's placement,
 payments and fulfillments wait as pending for booking. Edits, refunds and
 cancellations of connector-owned orders are not applied automatically: they
 are recorded as manual, in the ledger and the order's record, and raise no
-problem.
+problem; recording one marks the order for the close check, which closes its
+Sales Order once Shopify has nothing left to fulfil.
 
 Raw payloads hold customer data and are kept beside the ledger for
 `ORDER_PAYLOAD_RETENTION`. Event data, the per-order record and problems
@@ -1013,6 +1014,7 @@ def _record_order(
     _store_order_state(connection, read)
     _store_payload(connection, read, stamp)
     manual: list[Event] = []
+    changed = False
     for event in read.events:
         status = _initial_status(classification, event, periods)
         inserted = connection.execute(
@@ -1035,6 +1037,9 @@ def _record_order(
         ).rowcount
         if inserted and status is EventStatus.MANUAL:
             manual.append(event)
+        changed = changed or bool(inserted) and is_order_change(event)
+    if changed and classification is Classification.CONNECTOR_OWNED:
+        mark_close_check(connection, read.order_id)
     if manual:
         keys = [event.key for event in manual]
         append_record(connection, read.order_id, now, "manual", {"events": keys})
@@ -1072,10 +1077,22 @@ def _initial_status(
         if changes_order and _owned(periods, event.occurred_at):
             return EventStatus.MANUAL
         return EventStatus.SKIPPED
-    refund = event.source is Source.TRANSACTION and event.kind == REFUND_KIND
-    if is_later_agreement(event) or refund or event.source is Source.CANCELLATION:
+    if is_order_change(event):
         return EventStatus.MANUAL
     return EventStatus.PENDING
+
+
+def is_order_change(event: Event) -> bool:
+    """Whether the event is an edit, refund or cancellation."""
+    refund = event.source is Source.TRANSACTION and event.kind == REFUND_KIND
+    return is_later_agreement(event) or refund or event.source is Source.CANCELLATION
+
+
+def mark_close_check(connection: sqlite3.Connection, order_id: str) -> None:
+    """Have the close check look at the order the next time it is read."""
+    connection.execute(
+        "UPDATE orders SET close_check_due = 1 WHERE order_id = ?", (order_id,)
+    )
 
 
 def _owned(periods: Sequence[OrderPeriod], moment: datetime) -> bool:

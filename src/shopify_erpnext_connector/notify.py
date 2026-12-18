@@ -400,6 +400,30 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "undelivered lines reserve stock."
         ),
     ),
+    ProblemKind.ORDER_CLOSE_FAILED: KindText(
+        title="Sales Order of a finished Shopify order not closed",
+        subject_label="Shopify order",
+        what_is_wrong=(
+            "Shopify has nothing left to fulfil on this order after a "
+            "cancellation, edit or refund, so the connector asked ERPNext to "
+            "close the order's Sales Order, and ERPNext refused; the reason "
+            "gives ERPNext's error type. The Sales Order's undelivered lines "
+            "still reserve stock, which keeps the stock pushed to Shopify for "
+            "their Items that much lower."
+        ),
+        how_it_resolves=(
+            "The connector asks ERPNext to close the Sales Order again each "
+            "time it reads the order from Shopify: when the order changes "
+            "there, and on reconciliation's hourly re-reads, which include "
+            "every order with an open problem. The problem closes once ERPNext "
+            "closes the Sales Order, or once the Sales Order is Closed, "
+            "Completed or cancelled in ERPNext. ERPNext closes a Sales Order "
+            "through the connector only while the connector's ERPNext user has "
+            "submit permission on Sales Orders. Closing changes no invoice or "
+            "payment of the order. While the Sales Order stays open, its "
+            "undelivered lines reserve stock."
+        ),
+    ),
     ProblemKind.ORDER_VAT_ID: KindText(
         title="Zero-VAT EU order without a valid VAT ID",
         subject_label="Shopify order",
