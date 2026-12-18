@@ -4017,6 +4017,37 @@ def test_a_swap_on_an_unpaid_order_credits_then_bills_and_one_payment_settles_bo
     assert_balanced(world)
 
 
+def test_a_swap_retried_after_a_refused_update_credits_its_return_once(
+    world: World,
+) -> None:
+    order = Refunds(world, paid=False)
+    world.run()
+    order.refunds.append(refund(5, EDITED, []))
+    add_edit(order, [*ONE_UNIT, taxed_sale(2, 1, "25.00", "5.08")])
+    world.erpnext.item_refusals = 1
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert world.statuses()[EDIT_KEY] is EventStatus.FAILED
+    (credit_note,) = credit_notes(world)
+    (credited,) = entries(world, "credited")
+    assert credited["credit note"] == credit_note["name"]
+    assert entries(world, "units added") == []
+
+    world.run(EDITED + 3 * MINUTE)
+
+    assert [c["name"] for c in credit_notes(world)] == [credit_note["name"]]
+    assert entries(world, "credited") == [credited]
+    (added,) = entries(world, "units added")
+    assert added["lines"] == [[item(2), 1, "19.92"]]
+    _, extra = invoices(world)
+    assert extra["grand_total"] == 25.0
+    (billed,) = entries(world, "billed")
+    assert billed["sales invoice"] == extra["name"]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
 def test_a_second_edit_adding_units_gets_its_own_invoice_paid_after_the_first(
     world: World,
 ) -> None:
