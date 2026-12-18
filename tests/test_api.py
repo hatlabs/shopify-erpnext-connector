@@ -1958,8 +1958,18 @@ def test_order_shows_the_order_its_events_documents_record_and_problems(
         "halted": True,
     }
     assert body["documents"] == [
-        {"doctype": "Sales Order", "name": "SO-0001", "event": PLACEMENT},
-        {"doctype": "Sales Invoice", "name": "SI-0001", "event": PLACEMENT},
+        {
+            "doctype": "Sales Order",
+            "name": "SO-0001",
+            "event": PLACEMENT,
+            "kind": "Sales Order",
+        },
+        {
+            "doctype": "Sales Invoice",
+            "name": "SI-0001",
+            "event": PLACEMENT,
+            "kind": "Sales Invoice",
+        },
     ]
     assert body["record"] == [
         {

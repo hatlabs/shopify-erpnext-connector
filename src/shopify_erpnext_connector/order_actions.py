@@ -64,11 +64,14 @@ class LedgerEvent:
 @dataclass(frozen=True)
 class OrderDocument:
     """An ERPNext document the connector wrote for the order, and the event
-    it was written for; None for one only the order's row names."""
+    it was written for; None for one only the order's row names. `kind` is
+    what the document is to the order, as `RecordedDocument.kind` names it:
+    a credit note is a Sales Invoice of kind Credit Note."""
 
     doctype: str
     name: str
     event: str | None
+    kind: str
 
 
 @dataclass(frozen=True)
@@ -129,6 +132,7 @@ def order_documents(
                         recorded.doctype,
                         name,
                         event if isinstance(event, str) else None,
+                        recorded.kind,
                     ),
                 )
     order = stored_order(connection, order_id)
@@ -137,7 +141,9 @@ def order_documents(
         ("Sales Invoice", sales_invoice(connection, order_id)),
     ):
         if name is not None:
-            found.setdefault((doctype, name), OrderDocument(doctype, name, None))
+            found.setdefault(
+                (doctype, name), OrderDocument(doctype, name, None, doctype)
+            )
     return list(found.values())
 
 

@@ -138,12 +138,12 @@ def test_documents_come_from_the_order_and_its_booking_record(
     )
 
     assert order_documents(store, ORDER_ID) == [
-        OrderDocument("Sales Order", "SO-0001", PLACEMENT),
-        OrderDocument("Sales Invoice", "SI-0001", PLACEMENT),
-        OrderDocument("Payment Entry", "PE-1", PAYMENT),
-        OrderDocument("Delivery Note", "DN-1", FULFILLMENT),
-        OrderDocument("Sales Invoice", "SI-0002", REFUND_AGREEMENT),
-        OrderDocument("Payment Entry", "PE-2", REFUND_PAYMENT),
+        OrderDocument("Sales Order", "SO-0001", PLACEMENT, "Sales Order"),
+        OrderDocument("Sales Invoice", "SI-0001", PLACEMENT, "Sales Invoice"),
+        OrderDocument("Payment Entry", "PE-1", PAYMENT, "Payment Entry"),
+        OrderDocument("Delivery Note", "DN-1", FULFILLMENT, "Delivery Note"),
+        OrderDocument("Sales Invoice", "SI-0002", REFUND_AGREEMENT, "Credit Note"),
+        OrderDocument("Payment Entry", "PE-2", REFUND_PAYMENT, "Payment Entry"),
     ]
 
 

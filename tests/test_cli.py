@@ -2184,6 +2184,48 @@ def test_order_accept_names_a_document_none_stands_for(
     assert state.posted == [("/order/accept", {"order": ORDER_NAME})]
 
 
+def test_order_names_a_credit_note_as_one(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    refund = "gid://shopify/RefundAgreement/900"
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "order": {
+                "order_id": ORDER_ID,
+                "name": ORDER_NAME,
+                "created_at": "2026-12-01T09:00:00Z",
+                "classification": "connector_owned",
+                "dry_run": False,
+                "sales_order": "SO-0001",
+                "sales_invoice": "SI-0001",
+            },
+            "events": [],
+            "documents": [
+                {
+                    "doctype": "Sales Invoice",
+                    "name": "SI-0002",
+                    "event": refund,
+                    "kind": "Credit Note",
+                }
+            ],
+            "record": [],
+            "problems": [],
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "order", ORDER_NAME)
+
+    assert code == 0, err
+    assert f"  Credit Note SI-0002 (for {refund})" in out.splitlines()
+
+
 def test_order_accept_names_a_credit_note_as_one(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
