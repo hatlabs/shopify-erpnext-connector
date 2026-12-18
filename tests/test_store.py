@@ -287,6 +287,7 @@ ORDER_TABLES = (
     "order_payloads",
     "order_messages",
     "order_records",
+    "order_refunds",
 )
 
 
@@ -311,6 +312,11 @@ def add_order(connection: sqlite3.Connection, order_id: str, *, dry: bool) -> No
         "INSERT INTO order_records (order_id, recorded_at, action, detail)"
         " VALUES (?, ?, 'classified', '{}')",
         (order_id, stamp),
+    )
+    connection.execute(
+        "INSERT INTO order_refunds (refund_id, order_id, created_at, transactions)"
+        " VALUES (?, ?, ?, '[]')",
+        (f"gid://shopify/Refund/{order_id}", order_id, stamp),
     )
 
 
@@ -361,6 +367,7 @@ def test_order_events_survive_the_halted_migration_not_halted(
 
 STORES_WITH_PAYMENT_NOTICES = 9
 STORES_WITH_ORDER_CHANGE_NOTICES = 10
+STORES_BEFORE_REFUNDS = 11
 
 
 def test_the_payment_notice_migration_deletes_only_payment_notices(
@@ -408,6 +415,37 @@ def test_the_order_change_notice_migration_deletes_only_those_notices(
 
     rows = connection.execute("SELECT kind, subject FROM problems").fetchall()
     assert rows == [("order_vat_id", "1001")]
+    connection.close()
+
+
+def test_orders_from_before_the_refunds_migration_have_no_order_state(
+    db_path: Path,
+) -> None:
+    connection = sqlite3.connect(db_path, isolation_level=None)
+    migrate(connection, MIGRATIONS[:STORES_BEFORE_REFUNDS])
+    stamp = utc_timestamp(NOW)
+    connection.execute(
+        "INSERT INTO orders (order_id, name, created_at, updated_at,"
+        " classification, classified_at, dry_run)"
+        " VALUES (?, '#1001', ?, ?, 'connector-owned', ?, 0)",
+        (ORDER_ID, stamp, stamp, stamp),
+    )
+    connection.execute(
+        "INSERT INTO order_events (source_id, state, order_id, source, kind,"
+        " stream, occurred_at, recorded_at, status, data)"
+        " VALUES ('gid://shopify/RefundAgreement/2', '', ?, 'agreement', 'REFUND',"
+        " 'accounting', ?, ?, 'manual', '{}')",
+        (ORDER_ID, stamp, stamp),
+    )
+
+    migrate(connection, MIGRATIONS)
+
+    row = connection.execute(
+        "SELECT line_items, fulfillment_ids, net_payment FROM orders"
+    ).fetchone()
+    assert row == (None, None, None)
+    assert connection.execute("SELECT data FROM order_events").fetchall() == [("{}",)]
+    assert connection.execute("SELECT count(*) FROM order_refunds").fetchone() == (0,)
     connection.close()
 
 
