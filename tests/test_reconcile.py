@@ -1417,6 +1417,10 @@ def test_skipping_a_refused_refund_skips_all_of_it_now_and_later(
     assert [
         statuses[key] for key in (FIRST_AGREEMENT, REFUND_PAYMENT, SECOND_AGREEMENT)
     ] == [EventStatus.SKIPPED] * 3
+    assert (
+        "skipped",
+        {"event": SECOND_AGREEMENT, "outcome": "the operator skipped its refund"},
+    ) in [(e.action, e.detail) for e in order_record(world.store, ORDER_ID)]
     assert credit_notes(world) == []
     assert refund_payments(world) == []
     assert open_problems(world.store) == []
