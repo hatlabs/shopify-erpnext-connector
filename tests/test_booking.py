@@ -37,13 +37,16 @@ from shopify_erpnext_connector.booking import (
     UNANSWERED_ALERT_AFTER,
     BookingBlocked,
     BookingPass,
+    InvoiceRow,
     Parties,
     Placement,
+    RefundUnbookable,
     TaxRow,
     Totals,
     address_body,
     book_orders,
     document_key,
+    plan_credit_note,
     plan_placement,
     read_buyer,
     sales_invoice_body,
@@ -51,7 +54,7 @@ from shopify_erpnext_connector.booking import (
     split_rate,
     totals_match,
 )
-from shopify_erpnext_connector.config import Config, Environment
+from shopify_erpnext_connector.config import Config, Environment, OrdersConfig
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
     Document,
@@ -3240,6 +3243,128 @@ def test_a_refund_payment_no_refund_lists_is_left_manual(world: World) -> None:
     )
     assert refund_payments(world) == []
     assert open_problems(world.store) == []
+
+
+def test_a_refund_that_also_sells_something_is_left_manual(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    # An exchange: one unit of item 1 back, one unit of item 2 sold.
+    exchange = [*ONE_UNIT, taxed_sale(2, 1, "10.00", "2.03")]
+    order.add_refund(9, REFUNDED, [exchange], [refund_event(8, amount="8.00")])
+
+    world.run(REFUNDED + MINUTE)
+
+    assert credit_notes(world) == []
+    assert refund_payments(world) == []
+    keys = [
+        "gid://shopify/RefundAgreement/900",
+        "gid://shopify/OrderTransaction/8#SUCCESS",
+    ]
+    statuses = world.statuses()
+    assert {key: statuses[key] for key in keys} == dict.fromkeys(
+        keys, EventStatus.MANUAL
+    )
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert entry.action == "manual"
+    assert set(_strings(entry.detail["events"])) == set(keys)
+    assert entry.detail["reasons"] == ["The change sells something"]
+    assert open_problems(world.store) == []
+    # The order's later refunds are left manual too.
+    later = REFUNDED + 2 * MINUTE
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+
+    world.run(later + MINUTE)
+
+    assert world.statuses()["gid://shopify/RefundAgreement/1000"] is (
+        EventStatus.MANUAL
+    )
+    assert credit_notes(world) == []
+    assert open_problems(world.store) == []
+
+
+PLACED = {"gid://shopify/LineItem/1": item(1)}
+INVOICE_ROWS = [InvoiceRow("SII-1", item(1), Decimal("14.35"), 2, "SO-1", "SOI-1")]
+
+
+def _with_money(sale: Node, key: str, amount: str, currency: str = "EUR") -> Node:
+    return {**sale, key: {"shopMoney": {"amount": amount, "currencyCode": currency}}}
+
+
+@pytest.mark.parametrize(
+    ("sales", "vat_account", "orders", "reason"),
+    [
+        (
+            [_with_money(adjustment(1, "-5.00"), "totalTaxAmount", "-1.00")],
+            "VAT FI - EX",
+            ORDERS,
+            "A refund adjustment carries tax",
+        ),
+        (
+            [taxed_sale(1, 1, "18.00", "3.65")],
+            "VAT FI - EX",
+            ORDERS,
+            "The change sells something",
+        ),
+        (
+            [returned(taxed_sale(5, -1, "-18.00", "-3.65"))],
+            "VAT FI - EX",
+            ORDERS,
+            "Shopify line item 5 is not in the order's placement",
+        ),
+        (
+            [returned(other_sale(1, "TIP", "-1.00"))],
+            "VAT FI - EX",
+            ORDERS,
+            "The change returns a line of type TIP",
+        ),
+        (
+            ONE_UNIT,
+            None,
+            ORDERS,
+            "The refund carries tax on an order outside the EU",
+        ),
+        (
+            [
+                *ONE_UNIT,
+                _with_money(adjustment(1, "-1.00"), "totalAmount", "-1.00", "SEK"),
+            ],
+            "VAT FI - EX",
+            ORDERS,
+            "The refund's amounts are in more than one currency",
+        ),
+        (
+            SHIPPING_BACK,
+            "VAT FI - EX",
+            replace(ORDERS, shipping_item=None),
+            "orders.shipping_item is not set",
+        ),
+        (
+            [adjustment(1, "-5.00")],
+            "VAT FI - EX",
+            replace(ORDERS, adjustment_item=None),
+            "orders.adjustment_item is not set",
+        ),
+        (
+            ["not a sale"],
+            "VAT FI - EX",
+            ORDERS,
+            "Shopify's sale has an unexpected shape",
+        ),
+        (
+            [returned(taxed_sale(1, 1, "-18.00", "-3.65"))],
+            "VAT FI - EX",
+            ORDERS,
+            "Shopify's return has an unexpected quantity",
+        ),
+    ],
+)
+def test_a_credit_note_shopify_sales_do_not_fit_is_refused(
+    sales: list[object], vat_account: str | None, orders: OrdersConfig, reason: str
+) -> None:
+    with pytest.raises(RefundUnbookable) as caught:
+        plan_credit_note(sales, None, PLACED, "SI-1", INVOICE_ROWS, vat_account, orders)
+
+    assert caught.value.reasons == (reason,)
 
 
 # Real refund, edit and cancellation shapes (tests/refund_fixtures.py)
