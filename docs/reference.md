@@ -46,7 +46,7 @@ Reads are `GET` with their parameters in the query string. Mutations are `POST` 
 
 ### Order documents
 
-`/order` answers with `documents`, the ERPNext documents the connector wrote for the order. Each holds `doctype`, the ERPNext doctype; `name`; `event`, the key of the event it was written for, or null for one only the order's row names; and `kind`, what the document is to the order: `Sales Order`, `Sales Invoice`, `Credit Note`, `Payment Entry` or `Delivery Note`. A credit note is a return Sales Invoice, so its `doctype` is `Sales Invoice` and its `kind` is `Credit Note`; a refund Payment Entry has the kind `Payment Entry`.
+`/order` answers with `documents`, the ERPNext documents the connector wrote for the order. Each holds `doctype`, the ERPNext doctype; `name`; `event`, the key of the event it was written for, or null for one only the order's row names; and `kind`, what the document is to the order: `Sales Order`, `Sales Invoice`, `Credit Note`, `Payment Entry` or `Delivery Note`. A credit note is a return Sales Invoice, so its `doctype` is `Sales Invoice` and its `kind` is `Credit Note`; a refund Payment Entry has the kind `Payment Entry`. An edit that adds units has a Sales Invoice of its own, of kind `Sales Invoice`, whose `event` is the edit's key.
 
 `/order/accept` answers with `documents` too, one per document accepted: `doctype`, `kind`, `booked` (the name booked), `accepted` (the name accepted, or null for none) and `totals` (the totals accepted, by field).
 

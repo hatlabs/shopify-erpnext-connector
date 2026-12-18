@@ -56,6 +56,7 @@ from shopify_erpnext_connector.booking import (
     RECORDED_DOCUMENTS,
     REFUNDED_RECORD_ACTION,
     RETURNED_UNITS,
+    UNITS_ADDED_RECORD_ACTION,
     cents,
     differing_totals,
     document_key,
@@ -76,6 +77,7 @@ from shopify_erpnext_connector.intake import (
     CustomerDataWithheld,
     EventStatus,
     LineItem,
+    RecordEntry,
     Reread,
     Source,
     StoredEvent,
@@ -442,6 +444,10 @@ def _against_shopify(
     )
     if any(total is None for total in sold.values()) or not isinstance(placed, dict):
         return {}
+    for entry in record:
+        added = entry.detail.get(PLACED_LINE_ITEMS)
+        if entry.action == UNITS_ADDED_RECORD_ACTION and isinstance(added, dict):
+            placed = placed | added
     sales = sum((total or Decimal(0) for total in sold.values()), Decimal(0))
     tolerance = CENT * len(agreements)
     found: dict[str, str] = {}
@@ -798,49 +804,73 @@ def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]
         ),
         {},
     )
+    # The Sales Order's totals follow the last edit that added units to it.
+    sales_order_totals = next(
+        (
+            _parse_totals(e.detail.get(BOOKED_TOTALS))
+            for e in reversed(record)
+            if e.action == UNITS_ADDED_RECORD_ACTION
+        ),
+        None,
+    )
     booked: list[_Booked] = []
     for event in events:
         if event.status is not EventStatus.APPLIED or event.source_id in cancelled:
             continue
-        entry = next(
-            (
-                e
-                for e in reversed(record)
-                if e.action in RECORDED_DOCUMENTS and e.detail.get("event") == event.key
-            ),
-            None,
-        )
-        if entry is None:
+        # The latest entry of each action: an edit adding units to an unpaid
+        # order is credited and billed.
+        latest = {
+            e.action: e
+            for e in record
+            if e.action in RECORDED_DOCUMENTS and e.detail.get("event") == event.key
+        }
+        for entry in latest.values():
+            booked += _booked_by(entry, event, accepted, sales_order_totals)
+    return booked
+
+
+def _booked_by(
+    entry: RecordEntry,
+    event: StoredEvent,
+    accepted: Mapping[tuple[str, str], StandingDocument],
+    sales_order_totals: Mapping[str, Decimal] | None,
+) -> list[_Booked]:
+    """The documents the record entry of the applied event names."""
+    booked: list[_Booked] = []
+    totals = _parse_totals(entry.detail.get(BOOKED_TOTALS))
+    for recorded in RECORDED_DOCUMENTS[entry.action]:
+        name = entry.detail.get(recorded.detail)
+        if not isinstance(name, str):
             continue
-        totals = _parse_totals(entry.detail.get(BOOKED_TOTALS))
-        for recorded in RECORDED_DOCUMENTS[entry.action]:
-            name = entry.detail.get(recorded.detail)
-            if not isinstance(name, str):
-                continue
-            by_hand = entry.detail.get(MADE_BY_HAND) is True
-            doctype = recorded.doctype
-            against = entry.detail.get(_CREDIT_NOTE_DETAIL)
-            doc = _Booked(
-                doctype=doctype,
-                kind=recorded.kind,
-                booked=name,
-                name=name,
-                key=None if by_hand else document_key(event.key, recorded.kind),
-                totals=totals if doctype in _SELLING else {},
-                against=against
-                if entry.action == REFUNDED_RECORD_ACTION and isinstance(against, str)
-                else None,
+        by_hand = entry.detail.get(MADE_BY_HAND) is True
+        doctype = recorded.doctype
+        against = entry.detail.get(_CREDIT_NOTE_DETAIL)
+        doc_totals = (
+            sales_order_totals
+            if recorded.kind == _SALES_ORDER and sales_order_totals is not None
+            else totals
+        )
+        doc = _Booked(
+            doctype=doctype,
+            kind=recorded.kind,
+            booked=name,
+            name=name,
+            key=None if by_hand else document_key(event.key, recorded.kind),
+            totals=doc_totals if doctype in _SELLING else {},
+            against=against
+            if entry.action == REFUNDED_RECORD_ACTION and isinstance(against, str)
+            else None,
+        )
+        acceptance = accepted.get((doctype, name))
+        if acceptance is not None:
+            doc = replace(
+                doc,
+                name=acceptance.name,
+                key=None,
+                totals=acceptance.totals,
+                accepted=True,
             )
-            acceptance = accepted.get((doctype, name))
-            if acceptance is not None:
-                doc = replace(
-                    doc,
-                    name=acceptance.name,
-                    key=None,
-                    totals=acceptance.totals,
-                    accepted=True,
-                )
-            booked.append(doc)
+        booked.append(doc)
     return booked
 
 

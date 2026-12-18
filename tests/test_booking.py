@@ -1,5 +1,5 @@
 import html
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -62,6 +62,8 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.intake import (
     EventStatus,
+    Source,
+    append_record,
     is_order_change,
     order_events,
     order_record,
@@ -83,6 +85,7 @@ from shopify_erpnext_connector.problems import (
     get_problem,
     open_problems,
 )
+from shopify_erpnext_connector.reconcile import reconcile_orders
 from shopify_erpnext_connector.shopify import ShopifyClient
 from shopify_erpnext_connector.store import (
     OrderMode,
@@ -3659,16 +3662,420 @@ def test_a_credit_note_shopify_sales_do_not_fit_is_refused(
     assert caught.value.reasons == (reason,)
 
 
+# Edits that add units (issue 95)
+
+EDIT_KEY = "gid://shopify/OrderEditAgreement/500"
+# One unit of item 2, a line not on the placement, 21.13 net.
+NEW_LINE = [taxed_sale(2, 1, "26.52", "5.39")]
+
+
+def add_edit(
+    order: Refunds,
+    sales: list[Node],
+    *,
+    n: int = 500,
+    at: datetime = EDITED,
+    paid: str | None = None,
+) -> None:
+    """Edit `n` adding `sales` at `at`, and a SALE of `paid` a minute later
+    if given; the order read after both."""
+    order.agreements.append(agreement(n, "ORDER_EDIT", at, sales))
+    if paid is not None:
+        order.transactions.append(sale_event(n, at + MINUTE, paid))
+    order.read(at + MINUTE)
+
+
+def sales_order_rows(world: World) -> list[tuple[object, object, object]]:
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    return [(row["item_code"], row["qty"], row["rate"]) for row in _items(sales_order)]
+
+
+def invoices(world: World) -> list[Document]:
+    return [
+        i for i in world.erpnext.submitted("Sales Invoice") if not i.get("is_return")
+    ]
+
+
+def references(payment: Document) -> list[tuple[object, object]]:
+    return [
+        (reference["reference_name"], reference["allocated_amount"])
+        for reference in _nodes(payment["references"])
+    ]
+
+
+def receipts(world: World) -> list[Document]:
+    return [
+        p
+        for p in world.erpnext.submitted("Payment Entry")
+        if p["payment_type"] == "Receive"
+    ]
+
+
+def entries(world: World, action: str) -> list[Mapping[str, object]]:
+    return [e.detail for e in order_record(world.store, ORDER_ID) if e.action == action]
+
+
+def test_an_edit_adding_a_line_adds_it_to_the_sales_order_and_bills_it(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, NEW_LINE, paid="26.52")
+
+    world.run(EDITED + 2 * MINUTE)
+
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    assert sales_order_rows(world) == [
+        (item(1), 1, 14.34),
+        (item(1), 1, 14.35),
+        (item(2), 1, 21.13),
+    ]
+    # ERPNext keeps the Actual tax rows; the extra VAT is on the new invoice.
+    assert totals_of(sales_order) == (49.82, 17.31, 67.13)
+    placed, extra = invoices(world)
+    assert extra[CONNECTOR_KEY_FIELD] == document_key(EDIT_KEY, "Sales Invoice")
+    assert totals_of(extra) == (21.13, 5.39, 26.52)
+    assert taxes_of(extra) == [("VAT FI - EX", 5.39)]
+    (row,) = _items(extra)
+    assert (row["item_code"], row["qty"], row["rate"]) == (item(2), 1, 21.13)
+    assert (row["sales_order"], row["so_detail"]) == (
+        sales_order["name"],
+        _items(sales_order)[2]["name"],
+    )
+    assert (placed["outstanding_amount"], extra["outstanding_amount"]) == (0.0, 0.0)
+    _, second = receipts(world)
+    assert references(second) == [(extra["name"], 26.52)]
+    (added,) = entries(world, "units added")
+    assert added["event"] == EDIT_KEY
+    assert added["totals"] == {
+        "net_total": "49.82",
+        "total_taxes_and_charges": "17.31",
+        "grand_total": "67.13",
+    }
+    assert added["line items"] == {"gid://shopify/LineItem/2": item(2)}
+    (billed,) = entries(world, "billed")
+    assert billed["sales invoice"] == extra["name"]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_an_edit_raising_a_quantity_raises_its_sales_order_row(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, [taxed_sale(1, 1, "18.00", "3.65")], paid="18.00")
+
+    world.run(EDITED + 2 * MINUTE)
+
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    assert sales_order_rows(world) == [(item(1), 1, 14.34), (item(1), 2, 14.35)]
+    _, extra = invoices(world)
+    (row,) = _items(extra)
+    assert (row["qty"], row["rate"]) == (1, 14.35)
+    assert row["so_detail"] == _items(sales_order)[1]["name"]
+    assert extra["grand_total"] == 18.0
+    (added,) = entries(world, "units added")
+    assert added["line items"] == {}
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_refused_sales_order_update_fails_and_holds_the_sale(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, NEW_LINE, paid="26.52")
+    world.erpnext.item_refusals = 1
+
+    result = world.run(EDITED + 2 * MINUTE)
+
+    assert result == BookingPass(failed=(ORDER_ID,))
+    statuses = world.statuses()
+    assert statuses[EDIT_KEY] is EventStatus.FAILED
+    assert statuses["gid://shopify/OrderTransaction/500#SUCCESS"] is (
+        EventStatus.PENDING
+    )
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Order"] == "#1001"
+    assert problem.details["Reason"] == (
+        "ERPNext refused the Sales Order update for Shopify line item 2"
+        " (417 ValidationError)"
+    )
+    assert len(receipts(world)) == 1
+
+    world.run(EDITED + 3 * MINUTE)
+
+    _, extra = invoices(world)
+    _, second = receipts(world)
+    assert references(second) == [(extra["name"], 26.52)]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_sales_order_update_committed_unanswered_is_not_repeated(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, NEW_LINE, paid="26.52")
+    world.erpnext.lost_item_updates = 1
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert world.statuses()[EDIT_KEY] is EventStatus.PENDING
+    assert entries(world, "units added") == []
+
+    world.run(EDITED + 3 * MINUTE)
+
+    assert len(world.erpnext.item_updates) == 1
+    assert len(sales_order_rows(world)) == 3
+    assert len(entries(world, "units added")) == 1
+    assert len(invoices(world)) == 2
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert_balanced(world)
+
+
+def test_an_extra_invoice_committed_unanswered_is_found_by_its_key(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, NEW_LINE, paid="26.52")
+    world.erpnext.lost_submits["Sales Invoice"] = 1
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert world.statuses()[EDIT_KEY] is EventStatus.PENDING
+    world.erpnext.commit_late()
+    world.run(EDITED + 3 * MINUTE)
+
+    assert len(world.erpnext.of("Sales Invoice")) == 2
+    assert len(world.erpnext.item_updates) == 1
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_reconciliation_after_the_update_and_before_the_invoice_sees_no_divergence(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, NEW_LINE)
+    world.erpnext.refusals["Sales Invoice"] = 1
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert world.statuses()[EDIT_KEY] is EventStatus.FAILED
+    assert len(entries(world, "units added")) == 1
+    reconcile_orders(
+        world.store,
+        world.shopify_client,
+        world.erpnext_client,
+        world.config,
+        order_settings(world.store),
+        EDITED + 3 * MINUTE,
+    )
+    assert world.open_of(ProblemKind.ORDER_DIVERGED) == []
+
+
+def test_an_edit_adding_an_unbound_variant_fails_until_it_is_bound(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, [product_sale(3, 1, "10.00")])
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert world.statuses()[EDIT_KEY] is EventStatus.FAILED
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert problem.details["Reason"] == (
+        "Shopify line item 3: SKU TEST-ITEM-003 is not bound to an ERPNext Item"
+    )
+    assert world.erpnext.item_updates == []
+
+    world.bind(3)
+    world.run(EDITED + 3 * MINUTE)
+
+    assert sales_order_rows(world)[-1] == (item(3), 1, 10.0)
+    assert world.statuses()[EDIT_KEY] is EventStatus.APPLIED
+    assert open_problems(world.store) == []
+
+
+def _close(world: World, *, by_connector: bool) -> str:
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    sales_order["status"] = "Closed"
+    if by_connector:
+        with store_transaction(world.store):
+            append_record(
+                world.store,
+                ORDER_ID,
+                REFUNDED,
+                "closed",
+                {"sales order": sales_order["name"]},
+            )
+    return str(sales_order["name"])
+
+
+def test_an_edit_on_a_sales_order_the_connector_closed_reopens_it(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    name = _close(world, by_connector=True)
+    add_edit(order, NEW_LINE, paid="26.52")
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert world.erpnext.status_updates == [(name, "Draft")]
+    assert world.erpnext.doc("Sales Order", name)["status"] == "To Deliver and Bill"
+    assert len(sales_order_rows(world)) == 3
+    actions = world.actions()
+    assert actions.index("reopened") < actions.index("units added")
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
+def test_an_edit_on_a_sales_order_closed_by_hand_is_left_manual(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    _close(world, by_connector=False)
+    add_edit(order, NEW_LINE, paid="26.52")
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert world.statuses()[EDIT_KEY] is EventStatus.MANUAL
+    assert world.erpnext.item_updates == []
+    assert world.erpnext.status_updates == []
+    assert len(invoices(world)) == 1
+    (manual,) = entries(world, "manual")
+    assert manual["reasons"] == [
+        "The order's Sales Order was closed outside the connector"
+    ]
+    # The sale no longer waits: it books as an advance, as before.
+    assert world.statuses()["gid://shopify/OrderTransaction/500#SUCCESS"] is (
+        EventStatus.APPLIED
+    )
+    assert open_problems(world.store) == []
+
+
+def test_a_free_line_gets_a_sales_order_row_and_a_zero_invoice(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, [product_sale(2, 1, "0.00")])
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert sales_order_rows(world)[-1] == (item(2), 1, 0.0)
+    _, extra = invoices(world)
+    assert extra["grand_total"] == 0.0
+    assert extra["taxes"] == []
+    (row,) = _items(extra)
+    assert (row["item_code"], row["qty"], row["rate"]) == (item(2), 1, 0.0)
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
+def test_a_swap_on_an_unpaid_order_credits_then_bills_and_one_payment_settles_both(
+    world: World,
+) -> None:
+    order = Refunds(world, paid=False)
+    world.run()
+    swap = [*ONE_UNIT, taxed_sale(2, 1, "25.00", "5.08")]
+    order.refunds.append(refund(5, EDITED, []))
+    add_edit(order, swap, paid="53.00")
+
+    world.run(EDITED + 2 * MINUTE)
+
+    placed, extra = invoices(world)
+    (credit_note,) = credit_notes(world)
+    assert credit_note["grand_total"] == -18.0
+    assert credit_note["return_against"] == placed["name"]
+    assert extra["grand_total"] == 25.0
+    actions = world.actions()
+    assert actions.index("credited") < actions.index("units added")
+    assert actions.index("units added") < actions.index("billed")
+    (payment,) = receipts(world)
+    assert references(payment) == [(placed["name"], 28.0), (extra["name"], 25.0)]
+    assert (placed["outstanding_amount"], extra["outstanding_amount"]) == (0.0, 0.0)
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_second_edit_adding_units_gets_its_own_invoice_paid_after_the_first(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.bind(3)
+    world.run()
+    add_edit(order, NEW_LINE)
+    add_edit(order, [product_sale(3, 1, "10.00")], n=501, at=EDITED + MINUTE)
+    order.transactions.append(sale_event(20, EDITED + 2 * MINUTE, "30.00"))
+    order.read(EDITED + 2 * MINUTE)
+
+    world.run(EDITED + 3 * MINUTE)
+
+    _, first, second = invoices(world)
+    assert (first["grand_total"], second["grand_total"]) == (26.52, 10.0)
+    assert sales_order_rows(world)[2:] == [(item(2), 1, 21.13), (item(3), 1, 10.0)]
+    _, payment = receipts(world)
+    assert references(payment) == [(first["name"], 26.52), (second["name"], 3.48)]
+    assert len(entries(world, "units added")) == 2
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_skipped_edit_releases_the_sale_it_held(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    add_edit(order, NEW_LINE, paid="26.52")
+    world.erpnext.item_refusals = 1
+    world.run(EDITED + 2 * MINUTE)
+    sale = "gid://shopify/OrderTransaction/500#SUCCESS"
+    assert world.statuses()[sale] is EventStatus.PENDING
+    (edit,) = [e for e in order_events(world.store, ORDER_ID) if e.key == EDIT_KEY]
+
+    skip_event(world.store, ORDER_ID, edit, "booked by hand", EDITED, "alice")
+    world.run(EDITED + 3 * MINUTE)
+
+    assert world.statuses()[sale] is EventStatus.APPLIED
+    _, second = receipts(world)
+    assert second["paid_amount"] == 26.52
+    assert references(second) == []
+    assert len(invoices(world)) == 1
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+
+
+def test_dry_run_writes_nothing_for_an_edit_adding_units(tmp_path: Path) -> None:
+    world = World(tmp_path / "connector.sqlite3", mode=OrderMode.DRY_RUN)
+    try:
+        order = Refunds(world)
+        world.run()
+        add_edit(order, NEW_LINE, paid="26.52")
+
+        world.run(EDITED + 2 * MINUTE)
+
+        assert world.erpnext.writes == []
+        assert world.erpnext.item_updates == []
+    finally:
+        world.store.close()
+
+
 # Real refund, edit and cancellation shapes (tests/refund_fixtures.py)
 
 # Before every exported order, so each is connector-owned and its changes
 # fall after the switch.
 FIXTURE_CUTOVER = datetime(2026, 9, 1, tzinfo=UTC)
 FIXTURE_NOW = datetime(2026, 12, 18, tzinfo=UTC)
-# Edits that add a line: booking leaves them to the operator.
-MANUAL_EDITS = {
+# An edit adding a custom item: booking leaves it to the operator.
+MANUAL_EDITS = {"edit_adds_line_after_failed_sales"}
+# Edits adding product units, the swap's returned line credited first.
+ADD_EDITS = {
     "edit_adds_line_paid_by_second_sale",
-    "edit_adds_line_after_failed_sales",
     "edit_adds_free_line",
     "edit_swaps_line_manual",
 }
@@ -3778,6 +4185,45 @@ def test_each_real_refund_shape_books_as_intended(
         # The fulfillment of the line the edit added is not on the Sales
         # Order: as for any order, booking flags it, and a Delivery Note
         # made by hand settles it.
+        expected = [ProblemKind.ORDER_DELIVERY_FAILED]
+        (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+        assert "is not in the order's placement" in problem.details["Reason"]
+    elif fixture.shape in ADD_EDITS:
+        accounting = {
+            e.key: e.status
+            for e in order_events(world.store, order_id)
+            if e.source is not Source.FULFILLMENT
+        }
+        assert set(accounting.values()) == {EventStatus.APPLIED}, accounting
+        edits = [
+            placed
+            for placed in _nodes(order["agreements"])
+            if placed["__typename"] == "OrderEditAgreement"
+        ]
+        _, *extra = invoices(world)
+        assert [Decimal(str(i["grand_total"])) for i in extra] == [
+            sum(
+                (
+                    _shop_money(sale, "totalAmount")
+                    for sale in _nodes(edit["sales"])
+                    if sale["actionType"] == "ORDER"
+                ),
+                Decimal(0),
+            )
+            for edit in edits
+        ]
+        returns = any(
+            sale["actionType"] == "RETURN"
+            for edit in edits
+            for sale in _nodes(edit["sales"])
+        )
+        assert len(credit_notes(world)) == int(returns)
+        # The payments settle every invoice, the added units' included.
+        assert [i["outstanding_amount"] for i in invoices(world)] == [0.0] * (
+            1 + len(edits)
+        )
+        # Delivering an added line is not built yet: its fulfillment is
+        # flagged as before.
         expected = [ProblemKind.ORDER_DELIVERY_FAILED]
         (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
         assert "is not in the order's placement" in problem.details["Reason"]
