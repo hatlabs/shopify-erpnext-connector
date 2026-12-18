@@ -3169,6 +3169,82 @@ def test_a_refused_reopen_fails_the_delivery_and_is_retried(tmp_path: Path) -> N
     world.store.close()
 
 
+def shipped_then_closed(world: World, *, cancelled: bool) -> None:
+    """One of order 1001's 2 units shipped, the other refunded or the order
+    cancelled, and its Sales Order closed by the connector."""
+    shipped = BOOKED + SECOND
+    changes: dict[str, object] = {
+        "fulfillments": [fulfillment(1, "SUCCESS", shipped)],
+    }
+    if cancelled:
+        changes |= {
+            "cancelledAt": shopify_time(shipped),
+            "cancelReason": "CUSTOMER",
+            "lineItems": lines(current=2, unfulfilled=1),
+        }
+    else:
+        changes |= {
+            "agreements": refund_agreement(shipped),
+            "lineItems": lines(current=1, unfulfilled=0),
+        }
+    world.shopify.order_shop.update(ORDER_1, shipped, **changes)
+    world.worker.run_pass(BOOKED + POLL)
+    assert len(world.erpnext.documents.submitted("Delivery Note")) == 1
+    assert sales_order_status(world) == "Closed"
+
+
+def cancel_shipment(world: World, unfulfilled: int, current: int) -> None:
+    world.shopify.order_shop.update(
+        ORDER_1,
+        SHIPPED_LATE,
+        fulfillments=[fulfillment(1, "CANCELLED", BOOKED + SECOND, SHIPPED_LATE)],
+        lineItems=lines(current=current, unfulfilled=unfulfilled),
+    )
+
+
+def test_a_shipment_cancelled_after_the_close_reopens_the_order(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    shipped_then_closed(world, cancelled=False)
+    cancel_shipment(world, current=1, unfulfilled=1)
+
+    world.worker.run_pass(BOOKED + 2 * POLL)
+
+    (note,) = world.erpnext.documents.of("Delivery Note")
+    assert note["docstatus"] == 2
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+    assert sales_order_status(world) == "To Deliver and Bill"
+    assert close_check_due(world)
+    actions = [e.action for e in order_record(world.store, order_id(1))]
+    assert actions[-2:] == ["reopened", "cancelled"]
+    world.store.close()
+
+
+def test_a_shipment_cancelled_after_a_cancellation_closes_the_order_again(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    shipped_then_closed(world, cancelled=True)
+    cancel_shipment(world, current=2, unfulfilled=2)
+
+    world.worker.run_pass(BOOKED + 2 * POLL)
+
+    (note,) = world.erpnext.documents.of("Delivery Note")
+    assert note["docstatus"] == 2
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+    (sales_order,) = world.erpnext.documents.submitted("Sales Order")
+    name = str(sales_order["name"])
+    assert status_updates(world) == [
+        (name, "Closed"),
+        (name, "Draft"),
+        (name, "Closed"),
+    ]
+    assert not close_check_due(world)
+    assert world.shopify.available(1) == 5
+    world.store.close()
+
+
 def test_a_sales_order_closed_outside_the_connector_is_not_reopened(
     tmp_path: Path,
 ) -> None:

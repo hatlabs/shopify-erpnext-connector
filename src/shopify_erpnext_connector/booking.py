@@ -23,10 +23,11 @@ quantities to the Sales Order, before the order's other fulfillments are
 booked; one made by hand is left. Cancelled while its Delivery Note waits for
 stock, the draft is deleted. A fulfillment beyond what is left to deliver
 names the submitted Delivery Notes of the order's cancelled fulfillments,
-which a replacement fulfillment needs cancelled. A fulfillment booked after
-the connector closed the Sales Order reopens it first, since ERPNext takes
-no Delivery Note against a Closed Sales Order, and marks the order so that
-the close check closes it again; no other Sales Order is reopened.
+which a replacement fulfillment needs cancelled. A fulfillment booked, or a
+Delivery Note cancelled, after the connector closed the Sales Order reopens
+it first, since ERPNext neither takes nor cancels a Delivery Note against a
+Closed Sales Order, and marks the order so that the close check closes it
+again; no other Sales Order is reopened.
 
 Building the documents from Shopify's data is kept apart from the I/O
 that looks up and writes them. Every write is keyed (`insert_once`), so a
@@ -1392,6 +1393,18 @@ class _Booking:
                 {"event": event.key, "sales order": sales_order},
             )
 
+    def _reopen_closed(self, order: StoredOrder, event: StoredEvent) -> None:
+        """Reopen the Sales Order the connector closed, which lets no
+        Delivery Note against it be cancelled while Closed."""
+        if order.sales_order is None or not closed_by_connector(
+            self._connection, order.order_id
+        ):
+            return
+        self._doing = "Sales Order"
+        document = self._erpnext.get_doc("Sales Order", order.sales_order)
+        if document.get("status") == _CLOSED:
+            self._reopen(order, event, order.sales_order)
+
     def _withdraw(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
     ) -> _Done:
@@ -1440,6 +1453,7 @@ class _Booking:
         for note in ours:
             name = _text(note.get("name"), _DELIVERY_NOTE)
             if _submitted(note):
+                self._reopen_closed(order, event)
                 self._doing = "Delivery Note cancel"
                 self._delivery_note = name
                 self._erpnext.cancel(_DELIVERY_NOTE, name)
