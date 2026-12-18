@@ -1091,7 +1091,7 @@ def _redecide_refund(
     manual."""
     refund = next((r for r in read.refunds if r.refund_id == refund_id), None)
     if not _has_manual_accounting(connection, read.order_id) and not (
-        refund is not None and _payments_all_failed(refund)
+        refund is not None and payments_all_failed(refund)
     ):
         return []
     rows = connection.execute(
@@ -1219,7 +1219,7 @@ def _has_manual_accounting(connection: sqlite3.Connection, order_id: str) -> boo
     failed = {
         refund.refund_id
         for refund in order_refunds(connection, order_id)
-        if _payments_all_failed(refund)
+        if payments_all_failed(refund)
     }
     rows = connection.execute(
         "SELECT json_extract(data, '$.refund') FROM order_events"
@@ -1244,7 +1244,7 @@ def _booking_follows(
             (r for r in read.refunds if r.refund_id == event.data.get("refund")),
             None,
         )
-        return refund is not None and not _payments_all_failed(refund)
+        return refund is not None and not payments_all_failed(refund)
     if agreement_type == _EDIT_AGREEMENT:
         sales = _list(event.data.get("sales"))
         actions = {_sale_action(sale) for sale in sales}
@@ -1282,7 +1282,9 @@ def _sale_amount(sale: Mapping[str, object]) -> Decimal | None:
     return value if value is not None and value.is_finite() else None
 
 
-def _payments_all_failed(refund: Refund) -> bool:
+def payments_all_failed(refund: Refund) -> bool:
+    """Whether the refund has refund payments and every one failed: it moved
+    no money and needs nothing booked."""
     payments = [t for t in refund.transactions if t.kind == REFUND_KIND]
     return bool(payments) and all(t.status in _FAILED_STATES for t in payments)
 

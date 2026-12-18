@@ -19,9 +19,16 @@ from test_booking import (
     DOMESTIC,
     HELSINKI,
     MINUTE,
+    ONE_UNIT,
     ORDER_ID,
+    REFUNDED,
     SETTLED,
+    SHIPPING_BACK,
+    Refunds,
     World,
+    credit_notes,
+    refund_event,
+    refund_payments,
     rows_of,
     sale_event,
     shipped,
@@ -1148,3 +1155,87 @@ def test_credit_notes_and_refund_payments_are_checked_by_their_keys(
     reconcile(world, LATER + HOUR)
 
     assert diverged(world) is None
+
+
+def refunded(world: World) -> Refunds:
+    """Order 1001 paid, then refund 9 of one unit booked as a credit note
+    and a refund payment."""
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+    world.run(REFUNDED + MINUTE)
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    return order
+
+
+RECONCILED = REFUNDED + HOUR
+
+
+def test_a_refunded_order_whose_documents_match_raises_nothing(world: World) -> None:
+    refunded(world)
+
+    reconcile(world, RECONCILED)
+
+    assert world.open_of(ProblemKind.ORDER_DIVERGED) == []
+
+
+def test_a_credit_note_deleted_by_hand_flags_the_order(world: World) -> None:
+    refunded(world)
+    (credit_note,) = credit_notes(world)
+    world.erpnext.docs["Sales Invoice"].remove(credit_note)
+
+    reconcile(world, RECONCILED)
+
+    found = diverged(world)
+    assert found is not None
+    assert found[f"Sales Invoice {credit_note['name']}"] == "missing in ERPNext"
+
+
+def test_each_document_of_a_refund_is_checked(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(
+        9,
+        REFUNDED,
+        [[*ONE_UNIT, *SHIPPING_BACK]],
+        [refund_event(8), refund_event(9, amount="10.00")],
+    )
+    world.run(REFUNDED + MINUTE)
+    (credit_note,) = credit_notes(world)
+    first, second = refund_payments(world)
+
+    for doctype, doc in (
+        ("Sales Invoice", credit_note),
+        ("Payment Entry", first),
+        ("Payment Entry", second),
+    ):
+        world.erpnext.cancel(doctype, doc["name"])
+
+    reconcile(world, RECONCILED)
+
+    found = diverged(world)
+    assert found is not None
+    for doctype, doc in (
+        ("Sales Invoice", credit_note),
+        ("Payment Entry", first),
+        ("Payment Entry", second),
+    ):
+        assert found[f"{doctype} {doc['name']}"] == "cancelled in ERPNext"
+
+
+def test_a_failed_refund_does_not_stop_the_orders_checks(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8, status="FAILURE")])
+    world.run(REFUNDED + MINUTE)
+    assert world.statuses()["gid://shopify/RefundAgreement/900"] is (
+        EventStatus.MANUAL
+    )
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    world.erpnext.cancel("Sales Invoice", invoice["name"])
+
+    reconcile(world, RECONCILED)
+
+    found = diverged(world)
+    assert found is not None
+    assert found[f"Sales Invoice {invoice['name']}"] == "cancelled in ERPNext"

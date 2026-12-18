@@ -71,6 +71,8 @@ from shopify_erpnext_connector.intake import (
     is_later_agreement,
     order_events,
     order_record,
+    order_refunds,
+    payments_all_failed,
     reread_order,
     stored_order,
 )
@@ -561,7 +563,7 @@ def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]
     and the Delivery Note of a fulfillment cancelled in Shopify. Each as the
     order's latest acceptance names it, if one does."""
     events = order_events(connection, order.order_id)
-    if any(e.status is EventStatus.MANUAL and _changes_order(e) for e in events):
+    if _handled_by_hand(connection, order.order_id, events):
         return []
     cancelled = {
         e.source_id
@@ -637,6 +639,25 @@ def _parse_acceptance(
                 _parse_totals(doc.get("totals")),
             )
     return found
+
+
+def _handled_by_hand(
+    connection: sqlite3.Connection, order_id: str, events: Sequence[StoredEvent]
+) -> bool:
+    """Whether a cancellation or edit of the order was left to the operator,
+    other than the agreement of a refund whose payments all failed: that
+    refund moved no money and changed no document."""
+    failed = {
+        refund.refund_id
+        for refund in order_refunds(connection, order_id)
+        if payments_all_failed(refund)
+    }
+    return any(
+        e.status is EventStatus.MANUAL
+        and _changes_order(e)
+        and e.data.get("refund") not in failed
+        for e in events
+    )
 
 
 def _changes_order(event: StoredEvent) -> bool:
