@@ -25,6 +25,9 @@ _REFUSED_FIELD_STATUSES = (HTTPStatus.FORBIDDEN, HTTPStatus.EXPECTATION_FAILED)
 _KEY_FLAGS = ("unique", "no_copy")
 
 
+# The Item fields that say whether a refund item can be used.
+_REFUND_ITEM_FIELDS = ("disabled", "is_stock_item")
+
 # The Account fields that say what an account may book, and their labels.
 _ACCOUNT_TYPE_FIELDS: Mapping[str, str] = {
     "account_type": "account type",
@@ -36,9 +39,12 @@ class OrderSetupError(Exception):
     """ERPNext lacks a field, master or account that order booking needs."""
 
 
-def check_order_setup(erpnext: ErpNextClient, orders: OrdersConfig) -> None:
+def check_order_setup(
+    erpnext: ErpNextClient, orders: OrdersConfig, *, refund_booking: bool
+) -> None:
     """Raise `OrderSetupError` naming every missing or unusable field and master,
-    and every property a `connector_key` field lacks.
+    and every property a `connector_key` field lacks. The refund items are
+    checked when set, and required while refund booking is on.
 
     ERPNext errors other than a refused read propagate: they say nothing
     about the setup.
@@ -57,6 +63,15 @@ def check_order_setup(erpnext: ErpNextClient, orders: OrdersConfig) -> None:
         if CONNECTOR_KEY_FIELD in fields and CONNECTOR_KEY_FIELD not in missing:
             problems += _key_field_problems(erpnext, doctype)
     problems += _master_problems(erpnext, orders)
+    problems += _refund_item_problems(erpnext, orders, required=refund_booking)
+    if problems:
+        raise OrderSetupError("; ".join(problems))
+
+
+def check_refund_setup(erpnext: ErpNextClient, orders: OrdersConfig) -> None:
+    """Raise `OrderSetupError` unless both refund items are set and usable
+    in ERPNext; ERPNext errors other than a refused read propagate."""
+    problems = _refund_item_problems(erpnext, orders, required=True)
     if problems:
         raise OrderSetupError("; ".join(problems))
 
@@ -136,6 +151,56 @@ def _key_field_problems(erpnext: ErpNextClient, doctype: str) -> list[str]:
     return problems
 
 
+def _masters(
+    erpnext: ErpNextClient,
+    company: str,
+    problems: list[str],
+    doctype: str,
+    names: Sequence[str],
+    fields: Sequence[str],
+) -> dict[str, Document]:
+    """The rows found by name, after adding to `problems` why any is missing
+    or unusable."""
+    try:
+        rows = erpnext.get_list(
+            doctype,
+            fields=["name", *fields],
+            filters=[("name", "in", list(names))],
+        )
+    except ErpNextPermissionError:
+        problems.append(f"the connector's ERPNext user cannot read {doctype}")
+        return {}
+    found = {str(row.get("name")): row for row in rows}
+    for name in dict.fromkeys(names):
+        row = found.get(name)
+        what = f"{doctype} '{name}'"
+        if row is None:
+            problems.append(f"{what} does not exist in ERPNext")
+        else:
+            problems.extend(f"{what} {reason}" for reason in _unusable(row, company))
+    return found
+
+
+def _refund_item_problems(
+    erpnext: ErpNextClient, orders: OrdersConfig, *, required: bool
+) -> list[str]:
+    """Why the refund items that are set cannot be used, and, if they are
+    `required`, which are not set."""
+    configured = {
+        "shipping_item": orders.shipping_item,
+        "adjustment_item": orders.adjustment_item,
+    }
+    problems = [
+        f"orders.{key} is not set; refund booking needs it"
+        for key, item in configured.items()
+        if item is None and required
+    ]
+    items = [item for item in configured.values() if item is not None]
+    if items:
+        _masters(erpnext, orders.company, problems, "Item", items, _REFUND_ITEM_FIELDS)
+    return problems
+
+
 def _master_problems(erpnext: ErpNextClient, orders: OrdersConfig) -> list[str]:
     company = orders.company
     problems: list[str] = []
@@ -143,27 +208,7 @@ def _master_problems(erpnext: ErpNextClient, orders: OrdersConfig) -> list[str]:
     def check(
         doctype: str, names: Sequence[str], fields: Sequence[str]
     ) -> dict[str, Document]:
-        """The rows found by name, after recording why any is missing or unusable."""
-        try:
-            rows = erpnext.get_list(
-                doctype,
-                fields=["name", *fields],
-                filters=[("name", "in", list(names))],
-            )
-        except ErpNextPermissionError:
-            problems.append(f"the connector's ERPNext user cannot read {doctype}")
-            return {}
-        found = {str(row.get("name")): row for row in rows}
-        for name in dict.fromkeys(names):
-            row = found.get(name)
-            what = f"{doctype} '{name}'"
-            if row is None:
-                problems.append(f"{what} does not exist in ERPNext")
-            else:
-                problems.extend(
-                    f"{what} {reason}" for reason in _unusable(row, company)
-                )
-        return found
+        return _masters(erpnext, company, problems, doctype, names, fields)
 
     check("Company", [company], [])
     check("Cost Center", [orders.cost_center], ["company", "is_group", "disabled"])
@@ -186,13 +231,6 @@ def _master_problems(erpnext: ErpNextClient, orders: OrdersConfig) -> list[str]:
             f"Account '{role.account}', the {role.role}, has {actual}, "
             f"expected {wanted}"
         )
-    items = [
-        item
-        for item in (orders.shipping_item, orders.adjustment_item)
-        if item is not None
-    ]
-    if items:
-        check("Item", items, ["disabled", "is_stock_item"])
     return problems
 
 

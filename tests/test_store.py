@@ -871,7 +871,6 @@ def test_a_store_from_before_order_intake_keeps_its_settings(db_path: Path) -> N
     connection.close()
 
 
-
 def test_refund_booking_is_set_from_a_time_and_cleared(
     store: sqlite3.Connection,
 ) -> None:
