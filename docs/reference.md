@@ -79,7 +79,7 @@ The connector checks a request in this order and answers with the first status t
 
 - A request body over 64 KiB is refused.
 - A client that sends nothing for 30 seconds is disconnected. That bounds each receive, not the whole request, so the example Caddyfile also bounds how long a client may take to send its headers and body.
-- The CLI waits 30 seconds for a read, 120 seconds for a mutation, 240 seconds for `push`, `rerun` and `order-rerun`, and about six and a half minutes for `order-accept`.
+- The CLI waits 30 seconds for a read, 120 seconds for a mutation, 240 seconds for `push`, `rerun` and `order-rerun`, and about six and a half minutes for `order-accept` and `refund-booking`.
 
 ## Start-up
 
