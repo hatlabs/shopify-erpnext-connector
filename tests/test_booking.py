@@ -1,5 +1,5 @@
 import html
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -26,6 +26,7 @@ from order_fixtures import (
     taxed_sale,
     transaction,
 )
+from refund_fixtures import REFUND_FIXTURES, RefundFixture
 
 from shopify_erpnext_connector.booking import (
     ADDRESS_LINE_LENGTH,
@@ -58,6 +59,7 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.intake import (
     EventStatus,
+    is_order_change,
     order_events,
     order_record,
     poll_orders,
@@ -442,7 +444,9 @@ AUTHORIZE = "AUTHORIZATION"
 class World:
     """Order intake and booking against fakes of Shopify and ERPNext."""
 
-    def __init__(self, path: Path, mode: OrderMode = OrderMode.ON) -> None:
+    def __init__(
+        self, path: Path, mode: OrderMode = OrderMode.ON, cutover: datetime = CUTOVER
+    ) -> None:
         self.store = open_store(path)
         self.config: Config = replace(make_config(), orders=ORDERS)
         self.shop = FakeOrderShop()
@@ -463,7 +467,7 @@ class World:
             sleep=lambda _: None,
         )
         with store_transaction(self.store):
-            set_order_mode(self.store, mode, CUTOVER)
+            set_order_mode(self.store, mode, cutover)
 
     def bind(self, n: int, *, is_sales_item: int = 1) -> None:
         self.store.execute(
@@ -3219,3 +3223,194 @@ def test_a_refund_payment_no_refund_lists_is_left_manual(world: World) -> None:
     )
     assert refund_payments(world) == []
     assert open_problems(world.store) == []
+
+
+# Real refund, edit and cancellation shapes (tests/refund_fixtures.py)
+
+# Before every exported order, so each is connector-owned and its changes
+# fall after the switch.
+FIXTURE_CUTOVER = datetime(2026, 9, 1, tzinfo=UTC)
+FIXTURE_NOW = datetime(2026, 12, 18, tzinfo=UTC)
+# Edits that add or change a line: intake leaves them to the operator.
+MANUAL_EDITS = {
+    "edit_adds_line_paid_by_second_sale",
+    "edit_adds_line_after_failed_sales",
+    "edit_adds_free_line",
+    "edit_swaps_line_manual",
+}
+SHIPPING_SWAPS = {
+    "edit_shipping_swap_paid_paypal",
+    "edit_shipping_swap_paid_manual",
+    "edit_shipping_swap_zero_order",
+}
+
+
+def _nodes(value: object) -> list[Node]:
+    assert isinstance(value, list)
+    return [node for node in value if isinstance(node, dict)]
+
+
+@pytest.fixture
+def fixture_world(tmp_path: Path) -> Iterator[Callable[[RefundFixture], World]]:
+    worlds: list[World] = []
+
+    def make(fixture: RefundFixture) -> World:
+        world = _fixture_world(tmp_path / "connector.sqlite3", fixture)
+        worlds.append(world)
+        return world
+
+    yield make
+    for world in worlds:
+        world.store.close()
+
+
+def _fixture_world(path: Path, fixture: RefundFixture) -> World:
+    """The fixture's order in the fake shop, with every variant it sells
+    bound to an Item of its SKU and order mode and refund booking on."""
+    world = World(path, cutover=FIXTURE_CUTOVER)
+    accounts = {**ORDERS.payment_accounts, "manual": "Manual - EX"}
+    world.config = replace(
+        world.config, orders=replace(ORDERS, payment_accounts=accounts)
+    )
+    with store_transaction(world.store):
+        set_refund_booking(world.store, FIXTURE_CUTOVER)
+    order = fixture.node()
+    bound: dict[str, str] = {}
+    for placed in _nodes(order["agreements"]):
+        for sale in _nodes(placed["sales"]):
+            line = sale.get("lineItem")
+            if not isinstance(line, dict):
+                continue
+            found = line.get("variant")
+            sku = line.get("sku")
+            if isinstance(found, dict) and isinstance(sku, str):
+                bound[str(found["id"])] = sku
+    for variant_id, sku in bound.items():
+        world.store.execute(
+            "INSERT INTO bindings (variant_id, inventory_item_id, item_code,"
+            " bound_at) VALUES (?, ?, ?, ?)",
+            (variant_id, f"{variant_id}/inventory", sku, "x"),
+        )
+        world.erpnext.add_item(sku)
+    world.erpnext.countries |= {
+        "dk": "Denmark",
+        "es": "Spain",
+        "fr": "France",
+        "gb": "United Kingdom",
+        "it": "Italy",
+    }
+    world.shop.add(order)
+    return world
+
+
+def _shop_money(node: Node, key: str) -> Decimal:
+    money = node[key]
+    assert isinstance(money, dict)
+    shop = money["shopMoney"]
+    assert isinstance(shop, dict)
+    return Decimal(str(shop["amount"]))
+
+
+@pytest.mark.parametrize(
+    "fixture", list(REFUND_FIXTURES.values()), ids=lambda f: f.shape
+)
+def test_each_real_refund_shape_books_as_intended(
+    fixture_world: Callable[[RefundFixture], World], fixture: RefundFixture
+) -> None:
+    world = fixture_world(fixture)
+    order = fixture.node()
+    order_id = str(order["legacyResourceId"])
+
+    world.run(FIXTURE_NOW)
+    writes = list(world.erpnext.writes)
+    world.run(FIXTURE_NOW + MINUTE)
+
+    # The second pass books nothing more.
+    assert world.erpnext.writes == writes
+
+    statuses = world.statuses(order_id)
+    changes = {
+        e.key: e.status
+        for e in order_events(world.store, order_id)
+        if is_order_change(e)
+    }
+    records = order_record(world.store, order_id)
+    expected: list[ProblemKind] = []
+    if fixture.shape in MANUAL_EDITS:
+        assert changes
+        assert set(changes.values()) == {EventStatus.MANUAL}, changes
+        assert credit_notes(world) == []
+        assert refund_payments(world) == []
+        # The fulfillment of the line the edit added is not on the Sales
+        # Order: as for any order, booking flags it, and a Delivery Note
+        # made by hand settles it.
+        expected = [ProblemKind.ORDER_DELIVERY_FAILED]
+        (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+        assert "is not in the order's placement" in problem.details["Reason"]
+    elif fixture.shape in SHIPPING_SWAPS:
+        assert set(statuses.values()) == {EventStatus.APPLIED}, statuses
+        (edit,) = changes
+        assert any(
+            entry.action == "noted" and entry.detail.get("event") == edit
+            for entry in records
+        )
+        assert credit_notes(world) == []
+        assert refund_payments(world) == []
+    else:
+        assert set(statuses.values()) == {EventStatus.APPLIED}, statuses
+        agreements = _nodes(order["agreements"])
+        transactions = {str(t["id"]): t for t in _nodes(order["transactions"])}
+        refunds = _nodes(order["refunds"])
+        assert len(credit_notes(world)) == len(refunds)
+        for found in refunds:
+            refund_id = str(found["id"])
+            paid = [
+                _shop_money(t, "amountSet")
+                for t in transactions.values()
+                if t["kind"] == "REFUND"
+                and t["status"] == "SUCCESS"
+                and t["id"] in _refund_transactions(found)
+            ]
+            sold = sum(
+                (
+                    _shop_money(sale, "totalAmount")
+                    for placed in agreements
+                    if _refund_of(placed) == refund_id
+                    for sale in _nodes(placed["sales"])
+                ),
+                Decimal(0),
+            )
+            (credited,) = [
+                entry.detail
+                for entry in records
+                if entry.action == "credited"
+                and entry.detail.get("refund") == refund_id
+            ]
+            note = world.erpnext.doc("Sales Invoice", credited["credit note"])
+            total = -sum(paid, Decimal(0)) if paid else sold
+            assert Decimal(str(note["grand_total"])) == total, refund_id
+            payments = [
+                p for p in refund_payments(world) if note["name"] in _referenced(p)
+            ]
+            assert sorted(Decimal(str(p["paid_amount"])) for p in payments) == sorted(
+                paid
+            )
+    problems = world.store.execute("SELECT kind FROM problems").fetchall()
+    assert [ProblemKind(kind) for (kind,) in problems] == expected
+    unsent = count_unsent_emails(world.store, ORDERS, FIXTURE_NOW + MINUTE)
+    assert unsent == len(expected)
+
+
+def _refund_of(placed: Node) -> object:
+    found = placed.get("refund")
+    return found.get("id") if isinstance(found, dict) else None
+
+
+def _referenced(payment: Document) -> list[object]:
+    return [reference["reference_name"] for reference in _nodes(payment["references"])]
+
+
+def _refund_transactions(found: Node) -> set[str]:
+    listed = found.get("transactions")
+    nodes = listed.get("nodes") if isinstance(listed, dict) else listed
+    return {str(t["id"]) for t in _nodes(nodes)}
