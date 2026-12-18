@@ -1857,7 +1857,6 @@ class _Booking:
             raise BookingBlocked(["The order has no Sales Invoice to credit"])
         self._doing = "Sales Invoice"
         invoice = self._erpnext.get_doc("Sales Invoice", invoice_name)
-        buyer = read_buyer(self._payload(order.order_id))
         key = document_key(event.key, CREDIT_NOTE)
         note = plan_credit_note(
             sales,
@@ -1865,7 +1864,7 @@ class _Booking:
             placed,
             invoice_name,
             self._invoice_rows(invoice, key),
-            self._orders.vat_accounts.get(buyer.destination or ""),
+            self._vat_account(invoice),
             self._orders,
         )
         wanted = note.wanted()
@@ -1893,6 +1892,17 @@ class _Booking:
             detail["refund"] = refund
             detail["agreements"] = [agreement.key for agreement in agreements]
         return _Done(CREDITED_RECORD_ACTION, detail)
+
+    def _vat_account(self, invoice: Document) -> str | None:
+        """The VAT account the invoice booked its tax to, None if it has
+        none: the buyer's address may have moved since."""
+        rows = invoice.get("taxes")
+        accounts = set(self._orders.vat_accounts.values())
+        for row in rows if isinstance(rows, list) else []:
+            account = row.get("account_head") if isinstance(row, dict) else None
+            if isinstance(account, str) and account in accounts:
+                return account
+        return None
 
     def _invoice_rows(self, invoice: Document, key: str) -> list[InvoiceRow]:
         """The invoice's rows with the units its submitted returns have not

@@ -2524,6 +2524,7 @@ class Refunds:
         self.transactions: list[Node] = [sale_event(1)] if paid else []
         self.refunds: list[Node] = []
         self.cancelled_at: datetime | None = None
+        self.country = "FI"
         with store_transaction(world.store):
             set_refund_booking(world.store, CUTOVER)
         world.bind(1)
@@ -2540,6 +2541,7 @@ class Refunds:
                 agreements=self.agreements,
                 transactions=self.transactions,
                 refunds=self.refunds,
+                country=self.country,
             )
         )
 
@@ -2666,6 +2668,21 @@ def test_a_refund_of_one_line_books_a_credit_note_and_a_refund_payment(
     assert set(world.statuses().values()) == {EventStatus.APPLIED}
     assert world.actions()[-2:] == ["credited", "refunded"]
     assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_credit_note_takes_the_vat_account_of_the_invoice(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    # The buyer moves to Sweden after the order was invoiced in Finland.
+    order.country = "SE"
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+
+    world.run(REFUNDED + MINUTE)
+
+    (credit_note,) = credit_notes(world)
+    assert taxes_of(credit_note) == [("VAT FI - EX", -3.65)]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
     assert_balanced(world)
 
 
