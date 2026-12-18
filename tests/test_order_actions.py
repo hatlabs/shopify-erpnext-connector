@@ -34,9 +34,16 @@ from shopify_erpnext_connector.order_actions import (
     order_problems,
     rerun_order,
     skip_event,
+    switch_refund_booking_off,
 )
 from shopify_erpnext_connector.problems import ProblemKind, get_problem
-from shopify_erpnext_connector.store import open_store, transaction, utc_timestamp
+from shopify_erpnext_connector.store import (
+    open_store,
+    order_settings,
+    set_refund_booking,
+    transaction,
+    utc_timestamp,
+)
 
 
 @pytest.fixture
@@ -445,3 +452,104 @@ def test_skipping_a_later_order_agreement_is_not_a_placement(
 
     assert skip(store, edit) == (edit,)
     assert statuses(store)[PAYMENT] is EventStatus.PENDING
+
+
+# Switching refund booking off
+
+REFUND = "gid://shopify/Refund/9"
+REFUND_AGREEMENT = "gid://shopify/RefundAgreement/5"
+REFUND_PAYMENT = "gid://shopify/OrderTransaction/6"
+BOOKED_AGREEMENT = "gid://shopify/RefundAgreement/7"
+BOOKED_PAYMENT = "gid://shopify/OrderTransaction/8"
+EDIT = "gid://shopify/OrderEditAgreement/9"
+
+
+def switch_off(store: sqlite3.Connection) -> tuple[str, ...]:
+    with transaction(store):
+        return switch_refund_booking_off(store, NOW, "alice")
+
+
+def test_switching_off_makes_a_waiting_refund_manual_and_nothing_else(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_refund_booking(store, NOW - 10 * SECOND)
+    add_order(store)
+    add_placement(store)
+    add_event(store, PAYMENT, at=1)
+    add_event(
+        store,
+        BOOKED_AGREEMENT,
+        source="agreement",
+        kind="REFUND",
+        status=EventStatus.APPLIED,
+        refund="gid://shopify/Refund/3",
+        at=2,
+    )
+    add_event(
+        store,
+        BOOKED_PAYMENT,
+        state="SUCCESS",
+        kind="REFUND",
+        refund="gid://shopify/Refund/3",
+        at=3,
+    )
+    add_event(store, EDIT, source="agreement", kind="ORDER_EDIT", at=4)
+    add_event(
+        store, REFUND_AGREEMENT, source="agreement", kind="REFUND", refund=REFUND, at=5
+    )
+    add_event(
+        store, REFUND_PAYMENT, state="PENDING", kind="REFUND", refund=REFUND, at=6
+    )
+
+    manual = switch_off(store)
+
+    assert manual == (REFUND_AGREEMENT, f"{REFUND_PAYMENT}#PENDING")
+    assert statuses(store) == {
+        PLACEMENT: EventStatus.APPLIED,
+        PAYMENT: EventStatus.PENDING,
+        BOOKED_AGREEMENT: EventStatus.APPLIED,
+        f"{BOOKED_PAYMENT}#SUCCESS": EventStatus.PENDING,
+        EDIT: EventStatus.PENDING,
+        REFUND_AGREEMENT: EventStatus.MANUAL,
+        f"{REFUND_PAYMENT}#PENDING": EventStatus.MANUAL,
+    }
+    entry = order_record(store, ORDER_ID)[-1]
+    assert (entry.operator, entry.action) == ("alice", "manual")
+    assert entry.detail == {"events": list(manual)}
+    assert order_settings(store).refund_booking_since is None
+
+
+def test_switching_off_resolves_the_failure_of_a_waiting_refund(
+    store: sqlite3.Connection,
+) -> None:
+    add_order(store)
+    add_placement(store)
+    add_event(
+        store,
+        REFUND_AGREEMENT,
+        source="agreement",
+        kind="REFUND",
+        status=EventStatus.FAILED,
+        halted=True,
+        refund=REFUND,
+    )
+    open_problem(store, ProblemKind.ORDER_EVENT_FAILED)
+    open_problem(store, ProblemKind.ORDER_EVENT_HALTED)
+
+    switch_off(store)
+
+    assert statuses(store)[REFUND_AGREEMENT] is EventStatus.MANUAL
+    assert halted_keys(store) == []
+    assert not is_open(store, ProblemKind.ORDER_EVENT_FAILED)
+    assert not is_open(store, ProblemKind.ORDER_EVENT_HALTED)
+
+
+def test_switching_off_with_no_waiting_refund_records_nothing(
+    store: sqlite3.Connection,
+) -> None:
+    add_order(store)
+    add_placement(store)
+
+    assert switch_off(store) == ()
+    assert order_record(store, ORDER_ID) == []
