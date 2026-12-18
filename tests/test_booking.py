@@ -46,6 +46,7 @@ from shopify_erpnext_connector.booking import (
     Totals,
     address_body,
     book_orders,
+    credit_note_key,
     document_key,
     plan_credit_note,
     plan_placement,
@@ -4069,6 +4070,228 @@ def test_dry_run_writes_nothing_for_an_edit_adding_units(tmp_path: Path) -> None
         assert world.erpnext.item_updates == []
     finally:
         world.store.close()
+
+
+# Crediting units an edit added: one credit note per invoice
+
+REFUND_AGREEMENT = "gid://shopify/RefundAgreement/900"
+RAISE = [taxed_sale(1, 1, "18.00", "3.65")]
+ADDED_BACK = [returned(taxed_sale(2, -1, "-26.52", "-5.39"))]
+ALL_BACK = [*EVERYTHING, *ADDED_BACK]
+CREDITED_AT = EDITED + 3 * MINUTE
+
+
+def added_then_paid(world: World, sales: list[Node], paid: str) -> Refunds:
+    """Order 1001 paid, then edit 500 adding `sales`, paid by a second SALE
+    of `paid`; all booked."""
+    order = Refunds(world)
+    world.run()
+    add_edit(order, sales, paid=paid)
+    world.run(EDITED + 2 * MINUTE)
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    return order
+
+
+def test_a_refund_of_an_added_line_credits_the_invoice_that_billed_it(
+    world: World,
+) -> None:
+    order = added_then_paid(world, NEW_LINE, "26.52")
+    order.add_refund(
+        9, CREDITED_AT, [ADDED_BACK], [refund_event(8, CREDITED_AT, "26.52")]
+    )
+
+    world.run(CREDITED_AT + MINUTE)
+
+    _, extra = invoices(world)
+    (credit_note,) = credit_notes(world)
+    assert credit_note["return_against"] == extra["name"]
+    assert credit_note[CONNECTOR_KEY_FIELD] == credit_note_key(
+        REFUND_AGREEMENT, EDIT_KEY
+    )
+    (row,) = _items(credit_note)
+    assert row["sales_invoice_item"] == _items(extra)[0]["name"]
+    assert credit_note["grand_total"] == -26.52
+    (payment,) = refund_payments(world)
+    assert references(payment) == [(credit_note["name"], -26.52)]
+    assert credit_note["outstanding_amount"] == 0
+    (credited,) = entries(world, "credited")
+    assert credited["billed by"] == EDIT_KEY
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_full_refund_after_an_edit_credits_both_invoices_and_closes_the_order(
+    world: World,
+) -> None:
+    order = added_then_paid(world, NEW_LINE, "26.52")
+    order.line_items = [line_item(1, 0, 0), line_item(2, 0, 0)]
+    order.add_refund(
+        9, CREDITED_AT, [ALL_BACK], [refund_event(8, CREDITED_AT, "72.52")]
+    )
+
+    world.run(CREDITED_AT + MINUTE)
+    close_finished_orders(world.store, world.erpnext_client, CREDITED_AT + MINUTE)
+
+    placed, extra = invoices(world)
+    newest, oldest = credit_notes(world)
+    assert (newest["return_against"], newest["grand_total"]) == (
+        extra["name"],
+        -26.52,
+    )
+    assert (oldest["return_against"], oldest["grand_total"]) == (
+        placed["name"],
+        -46.0,
+    )
+    assert oldest[CONNECTOR_KEY_FIELD] == document_key(REFUND_AGREEMENT, "Credit Note")
+    (payment,) = refund_payments(world)
+    assert references(payment) == [
+        (newest["name"], -26.52),
+        (oldest["name"], -46.0),
+    ]
+    assert (newest["outstanding_amount"], oldest["outstanding_amount"]) == (0, 0)
+    assert [e["credit note"] for e in entries(world, "credited")] == [
+        newest["name"],
+        oldest["name"],
+    ]
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    assert sales_order["status"] == "Closed"
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_one_unit_refund_of_a_raised_line_credits_the_newest_invoice(
+    world: World,
+) -> None:
+    order = added_then_paid(world, RAISE, "18.00")
+    order.add_refund(9, CREDITED_AT, [ONE_UNIT], [refund_event(8, CREDITED_AT)])
+
+    world.run(CREDITED_AT + MINUTE)
+
+    _, extra = invoices(world)
+    (credit_note,) = credit_notes(world)
+    assert credit_note["return_against"] == extra["name"]
+    assert credit_note["grand_total"] == -18.0
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_refunding_every_raised_unit_returns_from_the_newest_invoice_first(
+    world: World,
+) -> None:
+    order = added_then_paid(world, RAISE, "18.00")
+    three = [returned(taxed_sale(1, -3, "-54.00", "-10.96"))]
+    order.add_refund(9, CREDITED_AT, [three], [refund_event(8, CREDITED_AT, "54.00")])
+
+    world.run(CREDITED_AT + MINUTE)
+
+    placed, extra = invoices(world)
+    newest, oldest = credit_notes(world)
+    assert newest["return_against"] == extra["name"]
+    assert [(r["qty"], r["rate"]) for r in _items(newest)] == [(-1, 14.35)]
+    assert newest["grand_total"] == -18.0
+    assert oldest["return_against"] == placed["name"]
+    assert sorted((r["qty"], r["rate"]) for r in _items(oldest)) == [
+        (-1, 14.34),
+        (-1, 14.35),
+    ]
+    assert oldest["grand_total"] == -36.0
+    (payment,) = refund_payments(world)
+    assert references(payment) == [(newest["name"], -18.0), (oldest["name"], -36.0)]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_cancelling_an_unpaid_order_after_an_edit_credits_both_invoices(
+    world: World,
+) -> None:
+    order = Refunds(world, paid=False)
+    world.run()
+    add_edit(order, NEW_LINE)
+    world.run(EDITED + 2 * MINUTE)
+    order.cancelled_at = CREDITED_AT
+    order.add_refund(9, CREDITED_AT, [ALL_BACK], [])
+
+    world.run(CREDITED_AT + MINUTE)
+
+    placed, extra = invoices(world)
+    newest, oldest = credit_notes(world)
+    assert (newest["return_against"], oldest["return_against"]) == (
+        extra["name"],
+        placed["name"],
+    )
+    assert [n["update_outstanding_for_self"] for n in (newest, oldest)] == [0, 0]
+    assert (placed["outstanding_amount"], extra["outstanding_amount"]) == (0, 0)
+    assert refund_payments(world) == []
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_retry_books_only_the_credit_note_that_failed(world: World) -> None:
+    order = added_then_paid(world, NEW_LINE, "26.52")
+    order.add_refund(
+        9, CREDITED_AT, [ALL_BACK], [refund_event(8, CREDITED_AT, "72.52")]
+    )
+    world.erpnext.refused_keys.add(document_key(REFUND_AGREEMENT, "Credit Note"))
+
+    world.run(CREDITED_AT + MINUTE)
+
+    (first,) = credit_notes(world)
+    assert world.statuses()[REFUND_AGREEMENT] is EventStatus.FAILED
+    assert entries(world, "credited") == []
+
+    world.run(CREDITED_AT + 2 * MINUTE)
+
+    newest, oldest = credit_notes(world)
+    assert newest["name"] == first["name"]
+    assert oldest[CONNECTOR_KEY_FIELD] == document_key(REFUND_AGREEMENT, "Credit Note")
+    credit_inserts = [
+        doc for doc in world.erpnext.of("Sales Invoice") if doc.get("is_return")
+    ]
+    assert len(credit_inserts) == 2
+    assert len(entries(world, "credited")) == 2
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == []
+    assert_balanced(world)
+
+
+def test_a_two_step_refund_across_invoices_puts_its_adjustment_on_the_newest(
+    world: World,
+) -> None:
+    order = added_then_paid(world, NEW_LINE, "26.52")
+    order.add_refund(
+        9,
+        CREDITED_AT,
+        pair([*ONE_UNIT, *ADDED_BACK], "45.52"),
+        [refund_event(8, CREDITED_AT, "45.52")],
+    )
+
+    world.run(CREDITED_AT + MINUTE)
+
+    placed, extra = invoices(world)
+    newest, oldest = credit_notes(world)
+    assert newest["return_against"] == extra["name"]
+    assert [(r["item_code"], r["qty"], r["rate"]) for r in _items(newest)] == [
+        (item(2), -1, 21.13),
+        ("ADJUSTMENT", -1, 1.0),
+    ]
+    assert newest["grand_total"] == -27.52
+    assert oldest["return_against"] == placed["name"]
+    assert [r["item_code"] for r in _items(oldest)] == [item(1)]
+    assert oldest["grand_total"] == -18.0
+    (payment,) = refund_payments(world)
+    assert payment["paid_amount"] == 45.52
+    assert references(payment) == [(newest["name"], -27.52), (oldest["name"], -18.0)]
+    newest_entry, oldest_entry = entries(world, "credited")
+    assert newest_entry["paid back"] == "45.52"
+    assert "paid back" not in oldest_entry
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
 
 
 # Delivering the units an edit adds

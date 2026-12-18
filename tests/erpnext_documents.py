@@ -82,7 +82,8 @@ class FakeDocuments:
     the stored document's name, and `drops_key` stores them without the key.
     `drift` is added to computed grand totals; `shift` moves an amount from
     computed taxes to the net total. A Delivery Note holding an item in
-    `shortages` is refused on submit for too little stock.
+    `shortages` is refused on submit for too little stock. `refused_keys`
+    refuses the next insert carrying each connector key, as `refusals` does.
     `submit_refusals` answers the next submits of a doctype with a plain 417
     ValidationError; `lost_submits` answers them 500 and holds them until
     `commit_late`, as a submit ERPNext commits after the client gave up.
@@ -110,6 +111,8 @@ class FakeDocuments:
         }
     )
     refusals: dict[str, int] = field(default_factory=dict)
+    # Connector keys whose next insert is refused.
+    refused_keys: set[str] = field(default_factory=set)
     lost: dict[str, int] = field(default_factory=dict)
     nameless: dict[str, int] = field(default_factory=dict)
     drops_key: set[str] = field(default_factory=set)
@@ -218,6 +221,9 @@ class FakeDocuments:
         self.writes.append(("insert", doctype))
         if self.refusals.get(doctype):
             self.refusals[doctype] -= 1
+            return httpx.Response(417, json=_VALIDATION_BODY)
+        if body.get(CONNECTOR_KEY_FIELD) in self.refused_keys:
+            self.refused_keys.discard(str(body[CONNECTOR_KEY_FIELD]))
             return httpx.Response(417, json=_VALIDATION_BODY)
         if self.lost.get(doctype):
             self.lost[doctype] -= 1
