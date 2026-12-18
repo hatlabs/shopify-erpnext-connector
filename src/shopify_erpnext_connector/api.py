@@ -1040,11 +1040,11 @@ class ApiServer:
         orders = self._config.orders
         if orders is None:
             return self._no_orders_section()
+        if order_settings(request.connection).refund_booking_since is not None:
+            return self._refund_booking_answer(request.connection, False, [])
         refusal = self._refund_booking_refusal(request.connection)
         if refusal is not None:
             return refusal
-        if order_settings(request.connection).refund_booking_since is not None:
-            return self._refund_booking_answer(request.connection, False, [])
         deadline = time.monotonic() + self.accept_read_deadline
         try:
             check_refund_setup(self._erpnext, orders)
@@ -1089,11 +1089,11 @@ class ApiServer:
     def _refund_booking_on(self, request: _Request) -> _Response:
         connection = request.connection
         # Orders or the switch may have changed while ERPNext was read.
+        if order_settings(connection).refund_booking_since is not None:
+            return self._refund_booking_answer(connection, False, [])
         refusal = self._refund_booking_refusal(connection)
         if refusal is not None:
             return refusal
-        if order_settings(connection).refund_booking_since is not None:
-            return self._refund_booking_answer(connection, False, [])
         since = self._clock()
         set_refund_booking(connection, since)
         self.audit_mutation(

@@ -2938,6 +2938,22 @@ def test_refund_booking_set_to_its_state_changes_and_audits_nothing(
     assert [row[1] for row in audit_rows(store)] == ["refund-booking"] * 2
 
 
+def test_refund_booking_on_while_on_with_orders_off_changes_nothing(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    refund_items(documents)
+    orders_on(store)
+    post_refund_booking(client, True)
+    orders_mode(store, OrderMode.OFF)
+
+    again = post_refund_booking(client, True)
+
+    assert again.status_code == 200
+    assert again.json()["changed"] is False
+    assert again.json()["refund_booking_since"] == utc_timestamp(NOW)
+    assert [row[1] for row in audit_rows(store)] == ["refund-booking"]
+
+
 def test_refund_booking_off_makes_a_waiting_refund_manual(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:
