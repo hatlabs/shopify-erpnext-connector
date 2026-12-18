@@ -273,6 +273,8 @@ class EventStatus(StrEnum):
 
 # An event booking may still apply.
 OPEN_STATUSES = (EventStatus.PENDING.value, EventStatus.FAILED.value)
+# The record outcome of an event of a refund the operator skipped.
+_REFUND_SKIPPED = "the operator skipped its refund"
 
 
 # Within a stream, events of one time apply in this order of source.
@@ -1067,6 +1069,18 @@ def _record_order(
         ).rowcount
         if inserted and status is EventStatus.MANUAL:
             manual.append(event.key)
+        if (
+            inserted
+            and status is EventStatus.SKIPPED
+            and classification is Classification.CONNECTOR_OWNED
+        ):
+            append_record(
+                connection,
+                read.order_id,
+                now,
+                "skipped",
+                {"event": event.key, "outcome": _REFUND_SKIPPED},
+            )
         refund = event.data.get("refund")
         if inserted and isinstance(refund, str):
             refunds.add(refund)
@@ -1201,6 +1215,8 @@ def _initial_status(
             return EventStatus.MANUAL
         return EventStatus.SKIPPED
     if is_order_change(event):
+        if _refund_skipped(connection, read.order_id, event):
+            return EventStatus.SKIPPED
         since = settings.refund_booking_since
         bookable = (
             since is not None
@@ -1214,19 +1230,50 @@ def _initial_status(
 
 def _has_manual_accounting(connection: sqlite3.Connection, order_id: str) -> bool:
     """Whether the order has a manual payment, refund, edit or cancellation,
-    other than an event of a refund whose payments all failed: such a refund
-    moved no money, so it leaves nothing for later bookings to miss."""
+    or a refund, edit or cancellation the operator skipped, other than an
+    event of a refund whose payments all failed: such a refund moved no
+    money, so it leaves nothing for later bookings to miss. Events skipped
+    with the order's placement do not count: booking skips every later
+    event of such an order."""
     failed = {
         refund.refund_id
         for refund in order_refunds(connection, order_id)
         if payments_all_failed(refund)
     }
-    rows = connection.execute(
-        "SELECT json_extract(data, '$.refund') FROM order_events"
-        " WHERE order_id = ? AND stream = ? AND status = ?",
-        (order_id, Stream.ACCOUNTING.value, EventStatus.MANUAL.value),
+    events = [
+        e
+        for e in order_events(connection, order_id)
+        if e.stream is Stream.ACCOUNTING and e.data.get("refund") not in failed
+    ]
+    placement_skipped = any(
+        e.status is EventStatus.SKIPPED and not is_order_change(e)
+        for e in events
+        if e.source is Source.AGREEMENT
     )
-    return any(refund not in failed for (refund,) in rows)
+    return any(
+        e.status is EventStatus.MANUAL
+        or (
+            e.status is EventStatus.SKIPPED
+            and is_order_change(e)
+            and not placement_skipped
+        )
+        for e in events
+    )
+
+
+def _refund_skipped(
+    connection: sqlite3.Connection, order_id: str, event: Event
+) -> bool:
+    """Whether the operator skipped an event of the event's refund."""
+    refund = event.data.get("refund")
+    if not isinstance(refund, str):
+        return False
+    row = connection.execute(
+        "SELECT 1 FROM order_events WHERE order_id = ? AND status = ?"
+        " AND json_extract(data, '$.refund') = ? LIMIT 1",
+        (order_id, EventStatus.SKIPPED.value, refund),
+    ).fetchone()
+    return row is not None
 
 
 def _booking_follows(

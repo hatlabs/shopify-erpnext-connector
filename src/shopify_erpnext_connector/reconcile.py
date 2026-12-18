@@ -14,8 +14,9 @@ Outside dry-run, which writes no documents, it then checks that every event
 the ledger has as applied still has its documents in ERPNext, submitted, and
 that the placement's Sales Order and Sales Invoice still carry the totals
 booked from Shopify, to the cent. Documents meant to be cancelled are not
-checked: those of an order whose cancellation or edit was recorded as manual,
-which the operator corrects by hand, and the Delivery Note of a fulfillment
+checked: those of an order whose cancellation or edit was recorded as manual
+or skipped, which the operator corrects by hand (a refund whose payments all
+failed aside: it changed nothing), and the Delivery Note of a fulfillment
 cancelled in Shopify, which booking cancels if it is the connector's. And it
 lists the open Sales Orders carrying the connector's key: each must belong to
 an order in the ledger that Shopify still has.
@@ -672,15 +673,16 @@ def _handled_by_hand(
     connection: sqlite3.Connection, order_id: str, events: Sequence[StoredEvent]
 ) -> bool:
     """Whether a cancellation or edit of the order was left to the operator,
-    other than the agreement of a refund whose payments all failed: that
-    refund moved no money and changed no document."""
+    as manual or skipped, other than the agreement of a refund whose
+    payments all failed: that refund moved no money and changed no
+    document."""
     failed = {
         refund.refund_id
         for refund in order_refunds(connection, order_id)
         if payments_all_failed(refund)
     }
     return any(
-        e.status is EventStatus.MANUAL
+        e.status in (EventStatus.MANUAL, EventStatus.SKIPPED)
         and _changes_order(e)
         and e.data.get("refund") not in failed
         for e in events

@@ -28,7 +28,9 @@ from shopify_erpnext_connector.intake import (
     Source,
     StoredEvent,
     StoredOrder,
+    Stream,
     append_record,
+    is_order_change,
     make_manual,
     order_events,
     order_record,
@@ -50,6 +52,8 @@ from shopify_erpnext_connector.store import set_refund_booking
 
 RERUN_RECORD_ACTION = "rerun"
 SKIP_RECORD_ACTION = "skipped"
+_OPEN = (EventStatus.PENDING, EventStatus.FAILED)
+_AFTER_SKIPPED_CHANGE = "An earlier change of the order was skipped"
 # The order's ledger column naming each document later bookings use, by
 # kind: a credit note is a Sales Invoice too, but never the order's invoice.
 _LEDGER_COLUMNS = {"Sales Order": "sales_order", "Sales Invoice": "sales_invoice"}
@@ -216,17 +220,24 @@ def skip_event(
 
     Skipping the placement skips every open event of the order too: none
     can be booked without the connector's Sales Order, and booking skips
-    those recorded later. The failures of a
-    stream left with no failed event are resolved, and the halt's problem
-    once no event is halted.
+    those recorded later. Skipping an event of a refund skips the refund's
+    other open events, so that no refund is booked partly, and intake skips
+    those recorded later. Skipping an edit, refund or cancellation leaves
+    the open ones after it manual, as intake leaves those recorded later:
+    the connector does not know what the operator booked for it. The
+    failures of a stream left with no failed event are resolved, and the
+    halt's problem once no event is halted.
     """
+    events = order_events(connection, order_id)
+    refund = event.data.get("refund") if is_order_change(event) else None
     skipped = [event]
-    if _is_placement(event):
+    if _is_placement(event) or refund is not None:
         skipped += [
             e
-            for e in order_events(connection, order_id)
+            for e in events
             if e.key != event.key
-            and e.status in (EventStatus.PENDING, EventStatus.FAILED)
+            and e.status in _OPEN
+            and (refund is None or e.data.get("refund") == refund)
         ]
     for e in skipped:
         connection.execute(
@@ -234,8 +245,13 @@ def skip_event(
             " WHERE source_id = ? AND state = ?",
             (EventStatus.SKIPPED.value, e.source_id, e.state),
         )
-    resolve_settled(connection, order_id, now)
     keys = tuple(e.key for e in skipped)
+    manual = (
+        make_manual(connection, order_id, _changes_after(events, event, keys), now)
+        if is_order_change(event)
+        else []
+    )
+    resolve_settled(connection, order_id, now)
     append_record(
         connection,
         order_id,
@@ -244,7 +260,36 @@ def skip_event(
         {"event": event.key, "reason": reason, "skipped": list(keys)},
         operator=operator,
     )
+    if manual:
+        append_record(
+            connection,
+            order_id,
+            now,
+            MANUAL_RECORD_ACTION,
+            {"events": manual, "reasons": [_AFTER_SKIPPED_CHANGE]},
+            operator=operator,
+        )
     return keys
+
+
+def _changes_after(
+    events: Sequence[StoredEvent], event: StoredEvent, skipped: Sequence[str]
+) -> list[tuple[str, str]]:
+    """The open edits, refunds and cancellations after `event`, as (source
+    ID, state) pairs, but those `skipped`."""
+    after = False
+    found: list[tuple[str, str]] = []
+    for e in events:
+        after = after or e.key == event.key
+        if (
+            after
+            and e.key not in skipped
+            and e.stream is Stream.ACCOUNTING
+            and e.status in _OPEN
+            and is_order_change(e)
+        ):
+            found.append((e.source_id, e.state))
+    return found
 
 
 def switch_refund_booking_off(
