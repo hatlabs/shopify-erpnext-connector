@@ -268,7 +268,9 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         subject_label="Shopify order",
         what_is_wrong=(
             "The connector could not book the listed event of this order in "
-            "ERPNext, so the order's later payments wait."
+            "ERPNext, so the order's later payments wait; for a credit note "
+            "or refund payment, its later refunds, edits and cancellations "
+            "wait, and its payments are still booked."
         ),
         how_it_resolves=(
             "The connector retries the event at growing intervals, up to "
@@ -276,7 +278,7 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "is gone: for example the SKU bound to an enabled sales Item, the "
             "payment gateway given an account in the connector's "
             "configuration, or the draft or master data ERPNext refused "
-            "corrected in ERPNext. It then books the order's later payments "
+            "corrected in ERPNext. It then books the order's later events "
             "and closes this problem. order-rerun retries at once instead of "
             "at the next interval. The order's record lists what the "
             "connector wrote so far. A document booked for this event outside "

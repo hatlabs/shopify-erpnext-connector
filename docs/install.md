@@ -162,8 +162,8 @@ The `[orders]` section enables order booking. Without it the connector syncs inv
 | `orders.cost_center` | required | the cost center of every document the connector creates |
 | `orders.customer_group` | required | the group of the Customers the connector creates |
 | `orders.default_customer` | required | the Customer of orders placed without a Shopify customer |
-| `orders.shipping_item` | unset | the item of shipping refunds; required while refund booking is on, checked at start when set |
-| `orders.adjustment_item` | unset | the item of amount-only refunds; required while refund booking is on, checked at start when set |
+| `orders.shipping_item` | unset | the item of a credit note's returned shipping; required while refund booking is on, checked at start when set |
+| `orders.adjustment_item` | unset | the item of amount-only refunds and of what a credit note adds to reach the cash refunded; required while refund booking is on, checked at start when set |
 | `orders.erpnext_first_tag_prefix` | `erpnext:` | the tag prefix that marks an order created in ERPNext first, see [ERPNext-first orders](go-live.md#erpnext-first-orders) |
 | `orders.poll_interval_seconds` | unset | how often Shopify's changed orders are read, in seconds; unset, on every pass |
 | `orders.settle_seconds` | `120` | how long a new order waits before its first write, so a tag added just after it was created is seen |

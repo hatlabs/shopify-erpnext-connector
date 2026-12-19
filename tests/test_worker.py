@@ -28,6 +28,7 @@ from order_fixtures import (
     line_item,
     order_node,
     product_sale,
+    refund,
     shopify_time,
 )
 from order_fixtures import transaction as order_transaction
@@ -72,6 +73,7 @@ from shopify_erpnext_connector.store import (
     open_store,
     set_dry_run,
     set_order_mode,
+    set_refund_booking,
     transaction,
     utc_timestamp,
 )
@@ -3450,4 +3452,40 @@ def test_a_sales_order_closed_outside_the_connector_is_not_reopened(
 
     assert status_updates(world) == []
     assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == [order_id(1)]
+    world.store.close()
+
+
+def test_with_refund_booking_an_unpaid_cancellation_is_credited_and_closed(
+    tmp_path: Path,
+) -> None:
+    world = booked_world(tmp_path)
+    with transaction(world.store):
+        set_refund_booking(world.store, BOOKED)
+    cancelled = BOOKED + SECOND
+    returned = product_sale(1, -2, "-20.00", "RETURN")
+    world.shopify.order_shop.update(
+        ORDER_1,
+        cancelled,
+        cancelledAt=shopify_time(cancelled),
+        cancelReason="CUSTOMER",
+        agreements=[
+            world_placement(),
+            agreement(2, "REFUND", cancelled, [returned], refund=3),
+        ],
+        refunds=[refund(3, cancelled, [])],
+        lineItems=lines(current=0, unfulfilled=0),
+    )
+
+    world.worker.run_pass(BOOKED + POLL)
+
+    documents = world.erpnext.documents
+    invoice, credit_note = documents.submitted("Sales Invoice")
+    assert credit_note["return_against"] == invoice["name"]
+    assert credit_note["grand_total"] == -20.0
+    assert invoice["outstanding_amount"] == 0
+    assert sales_order_status(world) == "Closed"
+    assert world.shopify.available(1) == 5
+    statuses = {e.key: e.status for e in order_events(world.store, order_id(1))}
+    assert set(statuses.values()) == {EventStatus.APPLIED}
+    assert open_kinds(world) == BOOKING_NOTICES
     world.store.close()

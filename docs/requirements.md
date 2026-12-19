@@ -53,7 +53,7 @@ Built means the code does what the requirement says; partly built says what is m
 | Req | Status |
 |---|---|
 | R1 | Built. Discounts are folded into net item rates. An order is not booked, and is flagged, when a line has an unbound SKU, is a custom item or an Item that is not an enabled sales item, when it sells a gift card or carries a tip or duty, when it carries tax to a destination outside the EU, or when its amounts are in more than one currency. |
-| R2 | Not built. Edits, refunds and cancellations are recorded as manual in the order's record and raise no problem; the operator corrects ERPNext by hand. Step B2: [issue 38](https://github.com/hatlabs/shopify-erpnext-connector/issues/38), [issue 42](https://github.com/hatlabs/shopify-erpnext-connector/issues/42). |
+| R2 | Partly built, behind the refund booking switch: each refund, a cancellation's included, becomes one credit note against the order's invoice, totalling the cash paid back or, with no money moved, what its agreements return; each successful refund payment becomes a Pay Payment Entry allocated to it. An edit that only removes units from an unpaid order becomes a credit note that lowers the invoice's outstanding. Invoices are never cancelled. The Sales Order is not changed: the removed units stay on it, recorded on the order's record, until the close (R24). Edits that add or raise lines, edits that remove units from a paid order, refunds that cannot be booked within 48 hours, and everything while the switch is off, are recorded as manual and raise no problem. Step B2: [issue 38](https://github.com/hatlabs/shopify-erpnext-connector/issues/38), [issue 42](https://github.com/hatlabs/shopify-erpnext-connector/issues/42). |
 | R3 | Built. A failed, errored or voided payment is recorded as applied, books nothing and raises no notice: it is between the buyer and Shopify. |
 | R4 | Built. A customer is matched by `shopify_customer_id`; an order without a Shopify customer is booked for a configured default Customer. |
 | R5–R7 | Not built (phase E). |
@@ -72,7 +72,7 @@ Built means the code does what the requirement says; partly built says what is m
 | R21 | Built in the connector: each environment pins its environment name, Shopify shop, location and ERPNext URL, and reads its own credentials. Disabling a restored staging ERPNext's integrations is a procedure outside the connector. |
 | R22 | Built. Order events for pre-cutover orders that change the order are recorded as manual, without email; their captures, and events from before the cutover, are skipped. |
 | R23 | Built. |
-| R24 | Partly built: once Shopify has nothing left to fulfil on a connector-owned order after a cancellation, edit or refund, the connector closes its Sales Order, and a fulfillment booked or cancelled after the close reopens it for the Delivery Note and closes it again once nothing is left to fulfil. The cancellation itself is still recorded as manual, without email; its credit note and refund are R2, step B2 ([issue 38](https://github.com/hatlabs/shopify-erpnext-connector/issues/38)), and the Work Order part is phase D. |
+| R24 | Partly built: once Shopify has nothing left to fulfil on a connector-owned order after a cancellation, edit or refund, the connector closes its Sales Order, and a fulfillment booked or cancelled after the close reopens it for the Delivery Note and closes it again once nothing is left to fulfil. With refund booking on, a cancellation makes no document and its refund is booked as a credit note and refund payment (R2); otherwise the cancellation is recorded as manual, without email. The Work Order part is phase D. |
 | R25 | Partly built: the VAT ID goes onto a new Customer (or one with none), the Sales Order and the Sales Invoice, and a zero-VAT EU order without a valid one is flagged. Validation is a format check, since Shopify checks VIES at checkout. The reverse-charge text on the invoice belongs to the print format (phase E). |
 | R26 | Partly built: commands to list unbound and ambiguous variants, show the per-order record, and re-run an order or a problem, among others. Triggering the product sync (R10) and revoking a documents link (phase E) are not built. |
 | R28–R31 | Not built (phase E). |
@@ -80,8 +80,8 @@ Built means the code does what the requirement says; partly built says what is m
 | R33 | Built. |
 | R34 | Not built (phase E). |
 | R35 | Built. |
-| R36 | Partly built: events are read by polling and each produces its documents at most once. An order's placement applies first, then each stream (accounting, fulfillment) in order of occurrence. An event read after a later event of its stream was applied is applied anyway, and the inversion is not recorded. |
-| R37 | Built for what is booked: a draft whose ERPNext totals differ from Shopify's is not submitted, and reconciliation compares the booked totals with ERPNext. Edits are step B2. |
+| R36 | Partly built: events are read by polling and each produces its documents at most once. An order's placement applies first, then each stream (accounting, fulfillment) in order of occurrence. An event read after a later event of its stream was applied is applied anyway, and the inversion is not recorded. Sales and captures proceed past a refund that waits for its payments or whose credit note failed; the order's other events wait behind it. |
+| R37 | Built for what is booked: a draft whose ERPNext totals differ from Shopify's is not submitted, and reconciliation compares the booked totals with ERPNext. A credit note follows the cash, which on foreign-presentment refunds can differ by cents from the agreements' sales. Units removed by an edit or refund stay on the billed Sales Order and are recorded on the order's record. Edits that add or raise lines are step B2. |
 | R38 | Built. |
 | R39 | Partly built: the hourly full pass recomputes every variant and pushes what differs, lists unbound variants, and re-reads changed and recent orders to compare their documents with ERPNext. Documents of orders whose events were recorded for manual handling are not compared. Stale automatic Work Orders are phase D. |
 | R40 | Built: raw order payloads and push history are deleted after 90 days, and the store is backed up daily, with the time of the last backup as a metric. |
@@ -207,7 +207,6 @@ Resolved in the order-booking plan ([issue 43](https://github.com/hatlabs/shopif
 
 Questions owned by a later phase, resolved in that phase's plan.
 
-- Step B2: when a refund's adjustment sales and its cash transaction differ by cents (seen on foreign-presentment orders), which amount the credit note follows (R2, R37); [issue 38](https://github.com/hatlabs/shopify-erpnext-connector/issues/38).
 - Phase C: how the item's VAT rate is read from ERPNext, and how Shopify's tax-inclusive pricing interacts with destination-country VAT under OSS (R8).
 - Phase D: whether ERPNext's reserved and projected quantities already express components committed to open orders and Work Orders, or the connector computes it (R12).
 - Phase D: how the finished-item reservation of an order and the component reservation of its Work Order are netted, so that one unit is not subtracted twice (R12, R16).
