@@ -36,6 +36,7 @@ from shopify_erpnext_connector.booking import (
     CUSTOMER_NAME_LENGTH,
     FRAPPE_DATA_LENGTH,
     HALTED_ON_CONTEXT,
+    PAID_BEFORE_EDIT,
     UNANSWERED_ALERT_AFTER,
     BookingBlocked,
     BookingPass,
@@ -4015,6 +4016,35 @@ def test_a_swap_on_an_unpaid_order_credits_then_bills_and_one_payment_settles_bo
     assert set(world.statuses().values()) == {EventStatus.APPLIED}
     assert open_problems(world.store) == []
     assert_balanced(world)
+
+
+@pytest.mark.parametrize(
+    "sales",
+    [[*ONE_UNIT, taxed_sale(2, 1, "25.00", "5.08")], ONE_UNIT],
+    ids=["swap", "removal"],
+)
+def test_an_unpaid_edit_after_a_capture_read_pending_then_successful_is_manual(
+    world: World, sales: list[Node]
+) -> None:
+    order = Refunds(world, paid=False)
+    capture = transaction(30, "CAPTURE", "PENDING", EDITED - MINUTE, "46.00")
+    capture["gateway"] = "shopify_payments"
+    order.transactions.append(capture)
+    world.run()
+    order.refunds.append(refund(5, EDITED, []))
+    add_edit(order, sales)
+    world.run(EDITED + MINUTE, due=())
+    assert world.statuses()[EDIT_KEY] is EventStatus.PENDING
+    capture["status"] = "SUCCESS"
+    order.read(EDITED + 2 * MINUTE)
+
+    world.run(EDITED + 2 * MINUTE)
+
+    assert credit_notes(world) == []
+    assert world.statuses()[EDIT_KEY] is EventStatus.MANUAL
+    (manual,) = entries(world, "manual")
+    assert manual["reasons"] == [PAID_BEFORE_EDIT]
+    assert open_problems(world.store) == []
 
 
 def test_a_swap_retried_after_a_refused_update_credits_its_return_once(

@@ -1697,6 +1697,10 @@ _SALE_KINDS = ("SALE", "CAPTURE")
 _VOID = "VOID"
 _SUCCESS = "SUCCESS"
 _FAILED_STATES = ("FAILURE", "ERROR")
+PAID_BEFORE_EDIT = (
+    "A payment made before the edit succeeded after the edit was recorded"
+    " as one on an unpaid order"
+)
 # Errors after which a retry could write a second document.
 _HALTS = (ErpNextKeyNotStoredError, ErpNextKeyCancelledError, ErpNextDuplicateKeyError)
 # Doctypes whose names a halted event's email may show: Customer and Address
@@ -2050,6 +2054,7 @@ class _Booking:
                 return self._apply(order, event, add)
 
             def credit_edit(order: StoredOrder, event: StoredEvent) -> _Done:
+                self._require_unpaid_before(order, event)
                 return self._credit(order, event, [event], None, placement)
 
             return self._apply(order, event, credit_edit)
@@ -2331,6 +2336,20 @@ class _Booking:
             details.append(detail)
         return details
 
+    def _require_unpaid_before(self, order: StoredOrder, edit: StoredEvent) -> None:
+        """Leave the edit manual if a successful sale or capture processed
+        before it is now known: intake took its returns as from an unpaid
+        order while that payment was pending, and crediting them would
+        lower an invoice already paid. A sale after the edit pays it."""
+        if any(
+            e.source is Source.TRANSACTION
+            and e.kind in _SALE_KINDS
+            and e.state == _SUCCESS
+            and e.occurred_at < edit.occurred_at
+            for e in order_events(self._connection, order.order_id)
+        ):
+            raise RefundUnbookable([PAID_BEFORE_EDIT])
+
     def _billed_invoices(
         self, order: StoredOrder, placement: StoredEvent
     ) -> list[BilledInvoice]:
@@ -2398,6 +2417,7 @@ class _Booking:
             and entry.detail.get("event") == event.key
         ]
         if returned and not credited:
+            self._require_unpaid_before(order, event)
             details = self._credit_notes(order, event, returned, None, placement)
             with transaction(self._connection):
                 for detail in details:
