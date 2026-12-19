@@ -273,6 +273,12 @@ class EventStatus(StrEnum):
 
 # An event booking may still apply.
 OPEN_STATUSES = (EventStatus.PENDING.value, EventStatus.FAILED.value)
+# The record outcome of an event of a refund the operator skipped, and of
+# an event of an order whose placement the operator skipped.
+_REFUND_SKIPPED = "the operator skipped its refund"
+# The record action of a refund's applied credit note.
+CREDITED_RECORD_ACTION = "credited"
+PLACEMENT_SKIPPED = "the order's placement was skipped"
 
 
 # Within a stream, events of one time apply in this order of source.
@@ -646,6 +652,14 @@ def order_events(connection: sqlite3.Connection, order_id: str) -> list[StoredEv
         )
         for source_id, state, source, kind, stream, occurred_at, data, status in rows
     ]
+
+
+def refund_credited(connection: sqlite3.Connection, order_id: str, refund: str) -> bool:
+    """Whether the refund's credit note is applied."""
+    return any(
+        entry.action == CREDITED_RECORD_ACTION and entry.detail.get("refund") == refund
+        for entry in order_record(connection, order_id)
+    )
 
 
 def order_record(connection: sqlite3.Connection, order_id: str) -> list[RecordEntry]:
@@ -1067,6 +1081,18 @@ def _record_order(
         ).rowcount
         if inserted and status is EventStatus.MANUAL:
             manual.append(event.key)
+        if (
+            inserted
+            and status is EventStatus.SKIPPED
+            and classification is Classification.CONNECTOR_OWNED
+        ):
+            append_record(
+                connection,
+                read.order_id,
+                now,
+                "skipped",
+                {"event": event.key, "outcome": _skip_outcome(connection, read)},
+            )
         refund = event.data.get("refund")
         if inserted and isinstance(refund, str):
             refunds.add(refund)
@@ -1085,13 +1111,14 @@ def _redecide_refund(
 ) -> list[str]:
     """Make the refund's open events manual together once booking cannot
     follow it: the order has a manual accounting event that
-    `_has_manual_accounting` counts, or all the refund's payments failed.
+    `_has_manual_accounting` counts for it, or all the refund's payments
+    failed.
     Each event is decided when first recorded and a refund is read in parts,
     so without this half a refund could be booked. Return the keys made
     manual."""
     refund = next((r for r in read.refunds if r.refund_id == refund_id), None)
-    if not _has_manual_accounting(connection, read.order_id) and not (
-        refund is not None and _payments_all_failed(refund)
+    if not _has_manual_accounting(connection, read.order_id, refund_id) and not (
+        refund is not None and payments_all_failed(refund)
     ):
         return []
     rows = connection.execute(
@@ -1201,32 +1228,126 @@ def _initial_status(
             return EventStatus.MANUAL
         return EventStatus.SKIPPED
     if is_order_change(event):
+        if _refund_skipped(connection, read.order_id, event):
+            return EventStatus.SKIPPED
+        found = event.data.get("refund")
+        refund = found if isinstance(found, str) else None
         since = settings.refund_booking_since
         bookable = (
             since is not None
             and event.occurred_at >= since
-            and not _has_manual_accounting(connection, read.order_id)
+            and not _has_manual_accounting(connection, read.order_id, refund)
             and _booking_follows(connection, read, event)
         )
         return EventStatus.PENDING if bookable else EventStatus.MANUAL
     return EventStatus.PENDING
 
 
-def _has_manual_accounting(connection: sqlite3.Connection, order_id: str) -> bool:
+def _has_manual_accounting(
+    connection: sqlite3.Connection, order_id: str, refund: str | None = None
+) -> bool:
     """Whether the order has a manual payment, refund, edit or cancellation,
-    other than an event of a refund whose payments all failed: such a refund
-    moved no money, so it leaves nothing for later bookings to miss."""
+    or a refund, edit or cancellation the operator skipped, other than an
+    event of a refund whose payments all failed: such a refund moved no
+    money, so it leaves nothing for later bookings to miss. Events skipped
+    with the order's placement do not count: booking skips every later
+    event of such an order. Nor do the skipped payments of `refund`, the
+    refund being decided: once its credit note is applied, a skipped
+    payment stands for that payment alone, and before it intake skips the
+    whole refund. Nor, once that credit note is applied, do events recorded
+    after it: the refund's later payments pay back that credit note, which
+    nothing recorded after it changes."""
     failed = {
         refund.refund_id
         for refund in order_refunds(connection, order_id)
-        if _payments_all_failed(refund)
+        if payments_all_failed(refund)
     }
-    rows = connection.execute(
-        "SELECT json_extract(data, '$.refund') FROM order_events"
-        " WHERE order_id = ? AND stream = ? AND status = ?",
-        (order_id, Stream.ACCOUNTING.value, EventStatus.MANUAL.value),
+    later = _recorded_after_credit(connection, order_id, refund)
+    events = [
+        e
+        for e in order_events(connection, order_id)
+        if e.stream is Stream.ACCOUNTING
+        and e.data.get("refund") not in failed
+        and (e.source_id, e.state) not in later
+    ]
+    placement_skipped = any(
+        e.status is EventStatus.SKIPPED and not is_order_change(e)
+        for e in events
+        if e.source is Source.AGREEMENT
     )
-    return any(refund not in failed for (refund,) in rows)
+    return any(
+        e.status is EventStatus.MANUAL
+        or (
+            e.status is EventStatus.SKIPPED
+            and is_order_change(e)
+            and not placement_skipped
+            and not (
+                refund is not None
+                and e.source is Source.TRANSACTION
+                and e.data.get("refund") == refund
+            )
+        )
+        for e in events
+    )
+
+
+def _recorded_after_credit(
+    connection: sqlite3.Connection, order_id: str, refund: str | None
+) -> set[tuple[str, str]]:
+    """The (source ID, state) pairs of the order's events recorded after
+    the refund's credit note was applied; none without one."""
+    credited = [
+        entry.recorded_at
+        for entry in order_record(connection, order_id)
+        if entry.action == CREDITED_RECORD_ACTION
+        and refund is not None
+        and entry.detail.get("refund") == refund
+    ]
+    if not credited:
+        return set()
+    rows = connection.execute(
+        "SELECT source_id, state FROM order_events"
+        " WHERE order_id = ? AND recorded_at > ?",
+        (order_id, utc_timestamp(min(credited))),
+    ).fetchall()
+    return {(source_id, state) for source_id, state in rows}
+
+
+def _skip_outcome(connection: sqlite3.Connection, read: _OrderRead) -> str:
+    """Why an event of a skipped refund is skipped: the operator skipped
+    the order's placement, which skips all its events, or the refund."""
+    row = connection.execute(
+        "SELECT 1 FROM order_events WHERE order_id = ? AND source = ?"
+        " AND kind = ? AND status = ? LIMIT 1",
+        (
+            read.order_id,
+            Source.AGREEMENT.value,
+            ORDER_REASON,
+            EventStatus.SKIPPED.value,
+        ),
+    ).fetchone()
+    return _REFUND_SKIPPED if row is None else PLACEMENT_SKIPPED
+
+
+def _refund_skipped(
+    connection: sqlite3.Connection, order_id: str, event: Event
+) -> bool:
+    """Whether the operator skipped an event of the event's refund. Once
+    the refund's credit note is applied its skipped payments do not count:
+    skipping one leaves the refund's other payments to book."""
+    refund = event.data.get("refund")
+    if not isinstance(refund, str):
+        return False
+    query = (
+        "SELECT 1 FROM order_events WHERE order_id = ? AND status = ?"
+        " AND json_extract(data, '$.refund') = ?"
+    )
+    parameters: list[str] = [order_id, EventStatus.SKIPPED.value, refund]
+    if refund_credited(connection, order_id, refund):
+        query += " AND source != ?"
+        parameters.append(Source.TRANSACTION.value)
+    row = connection.execute(query + " LIMIT 1", parameters).fetchone()
+    return row is not None
 
 
 def _booking_follows(
@@ -1244,7 +1365,7 @@ def _booking_follows(
             (r for r in read.refunds if r.refund_id == event.data.get("refund")),
             None,
         )
-        return refund is not None and not _payments_all_failed(refund)
+        return refund is not None and not payments_all_failed(refund)
     if agreement_type == _EDIT_AGREEMENT:
         sales = _list(event.data.get("sales"))
         actions = {_sale_action(sale) for sale in sales}
@@ -1264,13 +1385,13 @@ def swaps_shipping(sales: Sequence[object]) -> bool:
         amount
         for sale in sales
         if isinstance(sale, dict) and sale.get("lineType") == _SHIPPING_LINE
-        for amount in [_sale_amount(sale)]
+        for amount in [sale_amount(sale)]
         if amount is not None
     ]
     return len(amounts) == len(sales) and sum(amounts, Decimal(0)) == 0
 
 
-def _sale_amount(sale: Mapping[str, object]) -> Decimal | None:
+def sale_amount(sale: Mapping[str, object]) -> Decimal | None:
     """The sale's shop money total; None if it cannot be read."""
     money = sale.get("totalAmount")
     shop = money.get("shopMoney") if isinstance(money, dict) else None
@@ -1282,7 +1403,9 @@ def _sale_amount(sale: Mapping[str, object]) -> Decimal | None:
     return value if value is not None and value.is_finite() else None
 
 
-def _payments_all_failed(refund: Refund) -> bool:
+def payments_all_failed(refund: Refund) -> bool:
+    """Whether the refund has refund payments and every one failed: it moved
+    no money and needs nothing booked."""
     payments = [t for t in refund.transactions if t.kind == REFUND_KIND]
     return bool(payments) and all(t.status in _FAILED_STATES for t in payments)
 

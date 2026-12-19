@@ -691,8 +691,9 @@ def _render_order(document: JsonObject) -> str:
         f"Sales Invoice: {order.get('sales_invoice') or 'none'}",
         *_events_lines(document),
     ]
+    # An older connector answers with the doctype alone.
     documents = [
-        f"{d.get('doctype')} {d.get('name')}"
+        f"{d.get('kind') or d.get('doctype')} {d.get('name')}"
         + (f" (for {d.get('event')})" if d.get("event") else "")
         for d in _objects(document, "documents")
     ]
@@ -749,7 +750,9 @@ def _render_order_skip(document: JsonObject) -> str:
 
 
 def _accepted_line(accepted: JsonObject) -> str:
-    booked = f"{accepted.get('doctype')} {accepted.get('booked')}"
+    # An older connector answers with the doctype alone.
+    kind = accepted.get("kind") or accepted.get("doctype")
+    booked = f"{kind} {accepted.get('booked')}"
     name = accepted.get("accepted")
     if name is None:
         return f"{booked}: none"

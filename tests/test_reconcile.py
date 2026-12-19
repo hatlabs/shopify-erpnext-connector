@@ -10,18 +10,33 @@ from order_fixtures import (
     agreement,
     order_gid,
     order_node,
+    refund,
     shopify_time,
     transaction,
 )
+from refund_fixtures import REFUND_FIXTURES, RefundFixture
 from test_booking import (
     AFTER,
     CREATED,
     DOMESTIC,
+    FIXTURE_NOW,
     HELSINKI,
+    MANUAL_EDITS,
     MINUTE,
+    ONE_UNIT,
     ORDER_ID,
+    REFUNDED,
     SETTLED,
+    SHIPPING_BACK,
+    SHIPPING_SWAP,
+    Refunds,
     World,
+    credit_notes,
+    fixture_order_world,
+    item,
+    pair,
+    refund_event,
+    refund_payments,
     rows_of,
     sale_event,
     shipped,
@@ -46,7 +61,12 @@ from shopify_erpnext_connector.intake import (
     stored_order,
 )
 from shopify_erpnext_connector.order_actions import accept_order, skip_event
-from shopify_erpnext_connector.problems import Problem, ProblemKind, record_found
+from shopify_erpnext_connector.problems import (
+    Problem,
+    ProblemKind,
+    open_problems,
+    record_found,
+)
 from shopify_erpnext_connector.reconcile import (
     ACCEPTED_RECORD_ACTION,
     RECENT_ORDERS,
@@ -598,6 +618,7 @@ ACCEPTED_SALES_ORDER = StandingDocument(
         "total_taxes_and_charges": Decimal("17.31"),
         "grand_total": Decimal("46.00"),
     },
+    "Sales Order",
 )
 
 
@@ -624,6 +645,7 @@ def test_an_accepted_amended_invoice_is_compared_with_its_accepted_totals(
                 "total_taxes_and_charges": Decimal("17.31"),
                 "grand_total": Decimal("50.00"),
             },
+            "Sales Invoice",
         ),
     ]
     assert diverged(world) is None
@@ -685,7 +707,9 @@ def test_a_document_accepted_as_gone_is_not_checked_again(world: World) -> None:
 
     (_, _, note) = accept(world)
 
-    assert note == StandingDocument("Delivery Note", "DN-0001", None, {})
+    assert note == StandingDocument(
+        "Delivery Note", "DN-0001", None, {}, "Delivery Note"
+    )
     world.erpnext.requests.clear()
     reconcile(world, LATER + 2 * HOUR)
     assert diverged(world) is None
@@ -928,6 +952,7 @@ def test_the_acceptance_is_recorded_with_the_operator(world: World) -> None:
     assert entry.detail["documents"] == [
         {
             "doctype": "Sales Order",
+            "kind": "Sales Order",
             "booked": "SO-0001",
             "accepted": "SO-0001",
             "totals": {
@@ -938,6 +963,7 @@ def test_the_acceptance_is_recorded_with_the_operator(world: World) -> None:
         },
         {
             "doctype": "Sales Invoice",
+            "kind": "Sales Invoice",
             "booked": "SI-0001",
             "accepted": "SI-0001-1",
             "totals": {
@@ -1146,5 +1172,662 @@ def test_credit_notes_and_refund_payments_are_checked_by_their_keys(
             {"name": name, "docstatus": 1, CONNECTOR_KEY_FIELD: key}
         )
     reconcile(world, LATER + HOUR)
+
+    assert diverged(world) is None
+
+
+def refunded(world: World) -> Refunds:
+    """Order 1001 paid, then refund 9 of one unit booked as a credit note
+    and a refund payment."""
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+    world.run(REFUNDED + MINUTE)
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    return order
+
+
+RECONCILED = REFUNDED + HOUR
+
+
+def test_a_refunded_order_whose_documents_match_raises_nothing(world: World) -> None:
+    refunded(world)
+
+    reconcile(world, RECONCILED)
+
+    assert world.open_of(ProblemKind.ORDER_DIVERGED) == []
+
+
+def test_a_credit_note_deleted_by_hand_flags_the_order(world: World) -> None:
+    refunded(world)
+    (credit_note,) = credit_notes(world)
+    world.erpnext.docs["Sales Invoice"].remove(credit_note)
+
+    reconcile(world, RECONCILED)
+
+    found = diverged(world)
+    assert found is not None
+    assert found[f"Sales Invoice {credit_note['name']}"] == "missing in ERPNext"
+
+
+def test_each_document_of_a_refund_is_checked(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(
+        9,
+        REFUNDED,
+        [[*ONE_UNIT, *SHIPPING_BACK]],
+        [refund_event(8), refund_event(9, amount="10.00")],
+    )
+    world.run(REFUNDED + MINUTE)
+    (credit_note,) = credit_notes(world)
+    first, second = refund_payments(world)
+
+    for doctype, doc in (
+        ("Sales Invoice", credit_note),
+        ("Payment Entry", first),
+        ("Payment Entry", second),
+    ):
+        world.erpnext.cancel(doctype, doc["name"])
+
+    reconcile(world, RECONCILED)
+
+    found = diverged(world)
+    assert found is not None
+    for doctype, doc in (
+        ("Sales Invoice", credit_note),
+        ("Payment Entry", first),
+        ("Payment Entry", second),
+    ):
+        assert found[f"{doctype} {doc['name']}"] == "cancelled in ERPNext"
+
+
+def test_a_failed_refund_does_not_stop_the_orders_checks(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8, status="FAILURE")])
+    world.run(REFUNDED + MINUTE)
+    assert world.statuses()["gid://shopify/RefundAgreement/900"] is (EventStatus.MANUAL)
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    world.erpnext.cancel("Sales Invoice", invoice["name"])
+
+    reconcile(world, RECONCILED)
+
+    found = diverged(world)
+    assert found is not None
+    assert found[f"Sales Invoice {invoice['name']}"] == "cancelled in ERPNext"
+
+
+def reallocate(payment: Document, invoice: str) -> None:
+    references = payment["references"]
+    assert isinstance(references, list)
+    payment["references"] = [
+        {**reference, "reference_name": invoice} for reference in references
+    ]
+
+
+def sale_payment(world: World) -> Document:
+    return next(
+        p
+        for p in world.erpnext.submitted("Payment Entry")
+        if p["payment_type"] == "Receive"
+    )
+
+
+def the_invoice(world: World) -> Document:
+    return next(
+        i for i in world.erpnext.submitted("Sales Invoice") if not i.get("is_return")
+    )
+
+
+def test_accepting_an_amended_credit_note_keeps_the_orders_invoice(
+    world: World,
+) -> None:
+    refunded(world)
+    invoice = the_invoice(world)
+    (credit_note,) = credit_notes(world)
+    (payment,) = refund_payments(world)
+    amendment = amend(world, "Sales Invoice", str(credit_note["name"]))
+    reallocate(payment, str(amendment["name"]))
+    reconcile(world, RECONCILED)
+    assert diverged(world) is not None
+
+    accepted = accept(world, RECONCILED + MINUTE)
+
+    note = next(d for d in accepted if d.booked == credit_note["name"])
+    assert (note.kind, note.name) == ("Credit Note", amendment["name"])
+    assert world.booked()[1] == invoice["name"]
+    (detail,) = acceptances(world)
+    assert isinstance(detail, dict)
+    assert {
+        "doctype": "Sales Invoice",
+        "kind": "Credit Note",
+        "booked": credit_note["name"],
+        "accepted": amendment["name"],
+        "totals": {
+            "grand_total": "-18.00",
+            "net_total": "-14.35",
+            "total_taxes_and_charges": "-3.65",
+        },
+    } in detail["documents"]
+    assert diverged(world) is None
+    reconcile(world, RECONCILED + HOUR)
+    assert diverged(world) is None
+
+
+def test_an_accepted_credit_note_with_another_total_is_not_compared_with_shopify(
+    world: World,
+) -> None:
+    refunded(world)
+    (credit_note,) = credit_notes(world)
+    (payment,) = refund_payments(world)
+    amendment = amend(world, "Sales Invoice", str(credit_note["name"]))
+    amendment["grand_total"] = -15.0
+    reallocate(payment, str(amendment["name"]))
+    accept(world, RECONCILED)
+
+    reconcile(world, RECONCILED + HOUR)
+
+    assert diverged(world) is None
+
+
+def test_accepting_an_amended_credit_note_needs_its_refund_paid_from_it(
+    world: World,
+) -> None:
+    refunded(world)
+    (credit_note,) = credit_notes(world)
+    (payment,) = refund_payments(world)
+    amendment = amend(world, "Sales Invoice", str(credit_note["name"]))
+
+    with pytest.raises(AcceptRefused) as refused:
+        accept(world, RECONCILED)
+
+    assert str(refused.value) == (
+        f"Payment Entry {payment['name']}: not allocated to Sales Invoice"
+        f" {amendment['name']}; allocate it to that invoice first"
+    )
+
+
+def test_accepting_an_amended_invoice_leaves_refunds_on_their_credit_note(
+    world: World,
+) -> None:
+    refunded(world)
+    invoice = the_invoice(world)
+    amendment = amend(world, "Sales Invoice", str(invoice["name"]))
+    reallocate(sale_payment(world), str(amendment["name"]))
+
+    accepted = accept(world, RECONCILED)
+
+    assert world.booked()[1] == amendment["name"]
+    assert [d.kind for d in accepted if d.name != d.booked] == ["Sales Invoice"]
+
+
+# Skipping a refund
+
+FIRST_AGREEMENT = "gid://shopify/RefundAgreement/900"
+SECOND_AGREEMENT = "gid://shopify/RefundAgreement/901"
+REFUND_PAYMENT = "gid://shopify/OrderTransaction/8#SUCCESS"
+NEXT_AGREEMENT = "gid://shopify/RefundAgreement/1000"
+NEXT_PAYMENT = "gid://shopify/OrderTransaction/21#SUCCESS"
+LINES, CASH = pair(ONE_UNIT, "18.00")
+
+
+def refused_refund(world: World, *, another: bool = False) -> Refunds:
+    """Refund 9 of a Shopify Payments pair, read with its lines agreement
+    and its payment, whose credit note ERPNext refused; with `another`,
+    refund 10 a minute later, held behind it."""
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [LINES], [refund_event(8)])
+    if another:
+        later = REFUNDED + MINUTE
+        order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+    world.erpnext.refusals["Sales Invoice"] = 1
+    world.run(REFUNDED + 2 * MINUTE)
+    statuses = world.statuses()
+    assert statuses[FIRST_AGREEMENT] is EventStatus.FAILED
+    assert statuses[REFUND_PAYMENT] is EventStatus.PENDING
+    return order
+
+
+def skip(world: World, key: str, now: datetime) -> tuple[str, ...]:
+    event = next(e for e in order_events(world.store, ORDER_ID) if e.key == key)
+    with store_transaction(world.store):
+        return skip_event(world.store, ORDER_ID, event, "credited by hand", now, "bob")
+
+
+SKIPPED_AT = REFUNDED + 10 * MINUTE
+
+
+def test_skipping_a_refused_refund_skips_all_of_it_now_and_later(
+    world: World,
+) -> None:
+    order = refused_refund(world)
+
+    assert skip(world, FIRST_AGREEMENT, SKIPPED_AT) == (
+        FIRST_AGREEMENT,
+        REFUND_PAYMENT,
+    )
+
+    late = REFUNDED + timedelta(hours=24)
+    order.agreements.append(agreement(901, "REFUND", REFUNDED, CASH, refund=9))
+    order.read(late)
+    world.run(late + MINUTE)
+
+    statuses = world.statuses()
+    assert [
+        statuses[key] for key in (FIRST_AGREEMENT, REFUND_PAYMENT, SECOND_AGREEMENT)
+    ] == [EventStatus.SKIPPED] * 3
+    assert (
+        "skipped",
+        {"event": SECOND_AGREEMENT, "outcome": "the operator skipped its refund"},
+    ) in [(e.action, e.detail) for e in order_record(world.store, ORDER_ID)]
+    assert credit_notes(world) == []
+    assert refund_payments(world) == []
+    assert open_problems(world.store) == []
+
+
+SECOND_PAYMENT = "gid://shopify/OrderTransaction/9#SUCCESS"
+
+
+def credited_payment_skipped(world: World, sales: list[Node]) -> Refunds:
+    """Refund 9 of `sales`, credited, paid back by payments 8 and 9, whose
+    first payment ERPNext refuses and the operator skips before the second
+    books."""
+    order = Refunds(world)
+    world.run()
+    order.add_refund(
+        9, REFUNDED, [sales], [refund_event(8), refund_event(9, amount="10.00")]
+    )
+    world.erpnext.refusals["Payment Entry"] = 1
+    world.run(REFUNDED + MINUTE)
+    statuses = world.statuses()
+    assert statuses[FIRST_AGREEMENT] is EventStatus.APPLIED
+    assert statuses[REFUND_PAYMENT] is EventStatus.FAILED
+    assert statuses[SECOND_PAYMENT] is EventStatus.PENDING
+    assert skip(world, REFUND_PAYMENT, SKIPPED_AT) == (REFUND_PAYMENT,)
+    return order
+
+
+def test_skipping_a_credited_refunds_payment_leaves_its_other_payments(
+    world: World,
+) -> None:
+    credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    world.run(SKIPPED_AT + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[REFUND_PAYMENT] is EventStatus.SKIPPED
+    assert statuses[SECOND_PAYMENT] is EventStatus.APPLIED
+    (payment,) = refund_payments(world)
+    assert payment["paid_amount"] == 10.0
+    assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
+    assert open_problems(world.store) == []
+
+
+def test_a_late_agreement_of_a_credited_refund_lets_its_payments_book(
+    world: World,
+) -> None:
+    lines, cash = pair([*ONE_UNIT, *SHIPPING_BACK], "28.00")
+    order = credited_payment_skipped(world, lines)
+    later = SKIPPED_AT + MINUTE
+    order.agreements.append(agreement(901, "REFUND", REFUNDED, cash, refund=9))
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[SECOND_PAYMENT] is EventStatus.APPLIED
+    assert statuses[SECOND_AGREEMENT] is EventStatus.APPLIED
+    (payment,) = refund_payments(world)
+    assert payment["paid_amount"] == 10.0
+    (credit_note,) = credit_notes(world)
+    assert (
+        "noted",
+        {
+            "event": SECOND_AGREEMENT,
+            "outcome": f"counted in credit note {credit_note['name']}",
+        },
+    ) in [(e.action, e.detail) for e in order_record(world.store, ORDER_ID)]
+    assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
+    assert open_problems(world.store) == []
+
+
+def test_a_new_payment_of_a_credited_refund_books_after_a_skip(
+    world: World,
+) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    world.run(SKIPPED_AT + MINUTE)
+    later = SKIPPED_AT + 2 * MINUTE
+    payments = [refund_event(8), refund_event(9, amount="10.00")]
+    extra = refund_event(22, later, "5.00")
+    order.transactions.append(extra)
+    order.refunds[-1] = refund(9, REFUNDED, [*payments, extra])
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[EXTRA_PAYMENT] is EventStatus.APPLIED
+    assert statuses[REFUND_PAYMENT] is EventStatus.SKIPPED
+    assert [p["paid_amount"] for p in refund_payments(world)] == [10.0, 5.0]
+    assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
+    assert open_problems(world.store) == []
+
+
+EXTRA_PAYMENT = "gid://shopify/OrderTransaction/22#SUCCESS"
+
+
+def test_another_refund_after_a_skipped_credited_payment_is_manual(
+    world: World,
+) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    later = SKIPPED_AT + MINUTE
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[NEXT_AGREEMENT] is EventStatus.MANUAL
+    assert statuses[NEXT_PAYMENT] is EventStatus.MANUAL
+
+
+def test_a_credited_refunds_new_payment_books_beside_a_manual_refund(
+    world: World,
+) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    world.run(SKIPPED_AT + MINUTE)
+    later = SKIPPED_AT + 2 * MINUTE
+    payments = [refund_event(8), refund_event(9, amount="10.00")]
+    extra = refund_event(22, later, "5.00")
+    order.transactions.append(extra)
+    order.refunds[-1] = refund(9, REFUNDED, [*payments, extra])
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[NEXT_AGREEMENT] is EventStatus.MANUAL
+    assert statuses[NEXT_PAYMENT] is EventStatus.MANUAL
+    assert statuses[EXTRA_PAYMENT] is EventStatus.APPLIED
+    assert statuses[REFUND_PAYMENT] is EventStatus.SKIPPED
+    (credit_note,) = credit_notes(world)
+    _, payment = refund_payments(world)
+    assert payment["paid_amount"] == 5.0
+    references = payment["references"]
+    assert isinstance(references, list)
+    assert [r["reference_name"] for r in references] == [credit_note["name"]]
+
+
+EDIT = "gid://shopify/OrderEditAgreement/500"
+CANCELLATION = "gid://shopify/Order/1001#CANCELLED"
+
+
+def test_an_edit_after_a_skipped_credited_payment_is_manual(world: World) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    later = SKIPPED_AT + MINUTE
+    order.agreements.append(agreement(500, "ORDER_EDIT", later, SHIPPING_SWAP))
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[EDIT] is EventStatus.MANUAL
+    assert statuses[SECOND_PAYMENT] is EventStatus.APPLIED
+    assert open_problems(world.store) == []
+
+
+def test_a_cancellation_after_a_skipped_credited_payment_is_manual(
+    world: World,
+) -> None:
+    order = credited_payment_skipped(world, [*ONE_UNIT, *SHIPPING_BACK])
+    later = SKIPPED_AT + MINUTE
+    order.cancelled_at = later
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[CANCELLATION] is EventStatus.MANUAL
+    assert statuses[SECOND_PAYMENT] is EventStatus.APPLIED
+    assert open_problems(world.store) == []
+
+
+PLACEMENT = "gid://shopify/OrderAgreement/1001"
+PLACEMENT_SKIPPED = "the order's placement was skipped"
+
+
+def skipped_placement(world: World) -> Refunds:
+    """Order 1001 whose placement ERPNext refuses, with refund 9 open
+    behind it, then skipped."""
+    world.erpnext.refusals["Sales Order"] = 100
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [LINES], [refund_event(8)])
+    world.run(REFUNDED + 2 * MINUTE)
+    assert world.statuses()[PLACEMENT] is EventStatus.FAILED
+    skip(world, PLACEMENT, SKIPPED_AT)
+    assert set(world.statuses().values()) == {EventStatus.SKIPPED}
+    return order
+
+
+def outcomes(world: World) -> dict[object, object]:
+    return {
+        e.detail["event"]: e.detail.get("outcome")
+        for e in order_record(world.store, ORDER_ID)
+        if e.action == "skipped" and "outcome" in e.detail
+    }
+
+
+def test_a_later_event_of_a_refund_behind_a_skipped_placement_says_so(
+    world: World,
+) -> None:
+    order = skipped_placement(world)
+    later = SKIPPED_AT + MINUTE
+    order.agreements.append(agreement(901, "REFUND", REFUNDED, CASH, refund=9))
+    order.read(later)
+
+    world.run(later + MINUTE)
+
+    assert world.statuses()[SECOND_AGREEMENT] is EventStatus.SKIPPED
+    assert outcomes(world)[SECOND_AGREEMENT] == PLACEMENT_SKIPPED
+
+
+def test_a_refund_after_a_skipped_placement_is_skipped_not_manual(
+    world: World,
+) -> None:
+    order = skipped_placement(world)
+    later = SKIPPED_AT + MINUTE
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[NEXT_AGREEMENT] is EventStatus.SKIPPED
+    assert statuses[NEXT_PAYMENT] is EventStatus.SKIPPED
+    assert outcomes(world)[NEXT_AGREEMENT] == PLACEMENT_SKIPPED
+    assert "manual" not in {e.action for e in order_record(world.store, ORDER_ID)}
+    assert open_problems(world.store) == []
+
+
+def test_a_refund_after_a_skipped_refund_is_manual(world: World) -> None:
+    order = refused_refund(world)
+    skip(world, FIRST_AGREEMENT, SKIPPED_AT)
+    later = SKIPPED_AT + MINUTE
+    order.add_refund(10, later, [SHIPPING_BACK], [refund_event(21, later, "10.00")])
+
+    world.run(later + MINUTE)
+
+    statuses = world.statuses()
+    assert statuses[NEXT_AGREEMENT] is EventStatus.MANUAL
+    assert statuses[NEXT_PAYMENT] is EventStatus.MANUAL
+    assert credit_notes(world) == []
+    assert open_problems(world.store) == []
+
+
+def test_skipping_a_refund_leaves_the_refunds_held_behind_it_manual(
+    world: World,
+) -> None:
+    refused_refund(world, another=True)
+    assert world.statuses()[NEXT_AGREEMENT] is EventStatus.PENDING
+
+    skip(world, FIRST_AGREEMENT, SKIPPED_AT)
+
+    statuses = world.statuses()
+    assert statuses[NEXT_AGREEMENT] is EventStatus.MANUAL
+    assert statuses[NEXT_PAYMENT] is EventStatus.MANUAL
+    entry = order_record(world.store, ORDER_ID)[-1]
+    assert (entry.action, entry.operator) == ("manual", "bob")
+    assert entry.detail["events"] == [NEXT_AGREEMENT, NEXT_PAYMENT]
+    world.run(SKIPPED_AT + MINUTE)
+    assert credit_notes(world) == []
+
+
+def test_an_order_whose_refund_was_skipped_is_not_checked(world: World) -> None:
+    refused_refund(world)
+    skip(world, FIRST_AGREEMENT, SKIPPED_AT)
+    invoice = the_invoice(world)
+    world.erpnext.cancel("Sales Invoice", str(invoice["name"]))
+
+    reconcile(world, SKIPPED_AT + HOUR)
+
+    assert diverged(world) is None
+
+
+# Comparing a refunded or edited order with Shopify
+
+
+@pytest.fixture
+def every_order_recent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reconcile_module, "RECENT_ORDERS", timedelta(days=3650))
+
+
+@pytest.mark.usefixtures("every_order_recent")
+@pytest.mark.parametrize(
+    "fixture", list(REFUND_FIXTURES.values()), ids=lambda f: f.shape
+)
+def test_each_real_shape_reconciles_as_booked(
+    tmp_path: Path, fixture: RefundFixture
+) -> None:
+    world = fixture_order_world(tmp_path / "connector.sqlite3", fixture)
+    try:
+        order_id = str(fixture.order["legacyResourceId"])
+        world.run(FIXTURE_NOW)
+        world.run(FIXTURE_NOW + MINUTE)
+
+        reconcile(world, FIXTURE_NOW + HOUR)
+
+        assert diverged(world, order_id) is None
+        # The order was checked, unless an edit left it to the operator.
+        invoice = str(the_invoice(world)["name"])
+        world.erpnext.cancel("Sales Invoice", invoice)
+        reconcile(world, FIXTURE_NOW + 2 * HOUR)
+        expected = (
+            None
+            if fixture.shape in MANUAL_EDITS
+            else {
+                "Order": str(fixture.order["name"]),
+                f"Sales Invoice {invoice}": "cancelled in ERPNext",
+            }
+        )
+        assert diverged(world, order_id) == expected
+    finally:
+        world.store.close()
+
+
+def test_cash_above_the_returned_lines_is_no_divergence(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8, amount="18.50")])
+    world.run(REFUNDED + MINUTE)
+
+    reconcile(world, RECONCILED)
+
+    assert diverged(world) is None
+
+
+def edited(world: World) -> None:
+    """Order 1001, unpaid, with one unit of item 1 removed by an edit."""
+    order = Refunds(world, paid=False)
+    world.run()
+    order.agreements.append(agreement(500, "ORDER_EDIT", REFUNDED, ONE_UNIT))
+    order.refunds.append(refund(5, REFUNDED, []))
+    order.read(REFUNDED)
+    world.run(REFUNDED + MINUTE)
+    assert len(credit_notes(world)) == 1
+
+
+def test_an_edited_orders_sales_order_is_compared_by_its_quantities(
+    world: World,
+) -> None:
+    edited(world)
+
+    reconcile(world, RECONCILED)
+
+    # The billed Sales Order keeps the removed unit and its total.
+    assert diverged(world) is None
+
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    rows = sales_order["items"]
+    assert isinstance(rows, list)
+    rows[0]["qty"] = 2
+    reconcile(world, RECONCILED + HOUR)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        f"Sales Order {sales_order['name']} quantities": (
+            f"Item {item(1)}: 3 on the Sales Order, 2 in Shopify and its credit notes"
+        ),
+    }
+
+
+def test_invoices_that_differ_from_shopifys_sales_flag_the_order(
+    world: World,
+) -> None:
+    edited(world)
+    world.store.execute(
+        "UPDATE order_events SET data = json_set(data,"
+        " '$.sales[0].totalAmount.shopMoney.amount', '-19.00')"
+        " WHERE source_id = 'gid://shopify/OrderEditAgreement/500'"
+    )
+
+    reconcile(world, RECONCILED)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Invoices": (
+            "ERPNext's invoices less credit notes total 28.00, Shopify's sales 27.00"
+        ),
+    }
+
+
+def test_a_refund_payment_changed_by_hand_flags_the_order(world: World) -> None:
+    refunded(world)
+    (payment,) = refund_payments(world)
+    payment["paid_amount"] = 17.0
+
+    reconcile(world, RECONCILED)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        "Payments": (
+            "ERPNext's payments less refund payments total 29.00, Shopify's net"
+            " payment 28.00"
+        ),
+    }
+
+
+def test_an_order_with_an_event_still_to_book_is_not_compared(
+    world: World,
+) -> None:
+    order = refunded(world)
+    later = REFUNDED + 2 * MINUTE
+    unknown = sale_event(20, later, "5.00")
+    unknown["gateway"] = "unknown_gateway"
+    order.transactions.append(unknown)
+    order.read(later)
+    world.run(later + MINUTE)
+    assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) != []
+
+    reconcile(world, RECONCILED)
 
     assert diverged(world) is None

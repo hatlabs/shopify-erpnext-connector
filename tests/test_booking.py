@@ -3689,7 +3689,7 @@ def fixture_world(tmp_path: Path) -> Iterator[Callable[[RefundFixture], World]]:
     worlds: list[World] = []
 
     def make(fixture: RefundFixture) -> World:
-        world = _fixture_world(tmp_path / "connector.sqlite3", fixture)
+        world = fixture_order_world(tmp_path / "connector.sqlite3", fixture)
         worlds.append(world)
         return world
 
@@ -3698,7 +3698,7 @@ def fixture_world(tmp_path: Path) -> Iterator[Callable[[RefundFixture], World]]:
         world.store.close()
 
 
-def _fixture_world(path: Path, fixture: RefundFixture) -> World:
+def fixture_order_world(path: Path, fixture: RefundFixture) -> World:
     """The fixture's order in the fake shop, with every variant it sells
     bound to an Item of its SKU and order mode and refund booking on."""
     world = World(path, cutover=FIXTURE_CUTOVER)

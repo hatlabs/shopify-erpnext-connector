@@ -210,22 +210,26 @@ def _placed_sum(agreements: list[Node], key: str) -> str:
 
 
 def _placed_lines(agreements: list[Node]) -> list[Node]:
-    """The order agreements' product sales as unfulfilled line items."""
-    lines: list[Node] = []
+    """The order agreements' product sales as unfulfilled line items, less
+    the units later agreements return, as Shopify lowers both quantities on
+    a refund or edit of unfulfilled units."""
+    quantities: dict[str, int] = {}
     for placed in agreements:
-        sales = placed["sales"] if placed.get("reason") == "ORDER" else []
+        sales = placed["sales"]
         assert isinstance(sales, list)
+        placement = placed.get("reason") == "ORDER"
         for sale in sales:
-            if sale["lineType"] == "PRODUCT":
-                quantity = sale["quantity"]
-                lines.append(
-                    {
-                        "id": sale["lineItem"]["id"],
-                        "currentQuantity": quantity,
-                        "unfulfilledQuantity": quantity,
-                    }
-                )
-    return lines
+            if sale["lineType"] != "PRODUCT":
+                continue
+            line_id = sale["lineItem"]["id"]
+            if placement:
+                quantities[line_id] = sale["quantity"]
+            elif sale.get("actionType") == "RETURN" and line_id in quantities:
+                quantities[line_id] += sale["quantity"]
+    return [
+        {"id": line_id, "currentQuantity": left, "unfulfilledQuantity": left}
+        for line_id, left in quantities.items()
+    ]
 
 
 _PAID = {"SALE": 1, "CAPTURE": 1, "REFUND": -1}
