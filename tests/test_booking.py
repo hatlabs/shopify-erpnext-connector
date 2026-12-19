@@ -3330,6 +3330,29 @@ def test_a_refused_credit_note_fails_while_a_later_sale_books(world: World) -> N
     assert_balanced(world)
 
 
+def test_a_credit_note_halt_holds_back_a_later_capture(world: World) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+    later = REFUNDED + MINUTE
+    capture = transaction(20, "CAPTURE", "SUCCESS", later, "5.00")
+    capture["gateway"] = "shopify_payments"
+    order.transactions.append(capture)
+    order.read(later)
+    world.erpnext.drops_key.add("Sales Invoice")
+
+    result = world.run(later + MINUTE)
+
+    assert result.failed == (ORDER_ID,)
+    assert len(world.open_of(ProblemKind.ORDER_EVENT_HALTED)) == 1
+    statuses = world.statuses()
+    assert statuses["gid://shopify/RefundAgreement/900"] is EventStatus.FAILED
+    assert statuses["gid://shopify/OrderTransaction/20#SUCCESS"] is (
+        EventStatus.PENDING
+    )
+    assert len(world.erpnext.submitted("Payment Entry")) == 1
+
+
 def test_a_refund_of_units_a_hand_made_return_took_back_fails(world: World) -> None:
     order = Refunds(world)
     world.run()

@@ -1998,8 +1998,9 @@ class _Booking:
             if outcome is not _Outcome.APPLIED:
                 return outcome
         # A refund that waits for its payments or failed holds back every
-        # later event but sales and captures; an open edit adding units holds
-        # those too, so that they pay its invoice.
+        # later event but sales and captures, and a halt holds back those
+        # too; an open edit adding units holds them, so that they pay its
+        # invoice.
         held = False
         sales_held = False
         result = _Outcome.APPLIED
@@ -2024,7 +2025,7 @@ class _Booking:
             else:
                 continue
             if outcome in (_Outcome.UNSETTLED, _Outcome.ENDED) or (
-                outcome is _Outcome.FAILED and not change
+                outcome is _Outcome.FAILED and (not change or self._halted(order))
             ):
                 return _worse(result, outcome)
             if outcome in (_Outcome.FAILED, _Outcome.WAITING):
