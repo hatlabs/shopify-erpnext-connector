@@ -4272,6 +4272,37 @@ def added_then_paid(world: World, sales: list[Node], paid: str) -> Refunds:
     return order
 
 
+def test_a_retried_refund_payment_pays_the_accepted_amended_credit_note(
+    world: World,
+) -> None:
+    order = Refunds(world)
+    world.run()
+    order.add_refund(9, REFUNDED, [ONE_UNIT], [refund_event(8)])
+    world.erpnext.refusals["Payment Entry"] = 1
+    world.run(REFUNDED + MINUTE)
+    assert world.statuses()["gid://shopify/OrderTransaction/8#SUCCESS"] is (
+        EventStatus.FAILED
+    )
+    (credit_note,) = credit_notes(world)
+    world.erpnext.cancel("Sales Invoice", credit_note["name"])
+    amended = credit_note | {
+        "name": f"{credit_note['name']}-1",
+        "amended_from": credit_note["name"],
+        "docstatus": 1,
+        CONNECTOR_KEY_FIELD: None,
+    }
+    world.erpnext.docs["Sales Invoice"].append(amended)
+    accept(world)
+
+    world.run(ACCEPTED_AT + 30 * MINUTE)
+
+    (refund_payment,) = refund_payments(world)
+    assert references(refund_payment) == [(amended["name"], -18.0)]
+    assert world.statuses()["gid://shopify/OrderTransaction/8#SUCCESS"] is (
+        EventStatus.APPLIED
+    )
+
+
 def test_a_refund_of_an_added_line_credits_the_invoice_that_billed_it(
     world: World,
 ) -> None:

@@ -2603,7 +2603,8 @@ class _Booking:
         """A refund payment: a failed one makes no document, a pending one
         waits for its final state, a successful one becomes a Pay Payment
         Entry allocated to the refund's credit notes in the order they were
-        booked, each up to what it owes."""
+        booked, each by the name the order's latest acceptance gives it, up
+        to what it owes."""
         detail: dict[str, object] = {"event": event.key}
         if event.state in _FAILED_STATES:
             return _no_document(order, event)
@@ -2619,7 +2620,11 @@ class _Booking:
             raise BookingBlocked(
                 [f"Payment gateway {gateway} has no account in the configuration"]
             )
-        notes = [_text(c.get("credit note"), "Sales Invoice") for c in credited]
+        accepted = _latest_acceptance(order_record(self._connection, order.order_id))
+        notes = [
+            accepted.get(name, name)
+            for name in (_text(c.get("credit note"), "Sales Invoice") for c in credited)
+        ]
         customer: str | None = None
         allocations: list[tuple[str, Decimal]] = []
         left = amount
@@ -3534,14 +3539,7 @@ class _Booking:
         the edit's key: by the name the order's latest acceptance gives it,
         else as booked. The ledger names the order's own invoice."""
         record = order_record(self._connection, order_id)
-        accepted = next(
-            (
-                _accepted_invoices(e.detail)
-                for e in reversed(record)
-                if e.action == ACCEPTED_RECORD_ACTION
-            ),
-            {},
-        )
+        accepted = _latest_acceptance(record)
         found: list[tuple[str, str]] = []
         for entry in record:
             if entry.action != BILLED_RECORD_ACTION:
@@ -3780,6 +3778,19 @@ def _counts(
                 sold += _money(sale, "totalAmount")[0]
     total = sum((parse_amount(entry.get("total")) for entry in credited), Decimal(0))
     return abs(total + sold) <= CENT * len(agreements)
+
+
+def _latest_acceptance(record: Sequence[RecordEntry]) -> dict[str, str]:
+    """The Sales Invoices the order's latest acceptance names, by the name
+    booked, to the name accepted."""
+    return next(
+        (
+            _accepted_invoices(e.detail)
+            for e in reversed(record)
+            if e.action == ACCEPTED_RECORD_ACTION
+        ),
+        {},
+    )
 
 
 def _accepted_invoices(detail: Mapping[str, object]) -> dict[str, str]:
