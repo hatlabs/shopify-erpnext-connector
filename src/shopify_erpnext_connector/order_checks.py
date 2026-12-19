@@ -103,10 +103,11 @@ def _key_field_problems(erpnext: ErpNextClient, doctype: str) -> list[str]:
     A write that commits after the connector gave up on it can race the next
     pass's insert; only a unique index stops a second document. Frappe stores
     an empty unique value as NULL, so documents without a key do not collide.
-    Cancel then Amend, and Duplicate, copy every field not marked `no_copy`,
-    so the copy would collide with the original. A field above permission
-    level 0 is dropped from an insert by a role that may not write that
-    level, leaving a document no lookup by key finds.
+    Duplicate copies every field not marked `no_copy`, so the copy would
+    collide with the original. Cancel then Amend copies `no_copy` fields too,
+    so the unique index refuses the amended draft until its key is cleared.
+    A field above permission level 0 is dropped from an insert by a role
+    that may not write that level, leaving a document no lookup by key finds.
     """
     try:
         meta = erpnext.get_meta(doctype)
