@@ -20,6 +20,7 @@ from shopify_erpnext_connector.store import (
     purge_push_history,
     set_dry_run,
     set_order_mode,
+    set_refund_booking,
     transaction,
     utc_timestamp,
 )
@@ -450,6 +451,7 @@ def test_orders_from_before_the_refunds_migration_have_no_order_state(
 
 
 STORES_BEFORE_CLOSE_CHECKS = 12
+STORES_BEFORE_REFUND_BOOKING = 13
 
 
 @pytest.mark.parametrize(
@@ -495,6 +497,8 @@ def test_the_close_check_migration_marks_owned_orders_with_a_change(
 
 def test_a_fresh_store_reads_no_orders(store: sqlite3.Connection) -> None:
     settings = order_settings(store)
+
+    assert settings.refund_booking_since is None
 
     assert settings.mode is OrderMode.OFF
     assert settings.cutover_at is None
@@ -864,6 +868,32 @@ def test_a_store_from_before_order_intake_keeps_its_settings(db_path: Path) -> N
 
     assert dry_run(connection) is False
     assert order_settings(connection).mode is OrderMode.OFF
+    connection.close()
+
+
+def test_refund_booking_is_set_from_a_time_and_cleared(
+    store: sqlite3.Connection,
+) -> None:
+    with transaction(store):
+        set_refund_booking(store, NOW)
+
+    assert order_settings(store).refund_booking_since == NOW
+
+    with transaction(store):
+        set_refund_booking(store, None)
+
+    assert order_settings(store).refund_booking_since is None
+
+
+def test_a_store_from_before_the_refund_booking_migration_has_it_off(
+    db_path: Path,
+) -> None:
+    connection = sqlite3.connect(db_path, isolation_level=None)
+    migrate(connection, MIGRATIONS[:STORES_BEFORE_REFUND_BOOKING])
+
+    migrate(connection, MIGRATIONS)
+
+    assert order_settings(connection).refund_booking_since is None
     connection.close()
 
 

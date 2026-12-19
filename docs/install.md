@@ -85,11 +85,11 @@ Order booking also needs these records, each named in the `[orders]` section. Th
 | Shipping income account | `orders.accounts.shipping_income` | root type Income; shipping is booked as a row on it |
 | VAT accounts | `orders.vat_accounts` | account type Tax; one for each of the 27 EU member states |
 | Payment accounts | `orders.payment_accounts` | account type Bank or Cash; one for each Shopify payment gateway |
-| Shipping and adjustment items | `orders.shipping_item`, `orders.adjustment_item` | optional; non-stock items, not disabled |
+| Shipping and adjustment items | `orders.shipping_item`, `orders.adjustment_item` | required while refund booking is on, optional otherwise; non-stock items, not disabled |
 
 Every account must belong to the company, and be neither a group nor disabled. An account configured in two roles must fit both.
 
-`orders.shipping_item` and `orders.adjustment_item` are reserved for booking refunds, which is not built. Nothing uses them; each one that is set is checked at start.
+`orders.shipping_item` and `orders.adjustment_item` are the items refund booking puts shipping and amount-only refunds on. Each one that is set is checked at start. `refund-booking on` is refused unless both are set and usable in ERPNext, and while refund booking is on the start-up checks require them too.
 
 Booking also reads the Country record of each order's addresses by its code, as ERPNext ships them.
 
@@ -162,8 +162,8 @@ The `[orders]` section enables order booking. Without it the connector syncs inv
 | `orders.cost_center` | required | the cost center of every document the connector creates |
 | `orders.customer_group` | required | the group of the Customers the connector creates |
 | `orders.default_customer` | required | the Customer of orders placed without a Shopify customer |
-| `orders.shipping_item` | unset | optional, reserved for refund booking, which is not built; checked at start when set |
-| `orders.adjustment_item` | unset | optional, reserved for refund booking, which is not built; checked at start when set |
+| `orders.shipping_item` | unset | the item of shipping refunds; required while refund booking is on, checked at start when set |
+| `orders.adjustment_item` | unset | the item of amount-only refunds; required while refund booking is on, checked at start when set |
 | `orders.erpnext_first_tag_prefix` | `erpnext:` | the tag prefix that marks an order created in ERPNext first, see [ERPNext-first orders](go-live.md#erpnext-first-orders) |
 | `orders.poll_interval_seconds` | unset | how often Shopify's changed orders are read, in seconds; unset, on every pass |
 | `orders.settle_seconds` | `120` | how long a new order waits before its first write, so a tag added just after it was created is seen |

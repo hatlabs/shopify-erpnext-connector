@@ -73,6 +73,7 @@ from shopify_erpnext_connector.erpnext import (
 from shopify_erpnext_connector.intake import (
     CANCELLED_STATE,
     ORDER_REASON,
+    STREAM_FAILURES,
     Classification,
     EventStatus,
     RecordEntry,
@@ -81,6 +82,7 @@ from shopify_erpnext_connector.intake import (
     StoredOrder,
     Stream,
     append_record,
+    is_order_change,
     mark_close_check,
     order_events,
     order_record,
@@ -996,15 +998,6 @@ class _Shortfall(BookingBlocked):
 
 
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
-# The problems a failed event of each stream opens, the first unless it is a
-# stock shortfall; once none of the stream's events has failed, all resolve.
-STREAM_FAILURES = {
-    Stream.ACCOUNTING: (ProblemKind.ORDER_EVENT_FAILED,),
-    Stream.FULFILLMENT: (
-        ProblemKind.ORDER_DELIVERY_FAILED,
-        ProblemKind.ORDER_STOCK_SHORTFALL,
-    ),
-}
 # How Frappe names the exception for a stock ledger that would go negative
 # (`NegativeStockError` in erpnext/stock/stock_ledger.py, a ValidationError).
 _NEGATIVE_STOCK = "NegativeStockError"
@@ -1043,14 +1036,44 @@ _LINE_ITEMS = "line items"
 _PLACEMENT_SKIPPED = "the order's placement was skipped"
 # What dry-run names the Sales Order it has not made.
 _DRY_RUN_SALES_ORDER = "the order's Sales Order"
-# The record entries of applied events that made documents, with the detail
-# naming each document; a Delivery Note made by hand carries no key of ours.
-RECORDED_DOCUMENTS: Mapping[str, tuple[tuple[str, str], ...]] = {
-    "booked": (("Sales Order", "sales order"), ("Sales Invoice", "sales invoice")),
-    "paid": (("Payment Entry", "payment entry"),),
-    "delivered": ((_DELIVERY_NOTE, "delivery note"),),
+CREDITED_RECORD_ACTION = "credited"
+REFUNDED_RECORD_ACTION = "refunded"
+# What a credit note's connector key names it: a return Sales Invoice.
+CREDIT_NOTE = "Credit Note"
+
+
+@dataclass(frozen=True)
+class RecordedDocument:
+    """A document a record entry names: its ERPNext doctype, the entry's
+    detail naming it, and what its connector key names it, `document_key`'s
+    `kind`."""
+
+    doctype: str
+    detail: str
+    kind: str
+
+
+# The record entries of applied events that made documents, with the
+# documents each names; a Delivery Note made by hand carries no key of ours.
+RECORDED_DOCUMENTS: Mapping[str, tuple[RecordedDocument, ...]] = {
+    "booked": (
+        RecordedDocument("Sales Order", "sales order", "Sales Order"),
+        RecordedDocument("Sales Invoice", "sales invoice", "Sales Invoice"),
+    ),
+    "paid": (RecordedDocument("Payment Entry", "payment entry", "Payment Entry"),),
+    "delivered": (RecordedDocument(_DELIVERY_NOTE, "delivery note", _DELIVERY_NOTE),),
+    CREDITED_RECORD_ACTION: (
+        RecordedDocument("Sales Invoice", "credit note", CREDIT_NOTE),
+    ),
+    REFUNDED_RECORD_ACTION: (
+        RecordedDocument("Payment Entry", "payment entry", "Payment Entry"),
+    ),
 }
 MADE_BY_HAND = "made by hand"
+# The record entry of an event refund booking has yet to book: booking its
+# documents is not built.
+_WAITS = "waits"
+_NOT_BUILT = "not built"
 # The detail of a placement's entry holding the totals booked, by field.
 BOOKED_TOTALS = "totals"
 # The details of a placement's entry holding the tax on its sales, and
@@ -1065,12 +1088,14 @@ _KEY_SUFFIXES = {
     "Sales Invoice": "sales-invoice",
     "Payment Entry": "payment-entry",
     _DELIVERY_NOTE: "delivery-note",
+    CREDIT_NOTE: "credit-note",
 }
 
 
-def document_key(event_key: str, doctype: str) -> str:
-    """The connector key of the document booking makes for the event."""
-    return f"{event_key}:{_KEY_SUFFIXES[doctype]}"
+def document_key(event_key: str, kind: str) -> str:
+    """The connector key of the document booking makes for the event: a
+    doctype, or `CREDIT_NOTE`. An event makes at most one of each."""
+    return f"{event_key}:{_KEY_SUFFIXES[kind]}"
 
 
 def book_orders(
@@ -1241,11 +1266,32 @@ class _Booking:
             if outcome is not _Outcome.APPLIED:
                 return outcome
         for event in events:
-            if event.source is Source.TRANSACTION and event.status in _OPEN:
+            if event.status not in _OPEN:
+                continue
+            if is_order_change(event):
+                self._wait_not_built(order, event)
+            elif event.source is Source.TRANSACTION:
                 outcome = self._apply(order, event, self._pay)
                 if outcome is not _Outcome.APPLIED:
                     return outcome
         return _Outcome.APPLIED
+
+    def _wait_not_built(self, order: StoredOrder, event: StoredEvent) -> None:
+        """Leave an edit, refund or cancellation that refund booking will
+        book pending, saying so once on the order's record."""
+        noted = any(
+            entry.action == _WAITS and entry.detail.get("event") == event.key
+            for entry in order_record(self._connection, order.order_id)
+        )
+        if not noted:
+            with transaction(self._connection):
+                append_record(
+                    self._connection,
+                    order.order_id,
+                    self._now,
+                    _WAITS,
+                    {"event": event.key, "outcome": _NOT_BUILT},
+                )
 
     def _book_fulfillments(
         self, order: StoredOrder, events: Sequence[StoredEvent], placement: StoredEvent
