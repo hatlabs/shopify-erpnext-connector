@@ -25,6 +25,8 @@ _AGREEMENT_TYPES = {
     "REFUND": "RefundAgreement",
     "RETURN": "ReturnAgreement",
 }
+# Order fields the fake returns only to a query that names them.
+_QUERIED_FIELDS = ("refunds", "lineItems", "netPaymentSet")
 _OPERATIONS = ("OrderChanges", "IntakeOrder", "OrderAgreements", "AgreementSales")
 
 Node = dict[str, object]
@@ -107,15 +109,50 @@ def _taxes(tax: str, rate: str) -> list[Node]:
 
 
 def agreement(
-    n: int, reason: str, happened_at: datetime, sales: list[Node] | None = None
+    n: int,
+    reason: str,
+    happened_at: datetime,
+    sales: list[Node] | None = None,
+    refund: int | None = None,
 ) -> Node:
+    """Agreement `n`; a refund agreement names Refund `refund`, or none."""
     typename = _AGREEMENT_TYPES[reason]
-    return {
+    node: Node = {
         "__typename": typename,
         "id": f"gid://shopify/{typename}/{n}",
         "happenedAt": shopify_time(happened_at),
         "reason": reason,
         "sales": [product_sale(n, 1, "10.00")] if sales is None else sales,
+    }
+    if reason == "REFUND":
+        node["refund"] = None if refund is None else {"id": refund_gid(refund)}
+    return node
+
+
+def refund_gid(n: int) -> str:
+    return f"gid://shopify/Refund/{n}"
+
+
+def refund(n: int, created_at: datetime, transactions: list[Node]) -> Node:
+    """Refund `n` listing the given `transaction` nodes."""
+    return {
+        "id": refund_gid(n),
+        "createdAt": shopify_time(created_at),
+        "transactions": {
+            "nodes": [
+                {"id": t["id"], "kind": t["kind"], "status": t["status"]}
+                for t in transactions
+            ],
+            "pageInfo": {"hasNextPage": False},
+        },
+    }
+
+
+def line_item(n: int, current: int, unfulfilled: int) -> Node:
+    return {
+        "id": f"gid://shopify/LineItem/{n}",
+        "currentQuantity": current,
+        "unfulfilledQuantity": unfulfilled,
     }
 
 
@@ -172,6 +209,38 @@ def _placed_sum(agreements: list[Node], key: str) -> str:
     return f"{total:.2f}"
 
 
+def _placed_lines(agreements: list[Node]) -> list[Node]:
+    """The order agreements' product sales as unfulfilled line items."""
+    lines: list[Node] = []
+    for placed in agreements:
+        sales = placed["sales"] if placed.get("reason") == "ORDER" else []
+        assert isinstance(sales, list)
+        for sale in sales:
+            if sale["lineType"] == "PRODUCT":
+                quantity = sale["quantity"]
+                lines.append(
+                    {
+                        "id": sale["lineItem"]["id"],
+                        "currentQuantity": quantity,
+                        "unfulfilledQuantity": quantity,
+                    }
+                )
+    return lines
+
+
+_PAID = {"SALE": 1, "CAPTURE": 1, "REFUND": -1}
+
+
+def _net_payment(transactions: list[Node]) -> str:
+    """Successful sales and captures less successful refunds."""
+    total = Decimal(0)
+    for t in transactions:
+        if t["status"] == "SUCCESS" and t["kind"] in _PAID:
+            amount = _dict(_dict(t["amountSet"])["shopMoney"])["amount"]
+            total += _PAID[str(t["kind"])] * Decimal(str(amount))
+    return f"{total:.2f}"
+
+
 def address(country: str = "FI") -> Node:
     return {
         "firstName": CUSTOMER_FIRST_NAME,
@@ -196,6 +265,9 @@ def order_node(
     agreements: list[Node] | None = None,
     transactions: list[Node] | None = None,
     fulfillments: list[Node] | None = None,
+    refunds: list[Node] | None = None,
+    line_items: list[Node] | None = None,
+    net_payment: str | None = None,
     country: str = "FI",
     tax_id: str | None = None,
     guest: bool = False,
@@ -204,11 +276,14 @@ def order_node(
 
     Without `agreements` the order has one order agreement at `created_at`.
     A `guest` order has no customer. Shopify's original total and tax are
-    those of the order agreement's sales.
+    those of the order agreement's sales. Without `line_items` each product
+    sale of the order agreement is a line item with nothing fulfilled, and
+    without `net_payment` it is what the successful transactions moved.
     """
     agreements = (
         [agreement(n, "ORDER", created_at)] if agreements is None else agreements
     )
+    transactions = [] if transactions is None else transactions
     customer: Node | None = (
         None
         if guest
@@ -235,9 +310,17 @@ def order_node(
         "shippingAddress": address(country),
         "originalTotalPriceSet": money(_placed_sum(agreements, "totalAmount")),
         "totalTaxSet": money(_placed_sum(agreements, "totalTaxAmount")),
+        "netPaymentSet": money(
+            _net_payment(transactions) if net_payment is None else net_payment
+        ),
         "agreements": agreements,
-        "transactions": [] if transactions is None else transactions,
+        "transactions": transactions,
         "fulfillments": [] if fulfillments is None else fulfillments,
+        "refunds": [] if refunds is None else refunds,
+        "lineItems": {
+            "nodes": _placed_lines(agreements) if line_items is None else line_items,
+            "pageInfo": {"hasNextPage": False},
+        },
     }
 
 
@@ -290,7 +373,7 @@ class FakeOrderShop:
             return httpx.Response(500, json={})
         if "query IntakeOrder" in query:
             self.order_reads.append(str(node["id"]))
-            return self._order(node, variables)
+            return self._order(node, variables, query)
         if "query OrderAgreements" in query:
             agreements = self._agreements(node, variables, variables["after"])
             return _data({"order": {"agreements": agreements}})
@@ -326,13 +409,19 @@ class FakeOrderShop:
         ]
         return _data({"orders": _page(rows, variables["first"], variables["after"])})
 
-    def _order(self, node: Node, variables: Node) -> httpx.Response:
+    def _order(self, node: Node, variables: Node, query: str) -> httpx.Response:
+        # Fields a query does not name are left out, as Shopify does.
         rendered = {
             key: value
             for key, value in node.items()
             if key not in ("agreements", "fulfillments")
+            and (key not in _QUERIED_FIELDS or f" {key}" in query)
         }
-        rendered["agreements"] = self._agreements(node, variables, None)
+        agreements = self._agreements(node, variables, None)
+        if "on RefundAgreement { refund { id } }" not in query:
+            for edge in _list(agreements["edges"]):
+                _dict(_dict(edge)["node"]).pop("refund", None)
+        rendered["agreements"] = agreements
         rendered["fulfillments"] = node["fulfillments"]
         errors: list[Node] = []
         if self.customers_denied or node["id"] in self.denied_orders:
