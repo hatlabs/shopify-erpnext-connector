@@ -43,6 +43,9 @@ _GET_DOCTYPE = "frappe.desk.form.load.getdoctype"
 _UPDATE_SALES_ORDER_STATUS = (
     "erpnext.selling.doctype.sales_order.sales_order.update_status"
 )
+# Desk's Update Items on a submitted Sales Order; needs write permission on
+# it, and create permission for a new row (read from code).
+_UPDATE_CHILD_QTY_RATE = "erpnext.controllers.accounts_controller.update_child_qty_rate"
 # Answers with the site's time zone; open to any user (read from code).
 _GET_TIME_ZONE = "frappe.client.get_time_zone"
 _CANCEL = "frappe.client.cancel"
@@ -413,6 +416,24 @@ class ErpNextClient:
         status before trying again.
         """
         self.call_method(_UPDATE_SALES_ORDER_STATUS, {"status": "Draft", "name": name})
+
+    def update_sales_order_items(self, name: str, rows: Sequence[Document]) -> None:
+        """Set the submitted Sales Order's rows to `rows`, as desk's Update
+        Items does: a row with a `docname` changes that row, one without is
+        added, and a row left out is deleted.
+
+        Not retried after an unknown outcome; the caller re-reads the order's
+        rows before trying again.
+        """
+        self.call_method(
+            _UPDATE_CHILD_QTY_RATE,
+            {
+                "parent_doctype": "Sales Order",
+                "trans_items": json.dumps(list(rows)),
+                "parent_doctype_name": name,
+                "child_docname": "items",
+            },
+        )
 
     def cancel(self, doctype: str, name: str) -> None:
         """Cancel the submitted document; Frappe refuses any other.

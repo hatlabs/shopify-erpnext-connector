@@ -2522,7 +2522,7 @@ def test_refund_booking_off_names_the_events_left_manual(
     assert out.splitlines() == [
         "Environment: staging",
         "Refund booking: off",
-        "Left as manual, as their refunds were waiting:",
+        "Left as manual, as their refunds or edits adding units were waiting:",
         *(f"  {key}" for key in manual),
     ]
     assert state.posted == [("/refund-booking", {"on": False})]

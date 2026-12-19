@@ -42,6 +42,15 @@ waits, or after its credit note failed, only sales and captures pass it;
 after `REFUND_WAIT` it is left manual, as is anything refund booking cannot
 book, raising no problem, and so are the order's later changes.
 
+An edit adding product units, as a new line or a raised quantity, has them
+added to the Sales Order through `update_child_qty_rate`, its Actual tax
+rows left as they are, and billed by an invoice of its own at the edit's
+amounts and tax, its rows linked to the Sales Order's; on an unpaid order
+its returns are credited first. A Sales Order the connector closed is
+reopened first; one closed outside it leaves the edit manual. Sales and
+captures wait behind an open edit adding units, and a payment settles the
+order's invoices oldest first.
+
 Building the documents from Shopify's data is kept apart from the I/O
 that looks up and writes them. Every write is keyed (`insert_once`), so a
 placement that fails halfway resumes where it stopped. Problems and the
@@ -84,6 +93,7 @@ from shopify_erpnext_connector.erpnext import (
     TotalsCheck,
 )
 from shopify_erpnext_connector.intake import (
+    ACCEPTED_RECORD_ACTION,
     CANCELLED_STATE,
     CREDITED_RECORD_ACTION,
     ORDER_REASON,
@@ -159,6 +169,9 @@ UNANSWERED_ALERT_AFTER = 8
 _NET_TOTAL = "net_total"
 _TAXES_TOTAL = "total_taxes_and_charges"
 _GRAND_TOTAL = "grand_total"
+_SALES_ORDER_ITEM = "Sales Order Item"
+# A record entry's line: item code, quantity, rate.
+_LINE_FIELDS = 3
 
 
 class BookingBlocked(Exception):
@@ -569,14 +582,14 @@ def payment_entry_body(
     *,
     customer: str,
     amount: Decimal,
-    allocated: Decimal,
+    allocations: Sequence[tuple[str, Decimal]],
     account: str,
-    invoice: str,
     reference: str,
     posting_date: str,
     orders: OrdersConfig,
 ) -> Document:
-    """A received payment; `allocated` of it settles the invoice."""
+    """A received payment settling each invoice of `allocations` by its
+    amount; what is left is an advance."""
     body: Document = {
         "naming_series": orders.naming_series.payment_entry,
         "payment_type": "Receive",
@@ -591,16 +604,16 @@ def payment_entry_body(
         "reference_no": reference,
         "reference_date": posting_date,
         "cost_center": orders.cost_center,
-        "references": [],
-    }
-    if allocated > 0:
-        body["references"] = [
+        "references": [
             {
                 "reference_doctype": "Sales Invoice",
                 "reference_name": invoice,
                 "allocated_amount": float(allocated),
             }
-        ]
+            for invoice, allocated in allocations
+            if allocated > 0
+        ],
+    }
     return body
 
 
@@ -608,15 +621,15 @@ def refund_payment_body(
     *,
     customer: str,
     amount: Decimal,
-    allocated: Decimal,
+    allocations: Sequence[tuple[str, Decimal]],
     account: str,
-    credit_note: str,
     reference: str,
     posting_date: str,
     orders: OrdersConfig,
 ) -> Document:
-    """A payment back to the customer; `allocated` of it settles the credit
-    note, which ERPNext takes only as a negative allocation."""
+    """A payment back to the customer settling each credit note of
+    `allocations` by its amount, which ERPNext takes only as a negative
+    allocation."""
     body: Document = {
         "naming_series": orders.naming_series.payment_entry,
         "payment_type": "Pay",
@@ -631,16 +644,16 @@ def refund_payment_body(
         "reference_no": reference,
         "reference_date": posting_date,
         "cost_center": orders.cost_center,
-        "references": [],
-    }
-    if allocated > 0:
-        body["references"] = [
+        "references": [
             {
                 "reference_doctype": "Sales Invoice",
                 "reference_name": credit_note,
                 "allocated_amount": float(-allocated),
             }
-        ]
+            for credit_note, allocated in allocations
+            if allocated > 0
+        ],
+    }
     return body
 
 
@@ -926,6 +939,329 @@ def credit_note_body(
 
 
 @dataclass(frozen=True)
+class BilledInvoice:
+    """An invoice of the order: `billed_by` is the key of the edit whose
+    added units it bills, None for the order's own; `lines` are the line
+    item and shipping line IDs its sales billed."""
+
+    name: str
+    billed_by: str | None
+    lines: frozenset[str]
+
+
+def split_returns(
+    sales: Sequence[object],
+    invoices: Sequence[BilledInvoice],
+    left: Mapping[tuple[str, str], int],
+    known: Mapping[str, str],
+) -> list[tuple[BilledInvoice, list[object]]]:
+    """The return sales each invoice credits, newest invoice first, those
+    crediting nothing left out; `invoices` are the order's, oldest first.
+
+    A line's units go back to the invoices that billed its line item,
+    newest first, each taking at most the units of the item it has `left`
+    by invoice name and item code, and the oldest the rest; a line split so
+    has its amount and tax split with its units. Returned shipping goes to
+    the newest invoice that billed its shipping line. Either goes to the
+    order's own invoice when none billed it. Adjustments and any other sale
+    go with the newest invoice credited. `known` maps the order's line items
+    to their item codes. Each invoice keeps the sales' order."""
+    newest_first = list(reversed(invoices))
+    room = dict(left)
+    parts: dict[str, list[tuple[int, object]]] = {}
+    rest: list[tuple[int, object]] = []
+    for index, sale in enumerate(sales):
+        if not isinstance(sale, dict) or sale.get("actionType") != _RETURN_ACTION:
+            rest.append((index, sale))
+            continue
+        line_type = sale.get("lineType")
+        if line_type == _SHIPPING:
+            line = sale.get("shippingLine")
+            line_id = line.get("id") if isinstance(line, dict) else None
+            target = next((i for i in newest_first if line_id in i.lines), invoices[0])
+            parts.setdefault(target.name, []).append((index, sale))
+            continue
+        line_id = _line_item_id(sale)
+        code = None if line_id is None else known.get(line_id)
+        qty = sale.get("quantity")
+        if (
+            line_type != _PRODUCT
+            or code is None
+            or not isinstance(qty, int)
+            or isinstance(qty, bool)
+            or qty >= 0
+        ):
+            rest.append((index, sale))
+            continue
+        candidates = [i for i in newest_first if line_id in i.lines] or [invoices[0]]
+        units = -qty
+        shares: list[tuple[BilledInvoice, int]] = []
+        for position, invoice in enumerate(candidates):
+            last = position == len(candidates) - 1
+            has = max(room.get((invoice.name, code), 0), 0)
+            take = units if last else min(units, has)
+            if take:
+                shares.append((invoice, take))
+                room[(invoice.name, code)] = room.get((invoice.name, code), 0) - take
+                units -= take
+            if not units:
+                break
+        if len(shares) == 1:
+            parts.setdefault(shares[0][0].name, []).append((index, sale))
+            continue
+        for (invoice, _), part in zip(
+            shares, _split_sale(sale, [count for _, count in shares]), strict=True
+        ):
+            parts.setdefault(invoice.name, []).append((index, part))
+    newest = next((i for i in newest_first if i.name in parts), invoices[0])
+    parts.setdefault(newest.name, []).extend(rest)
+    return [
+        (invoice, [sale for _, sale in sorted(parts[invoice.name], key=_first)])
+        for invoice in newest_first
+        if invoice.name in parts
+    ]
+
+
+def _first(pair: tuple[int, object]) -> int:
+    return pair[0]
+
+
+def _split_sale(sale: Mapping[str, object], counts: Sequence[int]) -> list[Document]:
+    """The return sale as one sale per count of its units: the highest unit
+    rates go first, as a credit note returns them, and the tax is split
+    by units, the last part taking what rounding leaves."""
+    total, currency = _money(sale, "totalAmount")
+    tax, _ = _money(sale, "totalTaxAmount")
+    units = sum(counts)
+    rates = sorted(
+        (rate for qty, rate in split_rate(tax - total, units) for _ in range(qty)),
+        reverse=True,
+    )
+    parts: list[Document] = []
+    start = 0
+    taxed = Decimal(0)
+    for position, count in enumerate(counts):
+        net = sum(rates[start : start + count], Decimal(0))
+        start += count
+        part_tax = (
+            tax - taxed
+            if position == len(counts) - 1
+            else (tax * count / units).quantize(CENT)
+        )
+        taxed += part_tax
+        parts.append(
+            {
+                **sale,
+                "quantity": -count,
+                "totalAmount": _shop_money(part_tax - net, currency),
+                "totalTaxAmount": _shop_money(part_tax, currency),
+            }
+        )
+    return parts
+
+
+def _shop_money(amount: Decimal, currency: str) -> Document:
+    return {"shopMoney": {"amount": str(amount), "currencyCode": currency}}
+
+
+def adds_units(sales: Sequence[object]) -> bool:
+    """Whether an edit's sales add product units: a new line or a raised
+    quantity."""
+    return any(_adds(sale) for sale in sales)
+
+
+def _adds(sale: object) -> bool:
+    return (
+        isinstance(sale, dict)
+        and sale.get("actionType") == _ORDER_ACTION
+        and sale.get("lineType") == _PRODUCT
+    )
+
+
+@dataclass(frozen=True)
+class Addition:
+    """What an edit adds: its sales planned as a placement would be, whose
+    lines go on the Sales Order and a new invoice. `raises` holds, per
+    line, whether its line item was already on the order; `line_items`
+    maps each new line item to the item code it is booked as."""
+
+    planned: Placement
+    raises: tuple[bool, ...]
+    line_items: Mapping[str, str]
+
+
+def added_bindings(
+    sales: Sequence[Mapping[str, object]],
+    bound: Mapping[str, str],
+    known: Mapping[str, str],
+) -> dict[str, str]:
+    """The item code each added product sale's variant is booked as, by
+    variant ID: a line item already on the order keeps the code it was
+    booked as, in `known`; a new one takes its variant's binding in
+    `bound`. Raises `BookingBlocked` naming each new line item whose
+    variant is unbound."""
+    resolved: dict[str, str] = {}
+    reasons: list[str] = []
+    for sale in sales:
+        if not _adds(sale):
+            continue
+        line_id, variant = _line_item_id(sale), _variant_id(sale)
+        if line_id is None or variant is None:
+            raise BookingBlocked(["Shopify's sale has an unexpected shape"])
+        code = known.get(line_id) or bound.get(variant)
+        if code is None:
+            sku = _sku(sale) or "(none)"
+            reasons.append(
+                f"Shopify line item {line_id.rpartition('/')[2]}: SKU {sku} is not"
+                " bound to an ERPNext Item"
+            )
+            continue
+        resolved[variant] = code
+    if reasons:
+        raise BookingBlocked(reasons)
+    return resolved
+
+
+def plan_addition(
+    order_id: str,
+    order_name: str,
+    sales: Sequence[Mapping[str, object]],
+    buyer: Buyer,
+    resolved: Mapping[str, str],
+    known: Collection[str],
+    sales_items: Collection[str],
+    orders: OrdersConfig,
+) -> Addition:
+    """The edit's added sales, products and shipping, planned as placement
+    plans an order's: `resolved` as `added_bindings` gives it, `known` the
+    line items already on the order. Raises `BookingBlocked` as placement
+    does."""
+    planned = plan_placement(
+        order_id, order_name, sales, buyer, resolved, sales_items, orders
+    )
+    raises: list[bool] = []
+    line_items: dict[str, str] = {}
+    for sale in sales:
+        line_id, variant = _line_item_id(sale), _variant_id(sale)
+        if not _adds(sale) or line_id is None or variant is None:
+            continue
+        total, _ = _money(sale, "totalAmount")
+        tax, _ = _money(sale, "totalTaxAmount")
+        qty = sale.get("quantity")
+        if not isinstance(qty, int):
+            raise BookingBlocked(["Shopify's sale has an unexpected quantity"])
+        # As many lines as placement planned for the sale.
+        raises += [line_id in known] * len(split_rate(total - tax, qty))
+        if line_id not in known:
+            line_items[line_id] = resolved[variant]
+    return Addition(planned, tuple(raises), line_items)
+
+
+def _line_item_id(sale: Mapping[str, object]) -> str | None:
+    line = sale.get("lineItem")
+    found = line.get("id") if isinstance(line, dict) else None
+    return found if isinstance(found, str) else None
+
+
+def sales_order_update(
+    rows: Sequence[Mapping[str, object]], addition: Addition, delivery_date: str
+) -> list[Document]:
+    """`update_child_qty_rate`'s rows: every row of the Sales Order as it
+    is, an added line of a line item already on the order raising a row of
+    its item at its rate if there is one, and a new row for each other."""
+    items: list[Document] = [
+        {
+            "docname": row.get("name"),
+            "item_code": row.get("item_code"),
+            "qty": float(_number(row, "qty", _SALES_ORDER_ITEM)),
+            "rate": float(_number(row, "rate", _SALES_ORDER_ITEM)),
+            "delivery_date": row.get("delivery_date"),
+            "conversion_factor": float(
+                _number(row, "conversion_factor", _SALES_ORDER_ITEM) or 1
+            ),
+            "uom": row.get("uom"),
+        }
+        for row in _by_index(rows)
+    ]
+    for line, raises in zip(addition.planned.lines, addition.raises, strict=True):
+        raised = next(
+            (
+                item
+                for item in items
+                if raises
+                and "docname" in item
+                and item["item_code"] == line.item_code
+                and cents(item["rate"]) == line.rate
+            ),
+            None,
+        )
+        if raised is not None:
+            raised["qty"] = float(Decimal(str(raised["qty"])) + line.qty)
+            continue
+        items.append(
+            {
+                "item_code": line.item_code,
+                "qty": float(line.qty),
+                "rate": float(line.rate),
+                "delivery_date": delivery_date,
+                "conversion_factor": 1.0,
+            }
+        )
+    return items
+
+
+def held_units(rows: Sequence[Mapping[str, object]]) -> dict[tuple[str, Decimal], int]:
+    """The Sales Order rows' units by item code and rate."""
+    held: dict[tuple[str, Decimal], int] = {}
+    for row in rows:
+        key = (
+            _text(row.get("item_code"), "Item"),
+            _number(row, "rate", _SALES_ORDER_ITEM).quantize(CENT),
+        )
+        held[key] = held.get(key, 0) + int(_number(row, "qty", _SALES_ORDER_ITEM))
+    return {key: qty for key, qty in held.items() if qty}
+
+
+def billed_rows(
+    sales_order: str, rows: Sequence[Mapping[str, object]], lines: Sequence[Line]
+) -> list[str]:
+    """The Sales Order row each added line bills: one of its item at its
+    rate with that much left to bill, the last first, since rows are added
+    at the end. Raises `BookingBlocked` for a line no row has left."""
+    left = {
+        _text(row.get("name"), _SALES_ORDER_ITEM): (
+            cents(row.get("amount")) or Decimal(0)
+        )
+        - (cents(row.get("billed_amt")) or Decimal(0))
+        for row in rows
+    }
+    ordered = list(reversed(_by_index(rows)))
+    picked: list[str] = []
+    for line in lines:
+        wanted = line.rate * line.qty
+        found = next(
+            (
+                str(row.get("name"))
+                for row in ordered
+                if row.get("item_code") == line.item_code
+                and cents(row.get("rate")) == line.rate
+                and left[str(row.get("name"))] >= wanted
+            ),
+            None,
+        )
+        if found is None:
+            raise BookingBlocked(
+                [
+                    f"Sales Order {sales_order} has no row of item {line.item_code}"
+                    f" at {line.rate} with {line.qty} left to bill"
+                ]
+            )
+        left[found] -= wanted
+        picked.append(found)
+    return picked
+
+
+@dataclass(frozen=True)
 class OrderRow:
     """A Sales Order row and the quantity it has left to deliver."""
 
@@ -964,20 +1300,39 @@ def placed_line_items(
 
 
 def fulfilled_lines(
-    placed: Mapping[str, str], fulfilled: Mapping[str, object]
+    booked: Mapping[str, str], fulfilled: Mapping[str, object]
 ) -> list[tuple[str, int]]:
     """The item codes a fulfillment ships with their quantities, each once.
 
-    `placed` maps the placement's line item IDs to the item codes they were
-    booked as; `fulfilled` is the fulfillment as order intake stored it.
-    Raises `BookingBlocked` for a line item outside the placement.
+    `booked` maps the line item IDs of the placement and of the edits that
+    added units to the Sales Order to the item codes they were booked as;
+    `fulfilled` is the fulfillment as order intake stored it. Raises
+    `BookingBlocked` for a line item none of them booked.
     """
+    reasons: list[str] = []
+    quantities: dict[str, int] = {}
+    for line_id, qty in _fulfillment_lines(fulfilled):
+        code = booked.get(line_id)
+        if code is None:
+            reasons.append(
+                f"Shopify line item {line_id.rpartition('/')[2]} is not on the"
+                " order's Sales Order: neither its placement nor an edit the"
+                " connector booked adds it"
+            )
+            continue
+        quantities[code] = quantities.get(code, 0) + qty
+    if reasons:
+        raise BookingBlocked(reasons)
+    return list(quantities.items())
+
+
+def _fulfillment_lines(fulfilled: Mapping[str, object]) -> list[tuple[str, int]]:
+    """The fulfillment's line item IDs with their quantities, as listed."""
     items = fulfilled.get("fulfillmentLineItems")
     nodes = items.get("nodes") if isinstance(items, dict) else None
     if not isinstance(nodes, list) or not nodes:
         raise BookingBlocked(["Shopify's fulfillment has an unexpected shape"])
-    reasons: list[str] = []
-    quantities: dict[str, int] = {}
+    lines: list[tuple[str, int]] = []
     for node in nodes:
         line = node.get("lineItem") if isinstance(node, dict) else None
         line_id = line.get("id") if isinstance(line, dict) else None
@@ -989,17 +1344,8 @@ def fulfilled_lines(
             or qty <= 0
         ):
             raise BookingBlocked(["Shopify's fulfillment has an unexpected shape"])
-        code = placed.get(line_id)
-        if code is None:
-            reasons.append(
-                f"Shopify line item {line_id.rpartition('/')[2]} is not in the"
-                " order's placement, so not on its Sales Order"
-            )
-            continue
-        quantities[code] = quantities.get(code, 0) + qty
-    if reasons:
-        raise BookingBlocked(reasons)
-    return list(quantities.items())
+        lines.append((line_id, qty))
+    return lines
 
 
 def allocate_delivery(
@@ -1329,6 +1675,8 @@ class _Done:
     sales_invoice: str | None = None
     notices: tuple[Problem, ...] = ()
     status: EventStatus = EventStatus.APPLIED
+    # Entries of the same action recorded before `detail`.
+    earlier: tuple[Mapping[str, object], ...] = ()
 
 
 class _Shortfall(BookingBlocked):
@@ -1349,6 +1697,10 @@ _SALE_KINDS = ("SALE", "CAPTURE")
 _VOID = "VOID"
 _SUCCESS = "SUCCESS"
 _FAILED_STATES = ("FAILURE", "ERROR")
+PAID_BEFORE_EDIT = (
+    "A payment made before the edit succeeded after the edit was recorded"
+    " as one on an unpaid order"
+)
 # Errors after which a retry could write a second document.
 _HALTS = (ErpNextKeyNotStoredError, ErpNextKeyCancelledError, ErpNextDuplicateKeyError)
 # Doctypes whose names a halted event's email may show: Customer and Address
@@ -1378,6 +1730,11 @@ PLACED_LINE_ITEMS = "line items"
 # What dry-run names the Sales Order it has not made.
 _DRY_RUN_SALES_ORDER = "the order's Sales Order"
 REFUNDED_RECORD_ACTION = "refunded"
+# The record entries of an edit adding units: the Sales Order's update, with
+# its totals as booked, the lines added and the new line items' item codes,
+# written as soon as ERPNext answers; then the invoice billing them.
+UNITS_ADDED_RECORD_ACTION = "units added"
+BILLED_RECORD_ACTION = "billed"
 # What a credit note's connector key names it: a return Sales Invoice.
 CREDIT_NOTE = "Credit Note"
 
@@ -1408,11 +1765,18 @@ RECORDED_DOCUMENTS: Mapping[str, tuple[RecordedDocument, ...]] = {
     REFUNDED_RECORD_ACTION: (
         RecordedDocument("Payment Entry", "payment entry", "Payment Entry"),
     ),
+    BILLED_RECORD_ACTION: (
+        RecordedDocument("Sales Invoice", "sales invoice", "Sales Invoice"),
+    ),
 }
 MADE_BY_HAND = "made by hand"
 # The record entry of a refund that waits until its payments are final.
 _WAITS = "waits"
 _WAITS_FOR_REFUND = "waits for its refund's payments to be final"
+# The record entry of a fulfillment that waits for the edits adding the
+# units it ships to be booked: `_WAITS`, and this in dry-run.
+_WOULD_WAIT = "would wait"
+_WAITS_FOR_EDIT = "waits for the edit adding its line items to be booked"
 # How long after the connector recorded a refund it may wait to be booked,
 # twice the day Shopify Payments was seen to take; then it is left manual.
 REFUND_WAIT = timedelta(hours=48)
@@ -1427,6 +1791,12 @@ PAID_BACK = "paid back"
 # The detail of a credit note's entry holding the units of each item it
 # returns.
 RETURNED_UNITS = "returned units"
+# The detail of a credit note's entry naming the edit whose invoice it
+# returns against, absent for the order's own invoice.
+BILLED_BY = "billed by"
+# The detail of a refund payment's entry listing the credit notes it is
+# allocated to, when its refund has more than one.
+CREDIT_NOTES = "credit notes"
 # The detail of a placement's entry holding the totals booked, by field.
 BOOKED_TOTALS = "totals"
 # The details of a placement's entry holding the tax on its sales, and
@@ -1447,8 +1817,17 @@ _KEY_SUFFIXES = {
 
 def document_key(event_key: str, kind: str) -> str:
     """The connector key of the document booking makes for the event: a
-    doctype, or `CREDIT_NOTE`. An event makes at most one of each."""
+    doctype, or `CREDIT_NOTE`. An event makes at most one of each, but for
+    credit notes: see `credit_note_key`."""
     return f"{event_key}:{_KEY_SUFFIXES[kind]}"
+
+
+def credit_note_key(event_key: str, billed_by: str | None) -> str:
+    """The connector key of the event's credit note against the invoice
+    billing the units the edit `billed_by` added, or, with None, against
+    the order's own invoice."""
+    key = document_key(event_key, CREDIT_NOTE)
+    return key if billed_by is None else f"{key}:{billed_by.rpartition('/')[2]}"
 
 
 def book_orders(
@@ -1619,8 +1998,11 @@ class _Booking:
             if outcome is not _Outcome.APPLIED:
                 return outcome
         # A refund that waits for its payments or failed holds back every
-        # later event but sales and captures.
+        # later event but sales and captures, and a halt holds back those
+        # too; an open edit adding units holds them, so that they pay its
+        # invoice.
         held = False
+        sales_held = False
         result = _Outcome.APPLIED
         for event in events:
             if self._status(event.source_id, event.state) not in _OPEN:
@@ -1628,17 +2010,22 @@ class _Booking:
             change = is_order_change(event)
             if change and (held or self._dry):
                 # Refund booking needs order mode on: none is open in dry-run.
+                sales_held = sales_held or edit_adds_units(event)
                 continue
             if change:
                 outcome = self._book_change(order, event, placement)
+                sales_held = sales_held or (
+                    edit_adds_units(event)
+                    and self._status(event.source_id, event.state) in _OPEN
+                )
             elif event.source is Source.TRANSACTION:
-                if held and event.kind not in _SALE_KINDS:
+                if sales_held or (held and event.kind not in _SALE_KINDS):
                     continue
                 outcome = self._apply(order, event, self._pay)
             else:
                 continue
             if outcome in (_Outcome.UNSETTLED, _Outcome.ENDED) or (
-                outcome is _Outcome.FAILED and not change
+                outcome is _Outcome.FAILED and (not change or self._halted(order))
             ):
                 return _worse(result, outcome)
             if outcome in (_Outcome.FAILED, _Outcome.WAITING):
@@ -1660,8 +2047,15 @@ class _Booking:
             sales = event.data.get("sales")
             if isinstance(sales, list) and swaps_shipping(sales):
                 return self._apply(order, event, _no_document)
+            if edit_adds_units(event):
+
+                def add(order: StoredOrder, event: StoredEvent) -> _Done:
+                    return self._add_units(order, event, placement)
+
+                return self._apply(order, event, add)
 
             def credit_edit(order: StoredOrder, event: StoredEvent) -> _Done:
+                self._require_unpaid_before(order, event)
                 return self._credit(order, event, [event], None, placement)
 
             return self._apply(order, event, credit_edit)
@@ -1686,7 +2080,7 @@ class _Booking:
         open_events = [e for e in members if e.status in _OPEN]
         agreements = [e for e in open_events if e.source is Source.AGREEMENT]
         credited = self._credited(order, refund)
-        if credited is None:
+        if not credited:
             state = self._refund_state(order, refund)
             if state is _RefundState.FAILED:
                 self._make_manual(
@@ -1705,7 +2099,7 @@ class _Booking:
             if outcome is not _Outcome.APPLIED or not self._applied(first):
                 return outcome
             credited = self._credited(order, refund)
-            if credited is None:
+            if not credited:
                 raise ValueError("the credit note's record entry is missing")
             for other in agreements[1:]:
                 self._done(order, other, _counted(other, credited))
@@ -1737,17 +2131,15 @@ class _Booking:
                 )
         return _Outcome.APPLIED
 
-    def _credited(self, order: StoredOrder, refund: str) -> Mapping[str, object] | None:
-        """The record entry of the refund's credit note, if it has one."""
-        return next(
-            (
-                entry.detail
-                for entry in order_record(self._connection, order.order_id)
-                if entry.action == CREDITED_RECORD_ACTION
-                and entry.detail.get("refund") == refund
-            ),
-            None,
-        )
+    def _credited(self, order: StoredOrder, refund: str) -> list[Mapping[str, object]]:
+        """The record entries of the refund's credit notes, newest invoice's
+        first; none before they are booked."""
+        return [
+            entry.detail
+            for entry in order_record(self._connection, order.order_id)
+            if entry.action == CREDITED_RECORD_ACTION
+            and entry.detail.get("refund") == refund
+        ]
 
     def _refund_state(self, order: StoredOrder, refund: str) -> "_RefundState":
         """Whether the refund, as last read, can be booked: its refund
@@ -1845,8 +2237,8 @@ class _Booking:
         cash: Decimal | None,
         placement: StoredEvent,
     ) -> _Done:
-        """The credit note of the agreements' return sales, against the
-        order's invoice; `cash` is what the refund paid back, None if no
+        """The credit notes of the agreements' return sales, against the
+        order's invoices; `cash` is what the refund paid back, None if no
         money moved."""
         sales: list[object] = []
         for agreement in agreements:
@@ -1854,51 +2246,307 @@ class _Booking:
             if not isinstance(found, list):
                 raise RefundUnbookable(["Shopify's agreement has an unexpected shape"])
             sales += found
+        details = self._credit_notes(order, event, sales, cash, placement)
+        refund = event.data.get("refund")
+        if isinstance(refund, str):
+            for detail in details:
+                detail["refund"] = refund
+                detail["agreements"] = [agreement.key for agreement in agreements]
+        *earlier, last = details
+        return _Done(CREDITED_RECORD_ACTION, last, earlier=tuple(earlier))
+
+    def _credit_notes(
+        self,
+        order: StoredOrder,
+        event: StoredEvent,
+        sales: Sequence[object],
+        cash: Decimal | None,
+        placement: StoredEvent,
+    ) -> list[dict[str, object]]:
+        """Submit a credit note of the return sales against each invoice
+        they return from, as `split_returns` splits them, newest invoice
+        first; their record entries. Each note totals what its sales return
+        but the newest, which totals the cash paid back less the others: the
+        refund's adjustment or discount is on it."""
+        known = self._known_line_items(order, placement)
+        billed = self._billed_invoices(order, placement)
+        if not billed:
+            raise BookingBlocked(["The order has no Sales Invoice to credit"])
+        read: dict[str, tuple[Document, str, list[InvoiceRow]]] = {}
+        left: dict[tuple[str, str], int] = {}
+        for invoice in billed:
+            self._doing = "Sales Invoice"
+            document = self._erpnext.get_doc("Sales Invoice", invoice.name)
+            key = credit_note_key(event.key, invoice.billed_by)
+            rows = self._invoice_rows(document, key)
+            read[invoice.name] = (document, key, rows)
+            for row in rows:
+                code = (invoice.name, row.item_code)
+                left[code] = left.get(code, 0) + row.left
+        parts = split_returns(sales, billed, left, known)
+        notes: list[CreditNote] = []
+        older = Decimal(0)
+        # The newest invoice's note is planned last, from what the rest total.
+        for position in reversed(range(len(parts))):
+            invoice, returned = parts[position]
+            document, _, rows = read[invoice.name]
+            follows = None if cash is None or position else cash - older
+            if follows is not None and follows < 0:
+                raise RefundUnbookable(
+                    [
+                        "The refund pays back less than the lines it returns"
+                        " from the order's earlier invoices"
+                    ]
+                )
+            note = plan_credit_note(
+                returned,
+                follows,
+                known,
+                invoice.name,
+                rows,
+                self._vat_account(document),
+                self._orders,
+            )
+            older += note.total
+            notes.insert(0, note)
+        date = self._date(event.occurred_at)
+        details: list[dict[str, object]] = []
+        for position, ((invoice, _), note) in enumerate(zip(parts, notes, strict=True)):
+            document, key, _ = read[invoice.name]
+            wanted = note.wanted()
+            name = self._submit(
+                "Sales Invoice",
+                key,
+                credit_note_body(
+                    note, document, date, self._orders, for_self=cash is not None
+                ),
+                wanted,
+            )
+            self._documents.append(f"Credit note {name}")
+            detail: dict[str, object] = {
+                "event": event.key,
+                "credit note": name,
+                "total": str(note.total),
+                BOOKED_TOTALS: {field: str(value) for field, value in wanted.items()},
+                RETURNED_UNITS: [[code, qty] for code, qty in note.returned],
+            }
+            if invoice.billed_by is not None:
+                detail[BILLED_BY] = invoice.billed_by
+            if cash is not None and not position:
+                detail[PAID_BACK] = str(cash)
+            details.append(detail)
+        return details
+
+    def _require_unpaid_before(self, order: StoredOrder, edit: StoredEvent) -> None:
+        """Leave the edit manual if a successful sale or capture processed
+        before it is now known: intake took its returns as from an unpaid
+        order while that payment was pending, and crediting them would
+        lower an invoice already paid. A sale after the edit pays it."""
+        if any(
+            e.source is Source.TRANSACTION
+            and e.kind in _SALE_KINDS
+            and e.state == _SUCCESS
+            and e.occurred_at < edit.occurred_at
+            for e in order_events(self._connection, order.order_id)
+        ):
+            raise RefundUnbookable([PAID_BEFORE_EDIT])
+
+    def _billed_invoices(
+        self, order: StoredOrder, placement: StoredEvent
+    ) -> list[BilledInvoice]:
+        """The order's invoices, oldest first, with what each billed: its
+        own, then each billing an edit's added units."""
+        found: list[BilledInvoice] = []
+        invoice = self._sales_invoice(order.order_id)
+        if invoice is not None:
+            found.append(BilledInvoice(invoice, None, _billed_lines(placement)))
+        events = {e.key: e for e in order_events(self._connection, order.order_id)}
+        for name, key in self._edit_invoices(order.order_id):
+            edit = events.get(key)
+            found.append(
+                BilledInvoice(
+                    name, key, frozenset() if edit is None else _billed_lines(edit)
+                )
+            )
+        return found
+
+    def _add_units(
+        self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
+    ) -> _Done:
+        """An edit adding units: its returns, on an order not paid, credited
+        first; the units added to the Sales Order, reopened first if the
+        connector closed it; then an invoice billing them at the edit's
+        amounts. Each step is recorded as it is done, so a retry resumes
+        after it, and the Sales Order is re-read so that an update whose
+        answer was lost is not sent again. Left manual on a Sales Order
+        closed outside the connector."""
+        sales = event.data.get("sales")
+        if not isinstance(sales, list) or not all(isinstance(s, dict) for s in sales):
+            raise RefundUnbookable(["Shopify's agreement has an unexpected shape"])
+        added = [s for s in sales if s.get("actionType") == _ORDER_ACTION]
+        returned = [s for s in sales if s.get("actionType") != _ORDER_ACTION]
+        if any(_adds(s) and _variant_id(s) is None for s in added):
+            raise RefundUnbookable(["The edit adds a custom item"])
+        known = self._known_line_items(order, placement, event)
+        resolved = added_bindings(added, self._bound, known)
+        addition = plan_addition(
+            order.order_id,
+            order.name,
+            added,
+            read_buyer(self._payload(order.order_id)),
+            resolved,
+            known,
+            self._sales_items(list(dict.fromkeys(resolved.values()))),
+            self._orders,
+        )
+        booked = stored_order(self._connection, order.order_id)
+        invoice_name = self._sales_invoice(order.order_id)
+        if booked is None or booked.sales_order is None or invoice_name is None:
+            raise BookingBlocked(["The order has no Sales Order to add units to"])
+        sales_order = booked.sales_order
+        self._doing = "Sales Order"
+        document = self._erpnext.get_doc("Sales Order", sales_order)
+        closed = document.get("status") == _CLOSED
+        if closed and not closed_by_connector(self._connection, order.order_id):
+            raise RefundUnbookable(
+                ["The order's Sales Order was closed outside the connector"]
+            )
+        credited = [
+            entry.detail
+            for entry in order_record(self._connection, order.order_id)
+            if entry.action == CREDITED_RECORD_ACTION
+            and entry.detail.get("event") == event.key
+        ]
+        if returned and not credited:
+            self._require_unpaid_before(order, event)
+            details = self._credit_notes(order, event, returned, None, placement)
+            with transaction(self._connection):
+                for detail in details:
+                    append_record(
+                        self._connection,
+                        order.order_id,
+                        self._now,
+                        CREDITED_RECORD_ACTION,
+                        detail,
+                    )
+        else:
+            self._documents += [f"Credit note {c.get('credit note')}" for c in credited]
+        if closed:
+            self._reopen(order, event, sales_order)
+        date = self._date(event.occurred_at)
+        if self._entry(order, UNITS_ADDED_RECORD_ACTION, event) is None:
+            self._update_sales_order(order, event, document, addition, placement, date)
+        self._documents.append(f"Sales Order {sales_order}")
+        key = document_key(event.key, "Sales Invoice")
+        self._doing = "Sales Invoice"
+        body: Document = {}
+        if self._erpnext.find_by_key("Sales Invoice", key) is None:
+            invoice = self._erpnext.get_doc("Sales Invoice", invoice_name)
+            self._doing = "Sales Order"
+            rows = _child_rows(
+                self._erpnext.get_doc("Sales Order", sales_order), "Sales Order"
+            )
+            body = sales_invoice_body(
+                addition.planned,
+                Parties(
+                    customer=_text(invoice.get("customer"), "Customer"),
+                    billing_address=_optional_text(invoice.get("customer_address")),
+                    shipping_address=_optional_text(
+                        invoice.get("shipping_address_name")
+                    ),
+                    tax_id=_optional_text(invoice.get("tax_id")),
+                ),
+                date,
+                self._orders,
+                sales_order,
+                billed_rows(sales_order, rows, addition.planned.lines),
+            )
+        totals = addition.planned.totals
+        name = self._submit("Sales Invoice", key, body, totals.fields())
+        detail = {
+            "event": event.key,
+            "sales invoice": name,
+            BOOKED_TOTALS: totals.as_record(),
+        }
+        return _Done(BILLED_RECORD_ACTION, detail)
+
+    def _update_sales_order(
+        self,
+        order: StoredOrder,
+        event: StoredEvent,
+        document: Document,
+        addition: Addition,
+        placement: StoredEvent,
+        date: str,
+    ) -> None:
+        """Add the units to the Sales Order unless its rows already hold
+        them, then record its totals: those booked so far with the added
+        units' net, its Actual tax rows unchanged."""
+        sales_order = _text(document.get("name"), "Sales Order")
+        rows = _child_rows(document, "Sales Order")
+        lines = [
+            [line.item_code, line.qty, str(line.rate)]
+            for line in addition.planned.lines
+        ]
+        record = order_record(self._connection, order.order_id)
+        updates = [e.detail for e in record if e.action == UNITS_ADDED_RECORD_ACTION]
+        placed = self._placed(order, placement)
+        booked = [placed.get("lines"), *(u.get("lines") for u in updates), lines]
+        if held_units(rows) != _recorded_units(booked):
+            ids = list(dict.fromkeys(_added_line_items(event)))
+            plural = "s" if len(ids) > 1 else ""
+            self._doing = (
+                f"Sales Order update for Shopify line item{plural} {', '.join(ids)}"
+            )
+            self._erpnext.update_sales_order_items(
+                sales_order, sales_order_update(rows, addition, date)
+            )
+        previous = _recorded_totals((updates[-1] if updates else placed))
+        net = addition.planned.totals.net_total
+        totals = Totals(
+            previous.net_total + net, previous.taxes, previous.grand_total + net
+        )
+        self._record(
+            order,
+            UNITS_ADDED_RECORD_ACTION,
+            {
+                "event": event.key,
+                "sales order": sales_order,
+                BOOKED_TOTALS: totals.as_record(),
+                "lines": lines,
+                PLACED_LINE_ITEMS: dict(addition.line_items),
+            },
+        )
+
+    def _known_line_items(
+        self,
+        order: StoredOrder,
+        placement: StoredEvent,
+        besides: StoredEvent | None = None,
+    ) -> dict[str, str]:
+        """The item code each of the order's line items on its Sales Order
+        was booked as: the placement's and those the edits other than
+        `besides` added."""
         placed = self._placed(order, placement).get(PLACED_LINE_ITEMS)
         if not isinstance(placed, dict):
             raise BookingBlocked(["The order's record names no placed line items"])
-        invoice_name = self._sales_invoice(order.order_id)
-        if invoice_name is None:
-            raise BookingBlocked(["The order has no Sales Invoice to credit"])
-        self._doing = "Sales Invoice"
-        invoice = self._erpnext.get_doc("Sales Invoice", invoice_name)
-        key = document_key(event.key, CREDIT_NOTE)
-        note = plan_credit_note(
-            sales,
-            cash,
-            placed,
-            invoice_name,
-            self._invoice_rows(invoice, key),
-            self._vat_account(invoice),
-            self._orders,
-        )
-        wanted = note.wanted()
-        name = self._submit(
-            "Sales Invoice",
-            key,
-            credit_note_body(
-                note,
-                invoice,
-                self._date(event.occurred_at),
-                self._orders,
-                for_self=cash is not None,
-            ),
-            wanted,
-        )
-        detail: dict[str, object] = {
-            "event": event.key,
-            "credit note": name,
-            "total": str(note.total),
-            BOOKED_TOTALS: {field: str(value) for field, value in wanted.items()},
-            RETURNED_UNITS: [[code, qty] for code, qty in note.returned],
-        }
-        if cash is not None:
-            detail[PAID_BACK] = str(cash)
-        refund = event.data.get("refund")
-        if isinstance(refund, str):
-            detail["refund"] = refund
-            detail["agreements"] = [agreement.key for agreement in agreements]
-        return _Done(CREDITED_RECORD_ACTION, detail)
+        known = {str(k): str(v) for k, v in placed.items()}
+        for entry in order_record(self._connection, order.order_id):
+            if entry.action == UNITS_ADDED_RECORD_ACTION and (
+                besides is None or entry.detail.get("event") != besides.key
+            ):
+                added = entry.detail.get(PLACED_LINE_ITEMS)
+                if isinstance(added, dict):
+                    known |= {str(k): str(v) for k, v in added.items()}
+        return known
+
+    def _record(
+        self, order: StoredOrder, action: str, detail: Mapping[str, object]
+    ) -> None:
+        """Record a step of an event's booking at once, in its own
+        transaction, so that a later failure of the event keeps it."""
+        with transaction(self._connection):
+            append_record(self._connection, order.order_id, self._now, action, detail)
 
     def _vat_account(self, invoice: Document) -> str | None:
         """The VAT account the invoice booked its tax to, None if it has
@@ -1947,11 +2595,16 @@ class _Booking:
         ]
 
     def _pay_back(
-        self, order: StoredOrder, event: StoredEvent, credited: Mapping[str, object]
+        self,
+        order: StoredOrder,
+        event: StoredEvent,
+        credited: Sequence[Mapping[str, object]],
     ) -> _Done:
         """A refund payment: a failed one makes no document, a pending one
         waits for its final state, a successful one becomes a Pay Payment
-        Entry allocated to the refund's credit note."""
+        Entry allocated to the refund's credit notes in the order they were
+        booked, each by the name the order's latest acceptance gives it, up
+        to what it owes."""
         detail: dict[str, object] = {"event": event.key}
         if event.state in _FAILED_STATES:
             return _no_document(order, event)
@@ -1967,20 +2620,36 @@ class _Booking:
             raise BookingBlocked(
                 [f"Payment gateway {gateway} has no account in the configuration"]
             )
-        credit_note = _text(credited.get("credit note"), "Sales Invoice")
-        self._documents.append(f"Credit note {credit_note}")
-        self._doing = "Sales Invoice"
-        found = self._erpnext.get_doc("Sales Invoice", credit_note)
-        customer = found.get("customer")
-        if not isinstance(customer, str):
+        accepted = _latest_acceptance(order_record(self._connection, order.order_id))
+        notes = [
+            accepted.get(name, name)
+            for name in (_text(c.get("credit note"), "Sales Invoice") for c in credited)
+        ]
+        customer: str | None = None
+        allocations: list[tuple[str, Decimal]] = []
+        left = amount
+        for credit_note in notes:
+            if customer is not None and left == 0:
+                break
+            self._documents.append(f"Credit note {credit_note}")
+            self._doing = "Sales Invoice"
+            found = self._erpnext.get_doc("Sales Invoice", credit_note)
+            if customer is None:
+                found_customer = found.get("customer")
+                if not isinstance(found_customer, str):
+                    raise ErpNextError("Sales Invoice without a customer")
+                customer = found_customer
+            owed = -(cents(found.get("outstanding_amount")) or Decimal(0))
+            allocated = max(Decimal(0), min(left, owed))
+            allocations.append((credit_note, allocated))
+            left -= allocated
+        if customer is None:
             raise ErpNextError("Sales Invoice without a customer")
-        owed = -(cents(found.get("outstanding_amount")) or Decimal(0))
         body = refund_payment_body(
             customer=customer,
             amount=amount,
-            allocated=max(Decimal(0), min(amount, owed)),
+            allocations=allocations,
             account=account,
-            credit_note=credit_note,
             reference=event.source_id.rpartition("/")[2],
             posting_date=self._date(event.occurred_at),
             orders=self._orders,
@@ -1994,10 +2663,29 @@ class _Booking:
         detail |= {
             "amount": str(amount),
             "gateway": str(gateway),
-            "credit note": credit_note,
+            "credit note": notes[0],
             "payment entry": payment,
         }
+        if len(notes) > 1:
+            detail[CREDIT_NOTES] = self._paid_notes(payment)
         return _Done(REFUNDED_RECORD_ACTION, detail)
+
+    def _paid_notes(self, payment: str) -> list[str]:
+        """The Sales Invoices the submitted Payment Entry references: read
+        back, since one found by its key after a lost answer comes without
+        its references and its notes no longer owe what it paid."""
+        self._doing = "Payment Entry"
+        rows = self._erpnext.get_doc("Payment Entry", payment).get("references")
+        if not isinstance(rows, list):
+            raise ErpNextError("Payment Entry without references")
+        notes = [
+            row["reference_name"]
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("reference_doctype") == "Sales Invoice"
+            and isinstance(row.get("reference_name"), str)
+        ]
+        return list(dict.fromkeys(notes))
 
     def _book_fulfillments(
         self, order: StoredOrder, events: Sequence[StoredEvent], placement: StoredEvent
@@ -2008,7 +2696,9 @@ class _Booking:
         in the same pass finds the cancelled one's quantities back on the
         Sales Order. A failed event holds back the later ones, except those
         of cancelled fulfillments: a withdrawal or a cancel makes no new
-        Delivery Note, so it does not depend on the stream's order."""
+        Delivery Note, so it does not depend on the stream's order. So does
+        a fulfillment shipping a line item an open edit adds units to, which
+        waits for the edit without failing."""
         if self._dry and any(e.status is EventStatus.FAILED for e in events):
             return _Outcome.WAITING
         cancelled = {e.source_id for e in events if e.state == CANCELLED_STATE}
@@ -2021,11 +2711,21 @@ class _Booking:
             return self._withdraw(order, event, placement)
 
         held = False
+        waited = False
         for event in events:
-            if event.status not in _OPEN or (held and event.source_id not in cancelled):
+            if event.status not in _OPEN or (
+                (held or waited) and event.source_id not in cancelled
+            ):
                 continue
-            if event.state == _SUCCESS:
-                action = withdraw if event.source_id in cancelled else deliver
+            if event.state == _SUCCESS and event.source_id not in cancelled:
+                edits = self._edits_awaited(order, event)
+                if edits:
+                    self._await_edits(order, event, edits)
+                    waited = True
+                    continue
+                action = deliver
+            elif event.state == _SUCCESS:
+                action = withdraw
             elif event.state == CANCELLED_STATE:
                 action = self._cancel_delivery
             else:
@@ -2037,7 +2737,9 @@ class _Booking:
                 held = True
             elif outcome is not _Outcome.APPLIED:
                 return outcome
-        return _Outcome.FAILED if held else _Outcome.APPLIED
+        if held:
+            return _Outcome.FAILED
+        return _Outcome.WAITING if waited else _Outcome.APPLIED
 
     def _deliver(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
@@ -2220,10 +2922,42 @@ class _Booking:
     def _fulfilled_lines(
         self, order: StoredOrder, event: StoredEvent, placement: StoredEvent
     ) -> list[tuple[str, int]]:
-        placed = self._placed(order, placement).get(PLACED_LINE_ITEMS)
-        if not isinstance(placed, dict):
-            raise BookingBlocked(["The order's record names no placed line items"])
-        return fulfilled_lines(placed, event.data)
+        return fulfilled_lines(self._known_line_items(order, placement), event.data)
+
+    def _edits_awaited(self, order: StoredOrder, event: StoredEvent) -> list[str]:
+        """The keys of the order's open edits adding units to a line item
+        the fulfillment ships, new or already on the order."""
+        try:
+            shipped = {line_id for line_id, _ in _fulfillment_lines(event.data)}
+        except BookingBlocked:
+            # Delivering it fails it for its shape.
+            return []
+        numbers = {line_id.rpartition("/")[2] for line_id in shipped}
+        return [
+            edit.key
+            for edit in order_events(self._connection, order.order_id)
+            if edit.stream is Stream.ACCOUNTING
+            and edit.status in _OPEN
+            and edit_adds_units(edit)
+            and numbers & set(_added_line_items(edit))
+        ]
+
+    def _await_edits(
+        self, order: StoredOrder, event: StoredEvent, edits: Sequence[str]
+    ) -> None:
+        """Leave the fulfillment pending behind the edits adding its line
+        items, saying so once on the order's record, raising no problem."""
+        action = _WOULD_WAIT if self._dry else _WAITS
+        noted = any(
+            entry.action == action and entry.detail.get("event") == event.key
+            for entry in order_record(self._connection, order.order_id)
+        )
+        if not noted:
+            self._record(
+                order,
+                action,
+                {"event": event.key, "outcome": _WAITS_FOR_EDIT, "edits": list(edits)},
+            )
 
     def _dry_run_left(
         self, order: StoredOrder, placement: StoredEvent
@@ -2532,21 +3266,33 @@ class _Booking:
         detail |= {"amount": str(amount), "gateway": str(gateway)}
         if self._dry:
             return _Done("would pay", detail)
-        invoice = self._sales_invoice(order.order_id)
-        if invoice is None:
+        invoices = self._invoices(order.order_id)
+        if not invoices:
             raise BookingBlocked(["The order has no Sales Invoice to pay"])
-        self._doing = "Sales Invoice"
-        found = self._erpnext.get_doc("Sales Invoice", invoice)
-        customer = found.get("customer")
-        if not isinstance(customer, str):
+        customer: str | None = None
+        allocations: list[tuple[str, Decimal]] = []
+        left = amount
+        for invoice in invoices:
+            if customer is not None and left == 0:
+                break
+            self._doing = "Sales Invoice"
+            found = self._erpnext.get_doc("Sales Invoice", invoice)
+            if customer is None:
+                found_customer = found.get("customer")
+                if not isinstance(found_customer, str):
+                    raise ErpNextError("Sales Invoice without a customer")
+                customer = found_customer
+            outstanding = cents(found.get("outstanding_amount")) or Decimal(0)
+            allocated = max(Decimal(0), min(left, outstanding))
+            allocations.append((invoice, allocated))
+            left -= allocated
+        if customer is None:
             raise ErpNextError("Sales Invoice without a customer")
-        outstanding = cents(found.get("outstanding_amount")) or Decimal(0)
         body = payment_entry_body(
             customer=customer,
             amount=amount,
-            allocated=max(Decimal(0), min(amount, outstanding)),
+            allocations=allocations,
             account=account,
-            invoice=invoice,
             reference=event.source_id.rpartition("/")[2],
             posting_date=self._date(event.occurred_at),
             orders=self._orders,
@@ -2768,9 +3514,9 @@ class _Booking:
         booked = stored_order(self._connection, order.order_id)
         if booked is not None and booked.sales_order is not None:
             identifiers["Sales Order"] = booked.sales_order
-        invoice = self._sales_invoice(order.order_id)
-        if invoice is not None:
-            identifiers["Sales Invoice"] = invoice
+        invoices = self._invoices(order.order_id)
+        if invoices:
+            identifiers["Sales Invoice"] = ", ".join(invoices)
         if fulfillment:
             identifiers["Warehouse"] = self._warehouse
         return identifiers
@@ -2780,6 +3526,41 @@ class _Booking:
             "SELECT sales_invoice FROM orders WHERE order_id = ?", (order_id,)
         ).fetchone()
         return None if row is None else row[0]
+
+    def _invoices(self, order_id: str) -> list[str]:
+        """The order's invoices, oldest first: the placement's, then each
+        that billed an edit's added units."""
+        placed = self._sales_invoice(order_id)
+        billed = [name for name, _ in self._edit_invoices(order_id)]
+        return ([] if placed is None else [placed]) + billed
+
+    def _edit_invoices(self, order_id: str) -> list[tuple[str, str]]:
+        """Each invoice that billed an edit's added units, oldest first, and
+        the edit's key: by the name the order's latest acceptance gives it,
+        else as booked. The ledger names the order's own invoice."""
+        record = order_record(self._connection, order_id)
+        accepted = _latest_acceptance(record)
+        found: list[tuple[str, str]] = []
+        for entry in record:
+            if entry.action != BILLED_RECORD_ACTION:
+                continue
+            name = _text(entry.detail.get("sales invoice"), "Sales Invoice")
+            key = _text(entry.detail.get("event"), "Sales Invoice")
+            found.append((accepted.get(name, name), key))
+        return found
+
+    def _entry(
+        self, order: StoredOrder, action: str, event: StoredEvent
+    ) -> Mapping[str, object] | None:
+        """The detail of the event's latest record entry of `action`."""
+        return next(
+            (
+                entry.detail
+                for entry in reversed(order_record(self._connection, order.order_id))
+                if entry.action == action and entry.detail.get("event") == event.key
+            ),
+            None,
+        )
 
     def _date(self, moment: datetime) -> str:
         return moment.astimezone(self._zone).date().isoformat()
@@ -2876,6 +3657,10 @@ class _Booking:
     def _done(self, order: StoredOrder, event: StoredEvent, done: _Done) -> None:
         with transaction(self._connection):
             _set_status(self._connection, event, done.status, halted=False)
+            for detail in done.earlier:
+                append_record(
+                    self._connection, order.order_id, self._now, done.action, detail
+                )
             append_record(
                 self._connection, order.order_id, self._now, done.action, done.detail
             )
@@ -2963,12 +3748,12 @@ def _refund_cash(members: Sequence[StoredEvent]) -> Decimal | None:
 
 
 def _counts(
-    credited: Mapping[str, object],
+    credited: Sequence[Mapping[str, object]],
     members: Sequence[StoredEvent],
     late: StoredEvent,
 ) -> bool:
-    """Whether the credit note counts `late`, an agreement of its refund
-    recorded after it. Never when `late` returns a line or shipping, whose
+    """Whether the refund's credit notes count `late`, an agreement of its
+    refund recorded after them. Never when `late` returns a line or shipping, whose
     units and tax the credit note cannot hold. Its adjustments are counted
     when the total follows the refund's cash, which they cannot change, or
     is what the refund's agreements return, within a cent per agreement."""
@@ -2977,7 +3762,7 @@ def _counts(
         isinstance(sale, dict) and sale.get("lineType") == _ADJUSTMENT for sale in sales
     ):
         return False
-    if PAID_BACK in credited:
+    if any(PAID_BACK in entry for entry in credited):
         return True
     agreements = [
         e
@@ -2991,12 +3776,105 @@ def _counts(
         for sale in sales if isinstance(sales, list) else []:
             if isinstance(sale, dict):
                 sold += _money(sale, "totalAmount")[0]
-    total = parse_amount(credited.get("total"))
+    total = sum((parse_amount(entry.get("total")) for entry in credited), Decimal(0))
     return abs(total + sold) <= CENT * len(agreements)
 
 
-def _counted(event: StoredEvent, credited: Mapping[str, object]) -> _Done:
-    outcome = f"counted in credit note {credited.get('credit note')}"
+def _latest_acceptance(record: Sequence[RecordEntry]) -> dict[str, str]:
+    """The Sales Invoices the order's latest acceptance names, by the name
+    booked, to the name accepted."""
+    return next(
+        (
+            _accepted_invoices(e.detail)
+            for e in reversed(record)
+            if e.action == ACCEPTED_RECORD_ACTION
+        ),
+        {},
+    )
+
+
+def _accepted_invoices(detail: Mapping[str, object]) -> dict[str, str]:
+    """The Sales Invoices an acceptance entry names, by the name booked, to
+    the name accepted; none accepted as gone, which acceptance refuses."""
+    documents = detail.get("documents")
+    found: dict[str, str] = {}
+    for doc in documents if isinstance(documents, list) else []:
+        if not isinstance(doc, dict) or doc.get("doctype") != "Sales Invoice":
+            continue
+        booked, accepted = doc.get("booked"), doc.get("accepted")
+        if isinstance(booked, str) and isinstance(accepted, str):
+            found[booked] = accepted
+    return found
+
+
+def _billed_lines(event: StoredEvent) -> frozenset[str]:
+    """The line item and shipping line IDs the agreement's sales bill."""
+    sales = event.data.get("sales")
+    found: set[str] = set()
+    for sale in sales if isinstance(sales, list) else []:
+        if not isinstance(sale, dict) or sale.get("actionType") != _ORDER_ACTION:
+            continue
+        line = sale.get("shippingLine") if sale.get("lineType") == _SHIPPING else None
+        line_id = line.get("id") if isinstance(line, dict) else _line_item_id(sale)
+        if isinstance(line_id, str):
+            found.add(line_id)
+    return frozenset(found)
+
+
+def edit_adds_units(event: StoredEvent) -> bool:
+    """Whether the event is an edit whose sales add product units."""
+    sales = event.data.get("sales")
+    return (
+        event.data.get("type") == _EDIT_AGREEMENT
+        and isinstance(sales, list)
+        and adds_units(sales)
+    )
+
+
+def _added_line_items(event: StoredEvent) -> list[str]:
+    """The numeric IDs of the line items the edit adds units to."""
+    sales = event.data.get("sales")
+    found = (
+        _line_item_id(sale)
+        for sale in (sales if isinstance(sales, list) else [])
+        if isinstance(sale, dict) and _adds(sale)
+    )
+    return [line_id.rpartition("/")[2] for line_id in found if line_id is not None]
+
+
+def _recorded_units(entries: Sequence[object]) -> dict[tuple[str, Decimal], int]:
+    """The units of record entries' lines, each [item code, quantity, rate],
+    by item code and rate, as `held_units` counts a Sales Order's."""
+    units: dict[tuple[str, Decimal], int] = {}
+    for lines in entries:
+        for line in lines if isinstance(lines, list) else []:
+            if not isinstance(line, list) or len(line) != _LINE_FIELDS:
+                raise BookingBlocked(["The order's record has an unexpected line"])
+            code, qty, rate = line
+            key = (str(code), Decimal(str(rate)).quantize(CENT))
+            units[key] = units.get(key, 0) + int(qty)
+    return {key: qty for key, qty in units.items() if qty}
+
+
+def _recorded_totals(detail: Mapping[str, object]) -> Totals:
+    """The totals a record entry holds as booked."""
+    found = detail.get(BOOKED_TOTALS)
+    if not isinstance(found, dict):
+        raise BookingBlocked(["The order's record names no booked totals"])
+    try:
+        return Totals(
+            Decimal(str(found[_NET_TOTAL])),
+            Decimal(str(found[_TAXES_TOTAL])),
+            Decimal(str(found[_GRAND_TOTAL])),
+        )
+    except (KeyError, InvalidOperation):
+        raise BookingBlocked(["The order's record names no booked totals"]) from None
+
+
+def _counted(event: StoredEvent, credited: Sequence[Mapping[str, object]]) -> _Done:
+    names = ", ".join(str(entry.get("credit note")) for entry in credited)
+    plural = "s" if len(credited) > 1 else ""
+    outcome = f"counted in credit note{plural} {names}"
     return _Done(_NOTED, {"event": event.key, "outcome": outcome})
 
 
@@ -3014,18 +3892,30 @@ def _hours(span: timedelta) -> int:
     return int(span.total_seconds() // 3600)
 
 
-def _child_rows(doc: Document) -> list[Document]:
+def _child_rows(doc: Document, doctype: str = "Sales Invoice") -> list[Document]:
     rows = doc.get("items")
     if not isinstance(rows, list):
-        raise ErpNextError("Sales Invoice without items")
+        raise ErpNextError(f"{doctype} without items")
     return [row for row in rows if isinstance(row, dict)]
 
 
-def _number(row: Mapping[str, object], field: str) -> Decimal:
+def _number(
+    row: Mapping[str, object], field: str, doctype: str = "Sales Invoice Item"
+) -> Decimal:
     value = row.get(field) or 0
     if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ErpNextError(f"Sales Invoice Item without a numeric {field}")
+        raise ErpNextError(f"{doctype} without a numeric {field}")
     return Decimal(str(value))
+
+
+def _by_index(rows: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    """A document's child rows in their order."""
+
+    def index(row: Mapping[str, object]) -> int:
+        found = row.get("idx")
+        return found if isinstance(found, int) else 0
+
+    return sorted(rows, key=index)
 
 
 def _optional_text(value: object) -> str | None:

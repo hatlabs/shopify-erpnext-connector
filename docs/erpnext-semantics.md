@@ -170,6 +170,17 @@ Observed on 2026-12-18 on the staging ERPNext: ERPNext 16.63.0, Frappe 16.65.0, 
 - **Amend copies `connector_key`.** Desk's Amend copies No Copy fields (`frappe.model.copy_doc` with `from_amend`, read from code). The amended draft of a cancelled connector-keyed Sales Invoice, and of a return invoice, carried the key, and saving it was refused with `UniqueValidationError` for the duplicate key. With the key cleared each saved as a draft with `amended_from` set and no key.
 - **Reopening a Closed Sales Order.** Desk's Re-open sends `update_status` with status Draft; the method accepts Draft, On Hold and Closed. An order of 2 units in a warehouse of 23: submitted, reserved 2; Closed, reserved 0; reopened, status To Deliver and Bill and reserved 2 again; a Delivery Note from `make_delivery_note` then submitted, actual 21 and reserved 0.
 
+### Adding rows to a submitted Sales Order
+
+Observed on 2026-12-18 on the staging ERPNext: ERPNext 16.63.0, Frappe 16.65.0, through `bench console` as Administrator. Each Sales Order started with one stock item row of 2 × 10.00 and one Actual tax row of 4.80 on the VAT account, grand total 24.80. Each `update_child_qty_rate` call passed every existing row with its docname, quantity and rate, plus one new row without a docname for another item, 1 × 5.00.
+
+- **Every state accepts the new row.** The call succeeded on an order not billed or delivered, on a fully billed one, on a Completed one (fully billed and delivered), on a Closed one and on one reopened after closing. A Completed order went back to To Deliver and Bill; a Closed one stayed Closed. `per_billed` is the billed amount over the net total (20 of 25 gave 80) and `per_delivered` is by quantity (2 of 3 gave 66.67).
+- **Raising and adding in one call.** Raising the existing row from 2 to 3 and adding a row in the same call succeeded; the totals followed both.
+- **Tax rows.** The Actual tax row kept its `tax_amount` of 4.80 in every case; only its running total followed the new net.
+- **Reservation.** On an open order the new item's Bin `reserved_qty` rose by the new row's quantity. On a Closed order the row was saved and nothing was reserved; reopening the order reserved it.
+- **Billing the new row.** `make_sales_invoice` on the amended, previously fully billed order mapped only the new row, with `so_detail` naming it, and it submitted; the order became fully billed again. The mapped invoice copied the order's Actual tax row at its full 4.80, so an invoice for added rows has to carry its own tax rows rather than take what `make_sales_invoice` maps.
+- **Zero total.** A Sales Invoice of one row at rate 0 submitted with grand total 0, and its status was Paid at once.
+
 ## Not observed
 
 - Commit delay of large reposts on production, the stamp gap when the hourly job runs queued reposts, and stamp gaps under production load.
@@ -178,7 +189,7 @@ Observed on 2026-12-18 on the staging ERPNext: ERPNext 16.63.0, Frappe 16.65.0, 
 - Whether DST end actually produces a missed row: the repeated hour is inferred from naive site-local timestamps, not observed.
 - `delivery_status` after a failed send, the values Error and Expired, and whether the scheduled flush resends an orphaned Not Sent row.
 - Delivery from an outgoing account that does not force its own address as sender, or with an explicit `sender`.
-- `update_child_qty_rate` on a Closed or delivered Sales Order, and cancelling a Delivery Note after its Sales Order is closed.
+- Cancelling a Delivery Note after its Sales Order is closed.
 - A return's `discount_amount` beside Actual tax rows: how ERPNext spreads it over the rows' net amounts and whether it touches the tax rows. The connector's credit note with a discount sets `apply_discount_on` Net Total and checks only its grand total.
 - A Pay Payment Entry allocated to only part of a return's outstanding, and two Pay Payment Entries allocated to one return.
 - A credit note whose rows link to one original row split at two rates a cent apart, as the connector books a line whose net does not divide by its quantity: the connector returns each unit at no more than the rate of the row it links to.

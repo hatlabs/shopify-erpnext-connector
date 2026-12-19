@@ -46,9 +46,11 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from shopify_erpnext_connector.booking import (
+    BILLED_BY,
     BOOKED_TOTALS,
     CENT,
     CREDIT_NOTE,
+    CREDIT_NOTES,
     CREDITED_RECORD_ACTION,
     MADE_BY_HAND,
     PAID_BACK,
@@ -56,7 +58,9 @@ from shopify_erpnext_connector.booking import (
     RECORDED_DOCUMENTS,
     REFUNDED_RECORD_ACTION,
     RETURNED_UNITS,
+    UNITS_ADDED_RECORD_ACTION,
     cents,
+    credit_note_key,
     differing_totals,
     document_key,
 )
@@ -68,6 +72,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextError,
 )
 from shopify_erpnext_connector.intake import (
+    ACCEPTED_RECORD_ACTION,
     CANCELLED_STATE,
     ORDER_GID_PREFIX,
     ORDER_READ_LIMIT,
@@ -75,6 +80,7 @@ from shopify_erpnext_connector.intake import (
     CustomerDataWithheld,
     EventStatus,
     LineItem,
+    RecordEntry,
     Reread,
     Source,
     StoredEvent,
@@ -106,8 +112,6 @@ CHUNK_SIZE = 100
 # Statuses of a Sales Order that has nothing left to deliver or bill.
 FINISHED_SALES_ORDER = ["Completed", "Closed"]
 
-# The order record entry of an operator's acceptance of its documents.
-ACCEPTED_RECORD_ACTION = "accepted"
 # How many amendments deep the document standing for a cancelled one is looked
 # for.
 MAX_AMENDMENTS = 10
@@ -138,8 +142,8 @@ class _Booked:
     its name: a Delivery Note made by hand, or an accepted document.
     `totals` are a Sales Order's or Sales Invoice's totals by field, as
     booked or as accepted. `kind` tells a credit note from the order's
-    invoice, as `RecordedDocument.kind` does; `against` is the booked name
-    of the credit note a refund Payment Entry pays back from."""
+    invoices, as `RecordedDocument.kind` does; `against` are the booked
+    names of the credit notes a refund Payment Entry pays back from."""
 
     doctype: str
     kind: str
@@ -147,7 +151,7 @@ class _Booked:
     name: str | None
     key: str | None
     totals: Mapping[str, Decimal]
-    against: str | None = None
+    against: tuple[str, ...] = ()
     accepted: bool = False
 
 
@@ -344,13 +348,16 @@ def _check_documents(
     orders: Sequence[StoredOrder],
     now: datetime,
 ) -> None:
-    """Flag the orders whose booked documents diverged in ERPNext."""
+    """Flag the orders whose booked documents diverged in ERPNext. An
+    order whose comparison with Shopify waits for an event keeps its
+    problem, which may have come from that comparison."""
+    found, deferred = _divergences(connection, erpnext, orders)
     record_check(
         connection,
         ProblemKind.ORDER_DIVERGED,
-        _divergences(connection, erpnext, orders),
+        found,
         now,
-        checked={order.order_id for order in orders},
+        checked={order.order_id for order in orders} - deferred,
     )
 
 
@@ -358,7 +365,9 @@ def _divergences(
     connection: sqlite3.Connection,
     erpnext: ErpNextClient,
     orders: Sequence[StoredOrder],
-) -> list[Problem]:
+) -> tuple[list[Problem], set[str]]:
+    """The orders that diverged, and those without a divergence in ERPNext
+    whose comparison with Shopify was deferred."""
     recorded = {order.order_id: _booked(connection, order) for order in orders}
     booked = {
         order_id: [d for d in docs if d.name is not None]
@@ -382,6 +391,7 @@ def _divergences(
         for row in _rows(erpnext, doctype, fields, "name", names):
             by_name.setdefault((doctype, str(row.get("name"))), []).append(row)
     found: list[Problem] = []
+    deferred: set[str] = set()
     for order in orders:
         details = {"Order": order.name}
         live: list[tuple[_Booked, Document]] = []
@@ -399,10 +409,14 @@ def _divergences(
                 live += [(doc, row) for row in submitted]
         docs = recorded[order.order_id]
         if len(details) == 1 and docs and not any(doc.accepted for doc in docs):
-            details |= _against_shopify(connection, erpnext, order, live)
+            against = _against_shopify(connection, erpnext, order, live)
+            if against is None:
+                deferred.add(order.order_id)
+            else:
+                details |= against
         if len(details) > 1:
             found.append(Problem(ProblemKind.ORDER_DIVERGED, order.order_id, details))
-    return found
+    return found, deferred
 
 
 def _against_shopify(
@@ -410,7 +424,7 @@ def _against_shopify(
     erpnext: ErpNextClient,
     order: StoredOrder,
     live: Sequence[tuple[_Booked, Document]],
-) -> dict[str, str]:
+) -> dict[str, str] | None:
     """How the order's documents, each found `live` as booked, differ from
     what Shopify last showed of an order with an edit, refund or
     cancellation booked: its invoices less its credit notes from its
@@ -419,17 +433,19 @@ def _against_shopify(
     quantities from each line's current quantity and the units its credit
     notes return, which stay on the billed Sales Order. A refund that paid
     back cash is counted at that cash, which its credit note follows, not at
-    its sales. Nothing is compared while an accounting event of the order
-    is not applied: Shopify then shows what is not booked yet."""
+    its sales. Nothing is compared, and None returned, while an accounting
+    event of the order is not applied: Shopify then shows what is not booked
+    yet."""
     accounting = [
         e
         for e in order_events(connection, order.order_id)
         if e.stream is Stream.ACCOUNTING
     ]
+    if any(e.status is not EventStatus.APPLIED for e in accounting):
+        return None
     if (
         order.net_payment is None
         or order.line_items is None
-        or any(e.status is not EventStatus.APPLIED for e in accounting)
         or not any(is_order_change(e) for e in accounting)
     ):
         return {}
@@ -443,6 +459,10 @@ def _against_shopify(
     )
     if any(total is None for total in sold.values()) or not isinstance(placed, dict):
         return {}
+    for entry in record:
+        added = entry.detail.get(PLACED_LINE_ITEMS)
+        if entry.action == UNITS_ADDED_RECORD_ACTION and isinstance(added, dict):
+            placed = placed | added
     sales = sum((total or Decimal(0) for total in sold.values()), Decimal(0))
     tolerance = CENT * len(agreements)
     found: dict[str, str] = {}
@@ -470,7 +490,7 @@ def _against_shopify(
     paid = sum(
         (
             # A refund payment, which pays back from a credit note, counts negative.
-            _amount(row, "paid_amount") * (1 if doc.against is None else -1)
+            _amount(row, "paid_amount") * (-1 if doc.against else 1)
             for doc, row in live
             if doc.doctype == _PAYMENT_ENTRY
         ),
@@ -591,31 +611,43 @@ def standing_documents(
     Raises AcceptRefused when more than one live document could stand for
     one, none stands for a Sales Order, Sales Invoice or Payment Entry, or
     one is not submitted, so reconciliation would find the order still
-    diverged as accepted; and when the invoice or credit note standing is
-    not the one booked and a Payment Entry standing is not allocated to it,
-    which would leave the payment off it: a payment of the order to its
-    invoice, a refund payment to its refund's credit note. ErpNextError when
-    ERPNext cannot be read; and ReadDeadlinePassed once the deadline has
-    passed.
+    diverged as accepted; and when an invoice or credit note standing is
+    not the one booked and a Payment Entry standing is not allocated where
+    it must be, which would leave the payment off it: a payment of the
+    order to one of the order's invoices as they stand, a refund payment
+    to each credit note it pays back from. ErpNextError when ERPNext cannot
+    be read; and ReadDeadlinePassed once the deadline has passed.
     """
     booked = _booked(connection, order)
     standing = [_standing(erpnext, doc, deadline) for doc in booked]
+    pairs = list(zip(booked, standing, strict=True))
     moved = {
         (doc.kind, doc.booked): found.name
-        for doc, found in zip(booked, standing, strict=True)
+        for doc, found in pairs
         if doc.doctype == _SALES_INVOICE and found.name != doc.booked
     }
-    invoice = next(
-        (name for (kind, _), name in moved.items() if kind == _SALES_INVOICE), None
-    )
-    for doc, found in zip(booked, standing, strict=True):
-        if doc.doctype == _PAYMENT_ENTRY:
-            target = (
-                invoice
-                if doc.against is None
-                else moved.get((CREDIT_NOTE, doc.against))
-            )
-            _check_payment(erpnext, _label(doc), found, target, deadline)
+    # A payment of the order may pay any of its invoices as they stand.
+    invoices = [
+        found.name
+        for doc, found in pairs
+        if doc.kind == _SALES_INVOICE and found.name is not None
+    ]
+    if not any(kind == _SALES_INVOICE for kind, _ in moved):
+        invoices = []
+    for doc, found in pairs:
+        if doc.doctype != _PAYMENT_ENTRY:
+            continue
+        if not doc.against:
+            _check_payment(erpnext, _label(doc), found, invoices, deadline)
+            continue
+        # A refund payment must pay each credit note it paid as it stands.
+        notes = [
+            [name]
+            for note in doc.against
+            if (name := moved.get((CREDIT_NOTE, note))) is not None
+        ]
+        for paid in notes or [[]]:
+            _check_payment(erpnext, _label(doc), found, paid, deadline)
     return standing
 
 
@@ -673,22 +705,26 @@ def _check_payment(
     erpnext: ErpNextClient,
     label: str,
     payment: StandingDocument,
-    invoice: str | None,
+    invoices: Sequence[str],
     deadline: float,
 ) -> None:
-    """Refuse a Payment Entry none stands for, and one not allocated to
-    `invoice`, the accepted invoice or credit note it pays if that is not
-    the one booked: the order would otherwise show the invoice outstanding
-    with nothing to reopen it."""
+    """Refuse a Payment Entry none stands for, and one allocated to none
+    of `invoices`, the invoices or the credit note it may pay as accepted,
+    given when one is not the one booked: the order would otherwise show
+    the invoice outstanding with nothing to reopen it."""
+    named = (
+        f"Sales Invoice {invoices[0]}"
+        if len(invoices) == 1
+        else f"one of Sales Invoices {', '.join(invoices)}"
+    )
     if payment.name is None:
         advice = (
-            ""
-            if invoice is None
-            else f"; amend it and allocate the amendment to Sales Invoice {invoice}"
-            " first"
+            f"; amend it and allocate the amendment to {named} first"
+            if invoices
+            else ""
         )
         raise AcceptRefused(f"{label}: no live document stands for it{advice}")
-    if invoice is None:
+    if not invoices:
         return
     _check_deadline(deadline)
     references = erpnext.get_doc(_PAYMENT_ENTRY, payment.name).get("references")
@@ -696,12 +732,13 @@ def _check_payment(
     if not any(
         isinstance(row, dict)
         and row.get("reference_doctype") == _SALES_INVOICE
-        and row.get("reference_name") == invoice
+        and row.get("reference_name") in invoices
         for row in rows
     ):
+        target = "that invoice" if len(invoices) == 1 else "one of them"
         raise AcceptRefused(
-            f"Payment Entry {payment.name}: not allocated to Sales Invoice"
-            f" {invoice}; allocate it to that invoice first"
+            f"Payment Entry {payment.name}: not allocated to {named};"
+            f" allocate it to {target} first"
         )
 
 
@@ -799,50 +836,90 @@ def _booked(connection: sqlite3.Connection, order: StoredOrder) -> list[_Booked]
         ),
         {},
     )
+    # The Sales Order's totals follow the last edit that added units to it.
+    sales_order_totals = next(
+        (
+            _parse_totals(e.detail.get(BOOKED_TOTALS))
+            for e in reversed(record)
+            if e.action == UNITS_ADDED_RECORD_ACTION
+        ),
+        None,
+    )
     booked: list[_Booked] = []
     for event in events:
         if event.status is not EventStatus.APPLIED or event.source_id in cancelled:
             continue
-        entry = next(
-            (
-                e
-                for e in reversed(record)
-                if e.action in RECORDED_DOCUMENTS and e.detail.get("event") == event.key
-            ),
-            None,
-        )
-        if entry is None:
-            continue
-        totals = _parse_totals(entry.detail.get(BOOKED_TOTALS))
-        for recorded in RECORDED_DOCUMENTS[entry.action]:
-            name = entry.detail.get(recorded.detail)
-            if not isinstance(name, str):
-                continue
-            by_hand = entry.detail.get(MADE_BY_HAND) is True
-            doctype = recorded.doctype
-            against = entry.detail.get(_CREDIT_NOTE_DETAIL)
-            doc = _Booked(
-                doctype=doctype,
-                kind=recorded.kind,
-                booked=name,
-                name=name,
-                key=None if by_hand else document_key(event.key, recorded.kind),
-                totals=totals if doctype in _SELLING else {},
-                against=against
-                if entry.action == REFUNDED_RECORD_ACTION and isinstance(against, str)
-                else None,
-            )
-            acceptance = accepted.get((doctype, name))
-            if acceptance is not None:
-                doc = replace(
-                    doc,
-                    name=acceptance.name,
-                    key=None,
-                    totals=acceptance.totals,
-                    accepted=True,
-                )
-            booked.append(doc)
+        # The latest entry of each action, and of each credit note by the
+        # invoice it returns against: an edit adding units to an unpaid order
+        # is credited and billed, a refund credits each invoice it returns
+        # units from.
+        latest = {
+            (e.action, e.detail.get(BILLED_BY)): e
+            for e in record
+            if e.action in RECORDED_DOCUMENTS and e.detail.get("event") == event.key
+        }
+        for entry in latest.values():
+            booked += _booked_by(entry, event, accepted, sales_order_totals)
     return booked
+
+
+def _booked_by(
+    entry: RecordEntry,
+    event: StoredEvent,
+    accepted: Mapping[tuple[str, str], StandingDocument],
+    sales_order_totals: Mapping[str, Decimal] | None,
+) -> list[_Booked]:
+    """The documents the record entry of the applied event names."""
+    booked: list[_Booked] = []
+    totals = _parse_totals(entry.detail.get(BOOKED_TOTALS))
+    for recorded in RECORDED_DOCUMENTS[entry.action]:
+        name = entry.detail.get(recorded.detail)
+        if not isinstance(name, str):
+            continue
+        by_hand = entry.detail.get(MADE_BY_HAND) is True
+        doctype = recorded.doctype
+        billed_by = entry.detail.get(BILLED_BY)
+        key = (
+            credit_note_key(event.key, str(billed_by) if billed_by else None)
+            if recorded.kind == CREDIT_NOTE
+            else document_key(event.key, recorded.kind)
+        )
+        doc_totals = (
+            sales_order_totals
+            if recorded.kind == _SALES_ORDER and sales_order_totals is not None
+            else totals
+        )
+        doc = _Booked(
+            doctype=doctype,
+            kind=recorded.kind,
+            booked=name,
+            name=name,
+            key=None if by_hand else key,
+            totals=doc_totals if doctype in _SELLING else {},
+            against=_paid_back_from(entry.detail)
+            if entry.action == REFUNDED_RECORD_ACTION
+            else (),
+        )
+        acceptance = accepted.get((doctype, name))
+        if acceptance is not None:
+            doc = replace(
+                doc,
+                name=acceptance.name,
+                key=None,
+                totals=acceptance.totals,
+                accepted=True,
+            )
+        booked.append(doc)
+    return booked
+
+
+def _paid_back_from(detail: Mapping[str, object]) -> tuple[str, ...]:
+    """The credit notes a refund payment's record entry names."""
+    listed = detail.get(CREDIT_NOTES)
+    if isinstance(listed, list) and listed:
+        return tuple(str(note) for note in listed)
+    note = detail.get(_CREDIT_NOTE_DETAIL)
+    return (note,) if isinstance(note, str) else ()
 
 
 def _parse_acceptance(

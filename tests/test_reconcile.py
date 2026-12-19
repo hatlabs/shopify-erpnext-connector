@@ -8,6 +8,7 @@ import pytest
 from order_fixtures import (
     Node,
     agreement,
+    line_item,
     order_gid,
     order_node,
     refund,
@@ -19,10 +20,13 @@ from test_booking import (
     AFTER,
     CREATED,
     DOMESTIC,
+    EDITED,
+    EVERYTHING,
     FIXTURE_NOW,
     HELSINKI,
     MANUAL_EDITS,
     MINUTE,
+    NEW_LINE,
     ONE_UNIT,
     ORDER_ID,
     REFUNDED,
@@ -31,15 +35,18 @@ from test_booking import (
     SHIPPING_SWAP,
     Refunds,
     World,
+    add_edit,
     credit_notes,
     fixture_order_world,
     item,
     pair,
     refund_event,
     refund_payments,
+    returned,
     rows_of,
     sale_event,
     shipped,
+    taxed_sale,
 )
 
 from shopify_erpnext_connector import reconcile as reconcile_module
@@ -1830,4 +1837,115 @@ def test_an_order_with_an_event_still_to_book_is_not_compared(
 
     reconcile(world, RECONCILED)
 
+    assert diverged(world) is None
+
+
+def test_a_shopify_divergence_stays_open_while_an_event_waits(
+    world: World,
+) -> None:
+    order = refunded(world)
+    (payment,) = refund_payments(world)
+    payment["paid_amount"] = 17.0
+    reconcile(world, RECONCILED)
+    found = diverged(world)
+    assert found is not None
+    world.store.execute("UPDATE problems SET email_pending = 0")
+    later = RECONCILED + MINUTE
+    order.add_refund(10, later, [ONE_UNIT], [refund_event(11, later, status="PENDING")])
+    world.run(later + MINUTE)
+    assert world.statuses()["gid://shopify/RefundAgreement/1000"] is (
+        EventStatus.PENDING
+    )
+
+    reconcile(world, RECONCILED + HOUR)
+
+    (problem,) = world.open_of(ProblemKind.ORDER_DIVERGED)
+    assert dict(problem.details) == found
+    assert not problem.email_pending
+
+
+# Orders with units an edit added: an extra invoice and credit notes per invoice
+
+CREDITED = EDITED + 3 * MINUTE
+
+
+def added_and_paid(world: World) -> Refunds:
+    """Order 1001 paid, then edit 500 adding a line of item 2, paid by a
+    second SALE; all booked."""
+    order = Refunds(world)
+    world.run()
+    order.line_items = [line_item(1, 2, 2), line_item(2, 1, 1)]
+    add_edit(order, NEW_LINE, paid="26.52")
+    world.run(EDITED + 2 * MINUTE)
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    return order
+
+
+def test_an_order_with_an_added_line_as_booked_raises_nothing(world: World) -> None:
+    order = added_and_paid(world)
+
+    reconcile(world, RECONCILED)
+
+    assert diverged(world) is None
+
+    # Shopify now shows a second unit of the added line.
+    order.line_items = [line_item(1, 2, 2), line_item(2, 2, 2)]
+    order.read(RECONCILED + MINUTE)
+    reconcile(world, RECONCILED + HOUR)
+
+    (sales_order,) = world.erpnext.submitted("Sales Order")
+    assert diverged(world) == {
+        "Order": "#1001",
+        f"Sales Order {sales_order['name']} quantities": (
+            f"Item {item(2)}: 1 on the Sales Order, 2 in Shopify and its credit notes"
+        ),
+    }
+
+
+def test_each_credit_note_of_a_refund_across_invoices_is_checked(
+    world: World,
+) -> None:
+    order = added_and_paid(world)
+    every = [*EVERYTHING, returned(taxed_sale(2, -1, "-26.52", "-5.39"))]
+    order.line_items = [line_item(1, 0, 0), line_item(2, 0, 0)]
+    order.add_refund(9, CREDITED, [every], [refund_event(8, CREDITED, "72.52")])
+    world.run(CREDITED + MINUTE)
+    assert len(credit_notes(world)) == 2
+
+    reconcile(world, RECONCILED)
+
+    assert diverged(world) is None
+
+    newest, _ = credit_notes(world)
+    world.erpnext.cancel("Sales Invoice", newest["name"])
+    reconcile(world, RECONCILED + HOUR)
+
+    assert diverged(world) == {
+        "Order": "#1001",
+        f"Sales Invoice {newest['name']}": "cancelled in ERPNext",
+    }
+
+
+def test_accepting_an_amended_extra_invoice_takes_the_payment_allocated_to_it(
+    world: World,
+) -> None:
+    added_and_paid(world)
+    _, extra = [
+        i for i in world.erpnext.submitted("Sales Invoice") if not i.get("is_return")
+    ]
+    amendment = amend(world, "Sales Invoice", str(extra["name"]))
+    _, second = [
+        p
+        for p in world.erpnext.submitted("Payment Entry")
+        if p["payment_type"] == "Receive"
+    ]
+    reallocate(second, str(amendment["name"]))
+    reconcile(world, RECONCILED)
+    assert diverged(world) is not None
+
+    accepted = accept(world, RECONCILED + MINUTE)
+
+    invoice = next(d for d in accepted if d.booked == extra["name"])
+    assert invoice.name == amendment["name"]
+    reconcile(world, RECONCILED + HOUR)
     assert diverged(world) is None
