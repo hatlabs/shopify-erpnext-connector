@@ -1,0 +1,5806 @@
+{
+  "edit_shipping_swap_paid_paypal": {
+    "description": "Paid PayPal order; an edit re-adds and returns the shipping line (net zero), with a refund that has no transactions. Its line carries the SKU CX-M12-PM5A-PW200 that ProductVariant/1 had before the shop renamed it CX-M12-PM5A-PW300, the SKU the later fixtures show.",
+    "agreement_sales": "189.52",
+    "net_payment": "189.52",
+    "order": {
+      "id": "gid://shopify/Order/1001",
+      "legacyResourceId": "1001",
+      "name": "#F1001",
+      "createdAt": "2026-09-26T13:06:04Z",
+      "updatedAt": "2026-10-07T10:46:50Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer1@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "189.52",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "33.07",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "189.52",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/1",
+        "firstName": "Test",
+        "lastName": "Customer 1",
+        "email": "customer1@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 1",
+        "company": null,
+        "address1": "1 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": null,
+        "countryCodeV2": "FR"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 1",
+        "company": null,
+        "address1": "1 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": null,
+        "countryCodeV2": "FR"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/1",
+          "happenedAt": "2026-09-26T13:06:02Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/1",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 4,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "27.04",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "4.51",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "4.51",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "FR TVA",
+                    "rate": 0.2
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/1",
+                "sku": "CX-M12-PM5A-PW200",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/2",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 4,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "153.6",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "25.6",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "25.6",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "FR TVA",
+                    "rate": 0.2
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/2",
+                "sku": "DEV-HALMET-1",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/2"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/3",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "8.88",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "1.48",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "1.48",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "FR TVA",
+                    "rate": 0.2
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/1",
+                "title": "Shipping"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "OrderEditAgreement",
+          "id": "gid://shopify/SalesAgreement/2",
+          "happenedAt": "2026-09-29T13:15:21Z",
+          "reason": "ORDER_EDIT",
+          "sales": [
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/4",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "8.88",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "1.48",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "1.48",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "FR TVA",
+                    "rate": 0.2
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/2",
+                "title": "GLS EuroBusinessParcel"
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/5",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-8.88",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "-1.48",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "-1.48",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "FR TVA",
+                    "rate": 0.2
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/1",
+                "title": "Shipping"
+              }
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/1",
+          "status": "SUCCESS",
+          "gateway": "paypal",
+          "processedAt": "2026-09-26T13:05:59Z",
+          "createdAt": "2026-09-26T13:05:59Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "189.52",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/1",
+          "name": "#F1001-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-09-29T13:15:50Z",
+          "updatedAt": "2026-10-07T10:46:50Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/1"
+                },
+                "quantity": 4
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/2"
+                },
+                "quantity": 4
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/1",
+          "createdAt": "2026-09-29T13:15:21Z",
+          "transactions": {
+            "nodes": [],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/1",
+            "currentQuantity": 4,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/2",
+            "currentQuantity": 4,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "refund_pair_shopify_payments_full_cash_below_lines": {
+    "description": "Fulfilled order fully refunded through a Shopify Payments pair; the refunded cash is below the returned lines and shipping.",
+    "agreement_sales": "3.99",
+    "net_payment": "0.62",
+    "order": {
+      "id": "gid://shopify/Order/1002",
+      "legacyResourceId": "1002",
+      "name": "#F1002",
+      "createdAt": "2026-10-02T09:54:52Z",
+      "updatedAt": "2026-11-04T13:07:47Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer2@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "541.67",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "0.62",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/2",
+        "firstName": "Test",
+        "lastName": "Customer 2",
+        "email": "customer2@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 2",
+        "company": null,
+        "address1": "2 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "FL",
+        "countryCodeV2": "US"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 2",
+        "company": null,
+        "address1": "2 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "FL",
+        "countryCodeV2": "US"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/3",
+          "happenedAt": "2026-10-02T09:54:47Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/6",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "478.1",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/3",
+                "sku": "COM-HALPI2-08-512",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/3"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/7",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "63.57",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/3",
+                "title": "UPS Express Saver"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/4",
+          "happenedAt": "2026-11-03T12:45:35Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/2"
+          },
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/8",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-478.1",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/3",
+                "sku": "COM-HALPI2-08-512",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/3"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/9",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-63.57",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/3",
+                "title": "UPS Express Saver"
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/10",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "545.04",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/5",
+          "happenedAt": "2026-11-03T12:45:35Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/2"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/11",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-541.05",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/2",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-10-02T09:54:47Z",
+          "createdAt": "2026-10-02T09:54:47Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "541.67",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/3",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-03T12:45:35Z",
+          "createdAt": "2026-11-03T12:45:35Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "541.05",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/2"
+          },
+          "kind": "REFUND"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/2",
+          "name": "#F1002-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-10-02T14:15:36Z",
+          "updatedAt": "2026-10-08T23:46:40Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/3"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/2",
+          "createdAt": "2026-11-03T12:45:35Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/3",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/3",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "refund_pair_paypal_full_unfulfilled": {
+    "description": "Authorized and captured PayPal order refunded in full before fulfilment through a pair; cash equals the returned lines and shipping.",
+    "agreement_sales": "0.00",
+    "net_payment": "0.0",
+    "order": {
+      "id": "gid://shopify/Order/1003",
+      "legacyResourceId": "1003",
+      "name": "#F1003",
+      "createdAt": "2026-10-08T22:36:15Z",
+      "updatedAt": "2026-10-09T08:09:43Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer3@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "73.16",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/3",
+        "firstName": "Test",
+        "lastName": "Customer 3",
+        "email": "customer3@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 3",
+        "company": null,
+        "address1": "3 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "TX",
+        "countryCodeV2": "US"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 3",
+        "company": null,
+        "address1": "3 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "CA",
+        "countryCodeV2": "US"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/6",
+          "happenedAt": "2026-10-08T22:36:14Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/12",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "11.5",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/4",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/13",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "26.55",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/5",
+                "sku": "DEV-SHESP32-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/4"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/14",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "35.11",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/4",
+                "title": "UPS Expedited"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/7",
+          "happenedAt": "2026-10-09T08:09:40Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/3"
+          },
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/15",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-11.5",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/4",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/16",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-26.55",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/5",
+                "sku": "DEV-SHESP32-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/4"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/17",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-35.11",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/4",
+                "title": "UPS Expedited"
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/18",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "73.16",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/8",
+          "happenedAt": "2026-10-09T08:09:40Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/3"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/19",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-73.16",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/4",
+          "status": "SUCCESS",
+          "gateway": "paypal",
+          "processedAt": "2026-10-08T22:36:11Z",
+          "createdAt": "2026-10-08T22:36:11Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "73.16",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "AUTHORIZATION"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/5",
+          "status": "SUCCESS",
+          "gateway": "paypal",
+          "processedAt": "2026-10-08T22:36:16Z",
+          "createdAt": "2026-10-08T22:36:16Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "73.16",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/4"
+          },
+          "kind": "CAPTURE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/6",
+          "status": "SUCCESS",
+          "gateway": "paypal",
+          "processedAt": "2026-10-09T08:09:40Z",
+          "createdAt": "2026-10-09T08:09:40Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "73.16",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/5"
+          },
+          "kind": "REFUND"
+        }
+      ],
+      "fulfillments": [],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/3",
+          "createdAt": "2026-10-09T08:09:40Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/6",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/4",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/5",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "refund_pair_shopify_payments_full_lines_partial_cash": {
+    "description": "Fulfilled Shopify Payments order; every line and the shipping returned but only part of the cash refunded, the first agreement carrying two adjustment sales.",
+    "agreement_sales": "76.57",
+    "net_payment": "76.55",
+    "order": {
+      "id": "gid://shopify/Order/1004",
+      "legacyResourceId": "1004",
+      "name": "#F1004",
+      "createdAt": "2026-10-11T17:35:17Z",
+      "updatedAt": "2026-11-04T17:24:05Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer4@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "191.05",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "76.55",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/4",
+        "firstName": "Test",
+        "lastName": "Customer 4",
+        "email": "customer4@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 4",
+        "company": null,
+        "address1": "4 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "FL",
+        "countryCodeV2": "US"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 4",
+        "company": null,
+        "address1": "4 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "FL",
+        "countryCodeV2": "US"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/9",
+          "happenedAt": "2026-10-11T17:35:12Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/20",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 25,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "143.5",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/6",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/21",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "47.55",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/5",
+                "title": "UPS Expedited"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/10",
+          "happenedAt": "2026-11-03T17:10:12Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/4"
+          },
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/22",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -25,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-143.5",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/6",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/23",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-47.55",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/5",
+                "title": "UPS Expedited"
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/24",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "76.3",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/25",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "114.75",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/11",
+          "happenedAt": "2026-11-03T17:10:12Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/4"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/26",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-114.48",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/7",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-10-11T17:35:13Z",
+          "createdAt": "2026-10-11T17:35:13Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "191.03",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "AUTHORIZATION"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/8",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-10-11T17:35:19Z",
+          "createdAt": "2026-10-11T17:35:19Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "191.03",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/7"
+          },
+          "kind": "CAPTURE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/9",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-03T17:10:12Z",
+          "createdAt": "2026-11-03T17:10:12Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "114.48",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/8"
+          },
+          "kind": "REFUND"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/3",
+          "name": "#F1004-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-10-13T13:31:47Z",
+          "updatedAt": "2026-10-21T16:38:47Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/6"
+                },
+                "quantity": 25
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/4",
+          "createdAt": "2026-11-03T17:10:12Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/9",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/6",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "refund_pair_shopify_payments_shipping_only": {
+    "description": "Fulfilled Shopify Payments order; only the shipping refunded, through a pair.",
+    "agreement_sales": "60.00",
+    "net_payment": "60.0",
+    "order": {
+      "id": "gid://shopify/Order/1005",
+      "legacyResourceId": "1005",
+      "name": "#F1005",
+      "createdAt": "2026-10-16T14:35:48Z",
+      "updatedAt": "2026-10-22T17:18:36Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer5@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "71.57",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "14.31",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "60.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/5",
+        "firstName": "Test",
+        "lastName": "Customer 5",
+        "email": "customer5@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 5",
+        "company": null,
+        "address1": "5 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": null,
+        "countryCodeV2": "DK"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 5",
+        "company": null,
+        "address1": "5 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": null,
+        "countryCodeV2": "DK"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/12",
+          "happenedAt": "2026-10-16T14:35:46Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/27",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "60.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "12.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "12.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "DK Moms",
+                    "rate": 0.25
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/7",
+                "sku": "MOD-SHRPI-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/5"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/28",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "11.57",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "2.31",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "2.31",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "DK Moms",
+                    "rate": 0.25
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/6",
+                "title": "Posti Pickup Parcel"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/13",
+          "happenedAt": "2026-10-21T17:11:33Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/5"
+          },
+          "sales": [
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/29",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-11.57",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "-2.31",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "-2.31",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "DK Moms",
+                    "rate": 0.25
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/6",
+                "title": "Posti Pickup Parcel"
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/30",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "11.57",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/14",
+          "happenedAt": "2026-10-21T17:11:33Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/5"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/31",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-11.57",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/10",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-10-16T14:35:26Z",
+          "createdAt": "2026-10-16T14:35:26Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "71.57",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/11",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-10-21T17:11:32Z",
+          "createdAt": "2026-10-21T17:11:32Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "11.57",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/10"
+          },
+          "kind": "REFUND"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/4",
+          "name": "#F1005-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-10-20T11:39:38Z",
+          "updatedAt": "2026-10-20T11:39:38Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/7"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/5",
+          "createdAt": "2026-10-21T17:11:33Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/11",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/7",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "edit_adds_line_paid_by_second_sale": {
+    "description": "Captured Shopify Payments order; an edit adds a line, paid by a second SALE.",
+    "agreement_sales": "634.38",
+    "net_payment": "634.38",
+    "order": {
+      "id": "gid://shopify/Order/1006",
+      "legacyResourceId": "1006",
+      "name": "#F1006",
+      "createdAt": "2026-10-16T18:39:32Z",
+      "updatedAt": "2026-10-26T21:05:36Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer6@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "607.86",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "634.38",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/6",
+        "firstName": "Test",
+        "lastName": "Customer 6",
+        "email": "customer6@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 6",
+        "company": null,
+        "address1": "6 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "VA",
+        "countryCodeV2": "US"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 6",
+        "company": null,
+        "address1": "6 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "VA",
+        "countryCodeV2": "US"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/15",
+          "happenedAt": "2026-10-16T18:39:28Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/32",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "607.86",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/8",
+                "sku": "COM-HALPI2-16-512",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/6"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/33",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/7",
+                "title": "UPS Expedited"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "OrderEditAgreement",
+          "id": "gid://shopify/SalesAgreement/16",
+          "happenedAt": "2026-10-16T18:55:10Z",
+          "reason": "ORDER_EDIT",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/34",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "26.52",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/9",
+                "sku": "MOD-WS-2CH-ISO-CAN-HAT",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/7"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/12",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-10-16T18:39:28Z",
+          "createdAt": "2026-10-16T18:39:28Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "607.86",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "AUTHORIZATION"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/13",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-10-16T18:39:33Z",
+          "createdAt": "2026-10-16T18:39:33Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "607.86",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/12"
+          },
+          "kind": "CAPTURE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/14",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-10-16T18:58:30Z",
+          "createdAt": "2026-10-16T18:58:30Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "26.52",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/5",
+          "name": "#F1006-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-10-20T12:10:19Z",
+          "updatedAt": "2026-10-26T21:05:36Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/8"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/9"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/8",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/9",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "edit_shipping_swap_zero_order": {
+    "description": "Zero-value order with no transactions; an edit re-adds and returns a zero shipping line, with a refund that has no transactions.",
+    "agreement_sales": "0.00",
+    "net_payment": "0.0",
+    "order": {
+      "id": "gid://shopify/Order/1007",
+      "legacyResourceId": "1007",
+      "name": "#F1007",
+      "createdAt": "2026-10-27T16:59:42Z",
+      "updatedAt": "2026-10-30T13:59:04Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer7@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/7",
+        "firstName": "Test",
+        "lastName": "Customer 7",
+        "email": "customer7@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 7",
+        "company": null,
+        "address1": "7 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": null,
+        "countryCodeV2": "DE"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 7",
+        "company": null,
+        "address1": "7 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": null,
+        "countryCodeV2": "DE"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/17",
+          "happenedAt": "2026-10-27T16:59:42Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/35",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/10",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/36",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/8",
+                "title": "Posti Priority"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "OrderEditAgreement",
+          "id": "gid://shopify/SalesAgreement/18",
+          "happenedAt": "2026-10-27T17:17:03Z",
+          "reason": "ORDER_EDIT",
+          "sales": [
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/37",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "0.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "DE MwSt",
+                    "rate": 0.0
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/9",
+                "title": "Posti Parcel Connect"
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/38",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/8",
+                "title": "Posti Priority"
+              }
+            }
+          ]
+        }
+      ],
+      "transactions": [],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/6",
+          "name": "#F1007-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-10-30T13:59:04Z",
+          "updatedAt": "2026-10-30T13:59:04Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/10"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/6",
+          "createdAt": "2026-10-27T17:17:03Z",
+          "transactions": {
+            "nodes": [],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/10",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "edit_adds_line_after_failed_sales": {
+    "description": "Shopify Payments order with three failed SALEs before the successful one; an edit adds a line, paid by a later SALE; two fulfillments.",
+    "agreement_sales": "785.51",
+    "net_payment": "785.51",
+    "order": {
+      "id": "gid://shopify/Order/1008",
+      "legacyResourceId": "1008",
+      "name": "#F1008",
+      "createdAt": "2026-11-09T09:18:37Z",
+      "updatedAt": "2026-11-23T16:06:13Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer8@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "776.51",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "136.33",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "785.51",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/8",
+        "firstName": "Test",
+        "lastName": "Customer 8",
+        "email": "customer8@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 8",
+        "company": null,
+        "address1": "8 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "M",
+        "countryCodeV2": "ES"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 8",
+        "company": null,
+        "address1": "8 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "M",
+        "countryCodeV2": "ES"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/19",
+          "happenedAt": "2026-11-09T09:18:35Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/39",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "7.14",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "1.24",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "1.24",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/11",
+                "sku": "CXP-SP13-CF5-PW200",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/8"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/40",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "48.28",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "8.38",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "8.38",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/12",
+                "sku": "MOD-WS-MAX-M8Q",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/9"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/41",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "721.09",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "125.15",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "125.15",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/13",
+                "sku": "COM-HALPI2-16-512",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/6"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/42",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "0.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/10",
+                "title": "GLS ShopDelivery"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "OrderEditAgreement",
+          "id": "gid://shopify/SalesAgreement/20",
+          "happenedAt": "2026-11-13T09:49:37Z",
+          "reason": "ORDER_EDIT",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/43",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "9.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "1.56",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "1.56",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/14",
+                "sku": null,
+                "variant": null
+              }
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/15",
+          "status": "FAILURE",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-09T08:54:20Z",
+          "createdAt": "2026-11-09T08:54:20Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "776.51",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/16",
+          "status": "FAILURE",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-09T08:58:54Z",
+          "createdAt": "2026-11-09T08:58:54Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "776.51",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/17",
+          "status": "FAILURE",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-09T08:58:58Z",
+          "createdAt": "2026-11-09T08:58:58Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "776.51",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/18",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-09T09:17:52Z",
+          "createdAt": "2026-11-09T09:17:52Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "776.51",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/19",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-13T10:23:23Z",
+          "createdAt": "2026-11-13T10:23:23Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "9.0",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/7",
+          "name": "#F1008-F2",
+          "status": "SUCCESS",
+          "createdAt": "2026-11-13T14:58:14Z",
+          "updatedAt": "2026-11-23T16:06:13Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/14"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        },
+        {
+          "id": "gid://shopify/Fulfillment/8",
+          "name": "#F1008-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-11-13T14:58:13Z",
+          "updatedAt": "2026-11-23T16:06:13Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/11"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/12"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/13"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/11",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/12",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/13",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/14",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "partial_refund_then_cancel_pairs_cash_above_lines": {
+    "description": "Unfulfilled captured order; one line refunded through a pair, then cancelled with the rest refunded through a second pair; each refund's cash is above its lines.",
+    "agreement_sales": "-0.69",
+    "net_payment": "-2.4",
+    "order": {
+      "id": "gid://shopify/Order/1009",
+      "legacyResourceId": "1009",
+      "name": "#F1009",
+      "createdAt": "2026-11-09T17:58:21Z",
+      "updatedAt": "2026-11-14T09:35:40Z",
+      "cancelledAt": "2026-11-13T09:25:37Z",
+      "cancelReason": "CUSTOMER",
+      "tags": [],
+      "email": "customer9@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "168.49",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "-2.4",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/9",
+        "firstName": "Test",
+        "lastName": "Customer 9",
+        "email": "customer9@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 9",
+        "company": null,
+        "address1": "9 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "CA",
+        "countryCodeV2": "US"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 9",
+        "company": null,
+        "address1": "9 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "CA",
+        "countryCodeV2": "US"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/21",
+          "happenedAt": "2026-11-09T17:58:16Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/44",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "53.04",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/15",
+                "sku": "MOD-WS-2CH-ISO-CAN-HAT",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/7"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/45",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "9.8",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/16",
+                "sku": "DSP-OM-096",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/10"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/46",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "11.48",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/17",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/47",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "53.04",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/18",
+                "sku": "DEV-SHESP32-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/4"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/48",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "41.13",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/11",
+                "title": "UPS Expedited"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/22",
+          "happenedAt": "2026-11-10T16:37:41Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/7"
+          },
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/49",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-53.04",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/15",
+                "sku": "MOD-WS-2CH-ISO-CAN-HAT",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/7"
+                }
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/50",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "53.24",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/23",
+          "happenedAt": "2026-11-10T16:37:41Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/7"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/51",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-53.56",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/24",
+          "happenedAt": "2026-11-13T09:25:36Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/8"
+          },
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/52",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-9.8",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/16",
+                "sku": "DSP-OM-096",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/10"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/53",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-11.48",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/17",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/54",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-53.04",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/18",
+                "sku": "DEV-SHESP32-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/4"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/55",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-41.13",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/11",
+                "title": "UPS Expedited"
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/56",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "116.95",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/25",
+          "happenedAt": "2026-11-13T09:25:36Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/8"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/57",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-117.32",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/20",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-09T17:58:17Z",
+          "createdAt": "2026-11-09T17:58:17Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "168.48",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "AUTHORIZATION"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/21",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-09T17:58:23Z",
+          "createdAt": "2026-11-09T17:58:23Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "168.48",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/20"
+          },
+          "kind": "CAPTURE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/22",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-10T16:37:41Z",
+          "createdAt": "2026-11-10T16:37:41Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "53.56",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/21"
+          },
+          "kind": "REFUND"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/23",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-13T09:25:36Z",
+          "createdAt": "2026-11-13T09:25:36Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "117.32",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/21"
+          },
+          "kind": "REFUND"
+        }
+      ],
+      "fulfillments": [],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/7",
+          "createdAt": "2026-11-10T16:37:41Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/22",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        },
+        {
+          "id": "gid://shopify/Refund/8",
+          "createdAt": "2026-11-13T09:25:36Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/23",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/15",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/16",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/17",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/18",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "cancel_with_refund_pair_cash_above_lines": {
+    "description": "Unfulfilled Shopify Payments order cancelled with a full refund through a pair; the cash is above the returned lines and shipping.",
+    "agreement_sales": "-0.10",
+    "net_payment": "-0.23",
+    "order": {
+      "id": "gid://shopify/Order/1010",
+      "legacyResourceId": "1010",
+      "name": "#F1010",
+      "createdAt": "2026-11-11T14:02:32Z",
+      "updatedAt": "2026-11-17T15:03:03Z",
+      "cancelledAt": "2026-11-16T14:52:48Z",
+      "cancelReason": "CUSTOMER",
+      "tags": [],
+      "email": "customer10@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "57.38",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "-0.23",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/10",
+        "firstName": "Test",
+        "lastName": "Customer 10",
+        "email": "customer10@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 10",
+        "company": null,
+        "address1": "10 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "ENG",
+        "countryCodeV2": "GB"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 10",
+        "company": null,
+        "address1": "10 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "ENG",
+        "countryCodeV2": "GB"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/26",
+          "happenedAt": "2026-11-11T14:02:27Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/58",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "48.96",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/19",
+                "sku": "MOD-SHRPI-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/5"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/59",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "8.42",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/12",
+                "title": "Economy Letter"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/27",
+          "happenedAt": "2026-11-16T14:52:48Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/9"
+          },
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/60",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-48.96",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/19",
+                "sku": "MOD-SHRPI-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/5"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/61",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-8.42",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/12",
+                "title": "Economy Letter"
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/62",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "57.51",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/28",
+          "happenedAt": "2026-11-16T14:52:48Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/9"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/63",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-57.61",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/24",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-11T14:02:28Z",
+          "createdAt": "2026-11-11T14:02:28Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "57.38",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/25",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-16T14:52:47Z",
+          "createdAt": "2026-11-16T14:52:47Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "57.61",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/24"
+          },
+          "kind": "REFUND"
+        }
+      ],
+      "fulfillments": [],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/9",
+          "createdAt": "2026-11-16T14:52:48Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/25",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/19",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "edit_shipping_swap_paid_manual": {
+    "description": "Order paid through the manual gateway; an edit re-adds and returns a zero shipping line, with a refund that has no transactions.",
+    "agreement_sales": "588.20",
+    "net_payment": "588.2",
+    "order": {
+      "id": "gid://shopify/Order/1011",
+      "legacyResourceId": "1011",
+      "name": "#F1011",
+      "createdAt": "2026-11-12T08:43:04Z",
+      "updatedAt": "2026-11-23T13:13:48Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer11@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "588.2",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "102.09",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "588.2",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/11",
+        "firstName": "Test",
+        "lastName": "Customer 11",
+        "email": "customer11@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": null,
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 11",
+        "company": null,
+        "address1": "11 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "M",
+        "countryCodeV2": "ES"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/29",
+          "happenedAt": "2026-11-12T08:43:04Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/64",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "495.54",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "86.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "86.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/20",
+                "sku": "COM-HALPI2-08-256",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/11"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/65",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "48.28",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "8.38",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "8.38",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/21",
+                "sku": "MOD-WS-MAX-M8Q",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/9"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/66",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "10.65",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "1.85",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "1.85",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/22",
+                "sku": "PSU-AC-12V-2A-EU",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/12"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/67",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "14.45",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "2.51",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "2.51",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/23",
+                "sku": "CBL-N2K-2000",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/13"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/68",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "19.28",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "3.35",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "3.35",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/24",
+                "sku": "CBL-N2K-5000",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/14"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/69",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "0.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/13",
+                "title": "Free shipping"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "OrderEditAgreement",
+          "id": "gid://shopify/SalesAgreement/30",
+          "happenedAt": "2026-11-13T15:08:28Z",
+          "reason": "ORDER_EDIT",
+          "sales": [
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/70",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "0.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/14",
+                "title": "GLS EuroBusinessParcel"
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/71",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "0.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "ES IVA",
+                    "rate": 0.21
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/13",
+                "title": "Free shipping"
+              }
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/26",
+          "status": "SUCCESS",
+          "gateway": "manual",
+          "processedAt": "2026-11-12T08:43:04Z",
+          "createdAt": "2026-11-12T08:43:04Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "588.2",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/9",
+          "name": "#F1011-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-11-13T15:09:03Z",
+          "updatedAt": "2026-11-23T13:13:48Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/20"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/21"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/22"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/23"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/24"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/10",
+          "createdAt": "2026-11-13T15:08:28Z",
+          "transactions": {
+            "nodes": [],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/20",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/21",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/22",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/23",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/24",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "refund_pair_shopify_payments_line_cash_above_lines": {
+    "description": "Captured Shopify Payments order; one unfulfilled line refunded through a pair, the rest fulfilled; the cash is above the line.",
+    "agreement_sales": "178.42",
+    "net_payment": "178.41",
+    "order": {
+      "id": "gid://shopify/Order/1012",
+      "legacyResourceId": "1012",
+      "name": "#F1012",
+      "createdAt": "2026-11-15T04:28:11Z",
+      "updatedAt": "2026-11-23T22:09:55Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer12@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "202.35",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "178.41",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/12",
+        "firstName": "Test",
+        "lastName": "Customer 12",
+        "email": "customer12@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 12",
+        "company": null,
+        "address1": "12 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "FL",
+        "countryCodeV2": "US"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 12",
+        "company": null,
+        "address1": "12 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "FL",
+        "countryCodeV2": "US"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/31",
+          "happenedAt": "2026-11-15T04:28:06Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/72",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "23.86",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/25",
+                "sku": "ECK-DCAW200",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/15"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/73",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "48.96",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/26",
+                "sku": "MOD-SHRPI-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/5"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/74",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 3,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "45.57",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/27",
+                "sku": "CX-M12-T2F5A",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/16"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/75",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "9.74",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/28",
+                "sku": "CBL-N2K-1000",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/17"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/76",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "5.74",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/29",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/77",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "26.52",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/30",
+                "sku": "DEV-SHESP32-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/4"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/78",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "41.96",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/15",
+                "title": "UPS Expedited"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/32",
+          "happenedAt": "2026-11-16T14:56:07Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/11"
+          },
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/79",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-23.86",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/25",
+                "sku": "ECK-DCAW200",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/15"
+                }
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/80",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "23.88",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/33",
+          "happenedAt": "2026-11-16T14:56:07Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/11"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/81",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-23.95",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/27",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-15T04:28:07Z",
+          "createdAt": "2026-11-15T04:28:07Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "202.36",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "AUTHORIZATION"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/28",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-15T04:28:12Z",
+          "createdAt": "2026-11-15T04:28:12Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "202.36",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/27"
+          },
+          "kind": "CAPTURE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/29",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-16T14:56:07Z",
+          "createdAt": "2026-11-16T14:56:07Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "23.95",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/28"
+          },
+          "kind": "REFUND"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/10",
+          "name": "#F1012-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-11-16T15:02:01Z",
+          "updatedAt": "2026-11-23T22:09:55Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/26"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/27"
+                },
+                "quantity": 3
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/28"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/29"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/30"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/11",
+          "createdAt": "2026-11-16T14:56:07Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/29",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/25",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/26",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/27",
+            "currentQuantity": 3,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/28",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/29",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/30",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "refund_pair_full_without_cancel_cash_above_lines": {
+    "description": "Unfulfilled captured order fully refunded through a pair with no cancellation; the cash is above the returned lines and shipping.",
+    "agreement_sales": "0.26",
+    "net_payment": "-1.57",
+    "order": {
+      "id": "gid://shopify/Order/1013",
+      "legacyResourceId": "1013",
+      "name": "#F1013",
+      "createdAt": "2026-11-22T17:58:10Z",
+      "updatedAt": "2026-12-04T17:26:25Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer13@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "132.59",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "-1.57",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/13",
+        "firstName": "Test",
+        "lastName": "Customer 13",
+        "email": "customer13@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 13",
+        "company": null,
+        "address1": "13 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "NC",
+        "countryCodeV2": "US"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 13",
+        "company": null,
+        "address1": "13 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "NC",
+        "countryCodeV2": "US"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/34",
+          "happenedAt": "2026-11-22T17:58:05Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/82",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "97.92",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/31",
+                "sku": "MOD-SHRPI-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/5"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/83",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "34.67",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/16",
+                "title": "UPS Expedited"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/35",
+          "happenedAt": "2026-12-03T17:11:10Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/12"
+          },
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/84",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -2,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-97.92",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/31",
+                "sku": "MOD-SHRPI-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/5"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/85",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-34.67",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/16",
+                "title": "UPS Expedited"
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/86",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "134.42",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/36",
+          "happenedAt": "2026-12-03T17:11:10Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/12"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/87",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-134.16",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/30",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-22T17:58:05Z",
+          "createdAt": "2026-11-22T17:58:05Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "132.59",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "AUTHORIZATION"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/31",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-11-22T17:58:12Z",
+          "createdAt": "2026-11-22T17:58:12Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "132.59",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/30"
+          },
+          "kind": "CAPTURE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/32",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-12-03T17:11:10Z",
+          "createdAt": "2026-12-03T17:11:10Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "134.16",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/31"
+          },
+          "kind": "REFUND"
+        }
+      ],
+      "fulfillments": [],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/12",
+          "createdAt": "2026-12-03T17:11:10Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/32",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/31",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "edit_adds_free_line": {
+    "description": "Paid Shopify Payments order; an edit adds a zero-priced line.",
+    "agreement_sales": "267.96",
+    "net_payment": "267.97",
+    "order": {
+      "id": "gid://shopify/Order/1014",
+      "legacyResourceId": "1014",
+      "name": "#F1014",
+      "createdAt": "2026-12-01T20:35:06Z",
+      "updatedAt": "2026-12-17T06:18:14Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer14@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "267.96",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "267.97",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/14",
+        "firstName": "Test",
+        "lastName": "Customer 14",
+        "email": "customer14@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 14",
+        "company": "Test Company 14",
+        "address1": "14 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "ENG",
+        "countryCodeV2": "GB"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 14",
+        "company": "Test Company 14",
+        "address1": "14 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "ENG",
+        "countryCodeV2": "GB"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/37",
+          "happenedAt": "2026-12-01T20:35:02Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/88",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 3,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "17.22",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/32",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/89",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "220.69",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/33",
+                "sku": "COM-HALPI2-00-000",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/18"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/90",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "30.05",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/17",
+                "title": "UPS Standard"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "OrderEditAgreement",
+          "id": "gid://shopify/SalesAgreement/38",
+          "happenedAt": "2026-12-08T14:35:51Z",
+          "reason": "ORDER_EDIT",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/91",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/34",
+                "sku": "MOD-SHRPI-2",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/5"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/33",
+          "status": "SUCCESS",
+          "gateway": "shopify_payments",
+          "processedAt": "2026-12-01T20:35:02Z",
+          "createdAt": "2026-12-01T20:35:02Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "267.97",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/11",
+          "name": "#F1014-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-12-08T14:41:26Z",
+          "updatedAt": "2026-12-17T06:17:30Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/32"
+                },
+                "quantity": 3
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/33"
+                },
+                "quantity": 1
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/34"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/32",
+            "currentQuantity": 3,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/33",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/34",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "edit_swaps_line_manual": {
+    "description": "Order on the manual gateway; an edit removes its only line and adds another at a higher price, paid by a manual SALE after the edit; a refund with no transactions.",
+    "agreement_sales": "415.45",
+    "net_payment": "415.45",
+    "order": {
+      "id": "gid://shopify/Order/1015",
+      "legacyResourceId": "1015",
+      "name": "#F1015",
+      "createdAt": "2026-12-07T11:00:44Z",
+      "updatedAt": "2026-12-15T12:31:07Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer15@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "375.45",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "415.45",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/15",
+        "firstName": "Test",
+        "lastName": "Customer 15",
+        "email": "customer15@example.com",
+        "taxSettings": {
+          "taxId": null
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 15",
+        "company": "Test Company 15",
+        "address1": "15 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "ENG",
+        "countryCodeV2": "GB"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 15",
+        "company": null,
+        "address1": "15 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "ENG",
+        "countryCodeV2": "GB"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/39",
+          "happenedAt": "2026-12-07T11:00:44Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/92",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "375.45",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/35",
+                "sku": "COM-HALPI2-04-256",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/19"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/93",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/18",
+                "title": "UPS Standard"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "OrderEditAgreement",
+          "id": "gid://shopify/SalesAgreement/40",
+          "happenedAt": "2026-12-07T13:09:18Z",
+          "reason": "ORDER_EDIT",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/94",
+              "actionType": "RETURN",
+              "lineType": "PRODUCT",
+              "quantity": -1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-375.45",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/35",
+                "sku": "COM-HALPI2-04-256",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/19"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/95",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 1,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "415.45",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/36",
+                "sku": "COM-HALPI2-04-512",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/20"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/34",
+          "status": "SUCCESS",
+          "gateway": "manual",
+          "processedAt": "2026-12-07T14:17:41Z",
+          "createdAt": "2026-12-07T14:17:41Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "415.45",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/12",
+          "name": "#F1015-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-12-08T14:48:54Z",
+          "updatedAt": "2026-12-15T12:31:07Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/36"
+                },
+                "quantity": 1
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/13",
+          "createdAt": "2026-12-07T13:09:18Z",
+          "transactions": {
+            "nodes": [],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/35",
+            "currentQuantity": 0,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/36",
+            "currentQuantity": 1,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  },
+  "refund_pair_paypal_shipping_only": {
+    "description": "Fulfilled PayPal order; only the shipping refunded, through a pair.",
+    "agreement_sales": "41.72",
+    "net_payment": "41.72",
+    "order": {
+      "id": "gid://shopify/Order/1016",
+      "legacyResourceId": "1016",
+      "name": "#F1016",
+      "createdAt": "2026-12-16T12:30:56Z",
+      "updatedAt": "2026-12-17T11:05:40Z",
+      "cancelledAt": null,
+      "cancelReason": null,
+      "tags": [],
+      "email": "customer16@example.com",
+      "originalTotalPriceSet": {
+        "shopMoney": {
+          "amount": "59.47",
+          "currencyCode": "EUR"
+        }
+      },
+      "totalTaxSet": {
+        "shopMoney": {
+          "amount": "0.0",
+          "currencyCode": "EUR"
+        }
+      },
+      "netPaymentSet": {
+        "shopMoney": {
+          "amount": "41.72",
+          "currencyCode": "EUR"
+        }
+      },
+      "customer": {
+        "id": "gid://shopify/Customer/16",
+        "firstName": "Test",
+        "lastName": "Customer 16",
+        "email": "customer16@example.com",
+        "taxSettings": {
+          "taxId": "IT00000000000"
+        }
+      },
+      "billingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 16",
+        "company": null,
+        "address1": "16 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "NA",
+        "countryCodeV2": "IT"
+      },
+      "shippingAddress": {
+        "firstName": "Test",
+        "lastName": "Customer 16",
+        "company": null,
+        "address1": "16 Example Street",
+        "address2": null,
+        "city": "Testville",
+        "zip": "00000",
+        "provinceCode": "NA",
+        "countryCodeV2": "IT"
+      },
+      "agreements": [
+        {
+          "__typename": "OrderAgreement",
+          "id": "gid://shopify/SalesAgreement/41",
+          "happenedAt": "2026-12-16T12:30:55Z",
+          "reason": "ORDER",
+          "sales": [
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/96",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 4,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "19.2",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "0.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "IT IVA",
+                    "rate": 0.22
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/37",
+                "sku": "CX-M12-CF5A-PG9",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/21"
+                }
+              }
+            },
+            {
+              "__typename": "ProductSale",
+              "id": "gid://shopify/Sale/97",
+              "actionType": "ORDER",
+              "lineType": "PRODUCT",
+              "quantity": 4,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "22.52",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "0.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "IT IVA",
+                    "rate": 0.22
+                  }
+                }
+              ],
+              "lineItem": {
+                "id": "gid://shopify/LineItem/38",
+                "sku": "CX-M12-PM5A-PW300",
+                "variant": {
+                  "id": "gid://shopify/ProductVariant/1"
+                }
+              }
+            },
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/98",
+              "actionType": "ORDER",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "17.75",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "0.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "IT IVA",
+                    "rate": 0.22
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/19",
+                "title": "GLS ShopDelivery"
+              }
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/42",
+          "happenedAt": "2026-12-17T11:01:09Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/14"
+          },
+          "sales": [
+            {
+              "__typename": "ShippingLineSale",
+              "id": "gid://shopify/Sale/99",
+              "actionType": "RETURN",
+              "lineType": "SHIPPING",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-17.75",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": [
+                {
+                  "amount": {
+                    "shopMoney": {
+                      "amount": "0.0",
+                      "currencyCode": "EUR"
+                    }
+                  },
+                  "taxLine": {
+                    "title": "IT IVA",
+                    "rate": 0.22
+                  }
+                }
+              ],
+              "shippingLine": {
+                "id": "gid://shopify/ShippingLine/19",
+                "title": "GLS ShopDelivery"
+              }
+            },
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/100",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "17.75",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        },
+        {
+          "__typename": "RefundAgreement",
+          "id": "gid://shopify/SalesAgreement/43",
+          "happenedAt": "2026-12-17T11:01:09Z",
+          "reason": "REFUND",
+          "refund": {
+            "id": "gid://shopify/Refund/14"
+          },
+          "sales": [
+            {
+              "__typename": "AdjustmentSale",
+              "id": "gid://shopify/Sale/101",
+              "actionType": "RETURN",
+              "lineType": "ADJUSTMENT",
+              "quantity": null,
+              "totalAmount": {
+                "shopMoney": {
+                  "amount": "-17.75",
+                  "currencyCode": "EUR"
+                }
+              },
+              "totalTaxAmount": {
+                "shopMoney": {
+                  "amount": "0.0",
+                  "currencyCode": "EUR"
+                }
+              },
+              "taxes": []
+            }
+          ]
+        }
+      ],
+      "transactions": [
+        {
+          "id": "gid://shopify/OrderTransaction/35",
+          "status": "SUCCESS",
+          "gateway": "paypal",
+          "processedAt": "2026-12-16T12:30:52Z",
+          "createdAt": "2026-12-16T12:30:52Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "59.47",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": null,
+          "kind": "SALE"
+        },
+        {
+          "id": "gid://shopify/OrderTransaction/36",
+          "status": "SUCCESS",
+          "gateway": "paypal",
+          "processedAt": "2026-12-17T11:01:09Z",
+          "createdAt": "2026-12-17T11:01:09Z",
+          "amountSet": {
+            "shopMoney": {
+              "amount": "17.75",
+              "currencyCode": "EUR"
+            }
+          },
+          "parentTransaction": {
+            "id": "gid://shopify/OrderTransaction/35"
+          },
+          "kind": "REFUND"
+        }
+      ],
+      "fulfillments": [
+        {
+          "id": "gid://shopify/Fulfillment/13",
+          "name": "#F1016-F1",
+          "status": "SUCCESS",
+          "createdAt": "2026-12-17T11:05:40Z",
+          "updatedAt": "2026-12-17T11:05:40Z",
+          "fulfillmentLineItems": {
+            "nodes": [
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/37"
+                },
+                "quantity": 4
+              },
+              {
+                "lineItem": {
+                  "id": "gid://shopify/LineItem/38"
+                },
+                "quantity": 4
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "refunds": [
+        {
+          "id": "gid://shopify/Refund/14",
+          "createdAt": "2026-12-17T11:01:09Z",
+          "transactions": {
+            "nodes": [
+              {
+                "id": "gid://shopify/OrderTransaction/36",
+                "kind": "REFUND",
+                "status": "SUCCESS"
+              }
+            ],
+            "pageInfo": {
+              "hasNextPage": false
+            }
+          }
+        }
+      ],
+      "lineItems": {
+        "nodes": [
+          {
+            "id": "gid://shopify/LineItem/37",
+            "currentQuantity": 4,
+            "unfulfilledQuantity": 0
+          },
+          {
+            "id": "gid://shopify/LineItem/38",
+            "currentQuantity": 4,
+            "unfulfilledQuantity": 0
+          }
+        ],
+        "pageInfo": {
+          "hasNextPage": false
+        }
+      }
+    }
+  }
+}
