@@ -348,13 +348,16 @@ def _check_documents(
     orders: Sequence[StoredOrder],
     now: datetime,
 ) -> None:
-    """Flag the orders whose booked documents diverged in ERPNext."""
+    """Flag the orders whose booked documents diverged in ERPNext. An
+    order whose comparison with Shopify waits for an event keeps its
+    problem, which may have come from that comparison."""
+    found, deferred = _divergences(connection, erpnext, orders)
     record_check(
         connection,
         ProblemKind.ORDER_DIVERGED,
-        _divergences(connection, erpnext, orders),
+        found,
         now,
-        checked={order.order_id for order in orders},
+        checked={order.order_id for order in orders} - deferred,
     )
 
 
@@ -362,7 +365,9 @@ def _divergences(
     connection: sqlite3.Connection,
     erpnext: ErpNextClient,
     orders: Sequence[StoredOrder],
-) -> list[Problem]:
+) -> tuple[list[Problem], set[str]]:
+    """The orders that diverged, and those without a divergence in ERPNext
+    whose comparison with Shopify was deferred."""
     recorded = {order.order_id: _booked(connection, order) for order in orders}
     booked = {
         order_id: [d for d in docs if d.name is not None]
@@ -386,6 +391,7 @@ def _divergences(
         for row in _rows(erpnext, doctype, fields, "name", names):
             by_name.setdefault((doctype, str(row.get("name"))), []).append(row)
     found: list[Problem] = []
+    deferred: set[str] = set()
     for order in orders:
         details = {"Order": order.name}
         live: list[tuple[_Booked, Document]] = []
@@ -403,10 +409,14 @@ def _divergences(
                 live += [(doc, row) for row in submitted]
         docs = recorded[order.order_id]
         if len(details) == 1 and docs and not any(doc.accepted for doc in docs):
-            details |= _against_shopify(connection, erpnext, order, live)
+            against = _against_shopify(connection, erpnext, order, live)
+            if against is None:
+                deferred.add(order.order_id)
+            else:
+                details |= against
         if len(details) > 1:
             found.append(Problem(ProblemKind.ORDER_DIVERGED, order.order_id, details))
-    return found
+    return found, deferred
 
 
 def _against_shopify(
@@ -414,7 +424,7 @@ def _against_shopify(
     erpnext: ErpNextClient,
     order: StoredOrder,
     live: Sequence[tuple[_Booked, Document]],
-) -> dict[str, str]:
+) -> dict[str, str] | None:
     """How the order's documents, each found `live` as booked, differ from
     what Shopify last showed of an order with an edit, refund or
     cancellation booked: its invoices less its credit notes from its
@@ -423,17 +433,19 @@ def _against_shopify(
     quantities from each line's current quantity and the units its credit
     notes return, which stay on the billed Sales Order. A refund that paid
     back cash is counted at that cash, which its credit note follows, not at
-    its sales. Nothing is compared while an accounting event of the order
-    is not applied: Shopify then shows what is not booked yet."""
+    its sales. Nothing is compared, and None returned, while an accounting
+    event of the order is not applied: Shopify then shows what is not booked
+    yet."""
     accounting = [
         e
         for e in order_events(connection, order.order_id)
         if e.stream is Stream.ACCOUNTING
     ]
+    if any(e.status is not EventStatus.APPLIED for e in accounting):
+        return None
     if (
         order.net_payment is None
         or order.line_items is None
-        or any(e.status is not EventStatus.APPLIED for e in accounting)
         or not any(is_order_change(e) for e in accounting)
     ):
         return {}

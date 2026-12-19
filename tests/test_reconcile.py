@@ -1840,6 +1840,30 @@ def test_an_order_with_an_event_still_to_book_is_not_compared(
     assert diverged(world) is None
 
 
+def test_a_shopify_divergence_stays_open_while_an_event_waits(
+    world: World,
+) -> None:
+    order = refunded(world)
+    (payment,) = refund_payments(world)
+    payment["paid_amount"] = 17.0
+    reconcile(world, RECONCILED)
+    found = diverged(world)
+    assert found is not None
+    world.store.execute("UPDATE problems SET email_pending = 0")
+    later = RECONCILED + MINUTE
+    order.add_refund(10, later, [ONE_UNIT], [refund_event(11, later, status="PENDING")])
+    world.run(later + MINUTE)
+    assert world.statuses()["gid://shopify/RefundAgreement/1000"] is (
+        EventStatus.PENDING
+    )
+
+    reconcile(world, RECONCILED + HOUR)
+
+    (problem,) = world.open_of(ProblemKind.ORDER_DIVERGED)
+    assert dict(problem.details) == found
+    assert not problem.email_pending
+
+
 # Orders with units an edit added: an extra invoice and credit notes per invoice
 
 CREDITED = EDITED + 3 * MINUTE
