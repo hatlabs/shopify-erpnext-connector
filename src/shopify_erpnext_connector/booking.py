@@ -2641,8 +2641,25 @@ class _Booking:
             "payment entry": payment,
         }
         if len(notes) > 1:
-            detail[CREDIT_NOTES] = [note for note, paid in allocations if paid > 0]
+            detail[CREDIT_NOTES] = self._paid_notes(payment)
         return _Done(REFUNDED_RECORD_ACTION, detail)
+
+    def _paid_notes(self, payment: str) -> list[str]:
+        """The Sales Invoices the submitted Payment Entry references: read
+        back, since one found by its key after a lost answer comes without
+        its references and its notes no longer owe what it paid."""
+        self._doing = "Payment Entry"
+        rows = self._erpnext.get_doc("Payment Entry", payment).get("references")
+        if not isinstance(rows, list):
+            raise ErpNextError("Payment Entry without references")
+        notes = [
+            row["reference_name"]
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("reference_doctype") == "Sales Invoice"
+            and isinstance(row.get("reference_name"), str)
+        ]
+        return list(dict.fromkeys(notes))
 
     def _book_fulfillments(
         self, order: StoredOrder, events: Sequence[StoredEvent], placement: StoredEvent

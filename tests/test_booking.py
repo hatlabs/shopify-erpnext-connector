@@ -4288,6 +4288,32 @@ def test_a_full_refund_after_an_edit_credits_both_invoices_and_closes_the_order(
     assert_balanced(world)
 
 
+def test_a_refund_payment_found_by_its_key_records_the_notes_it_paid(
+    world: World,
+) -> None:
+    order = added_then_paid(world, NEW_LINE, "26.52")
+    order.line_items = [line_item(1, 0, 0), line_item(2, 0, 0)]
+    order.add_refund(
+        9, CREDITED_AT, [ALL_BACK], [refund_event(8, CREDITED_AT, "72.52")]
+    )
+    world.erpnext.lost_submits["Payment Entry"] = 1
+
+    first = world.run(CREDITED_AT + MINUTE)
+
+    assert first == BookingPass(unsettled=(ORDER_ID,))
+    world.erpnext.commit_late()
+
+    world.run(CREDITED_AT + 2 * MINUTE)
+
+    newest, oldest = credit_notes(world)
+    (payment,) = refund_payments(world)
+    (refunded,) = entries(world, "refunded")
+    assert refunded["payment entry"] == payment["name"]
+    assert refunded["credit notes"] == [newest["name"], oldest["name"]]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
 def test_a_refund_paying_back_less_than_its_older_invoices_lines_is_manual(
     world: World,
 ) -> None:
