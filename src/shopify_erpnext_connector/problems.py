@@ -60,6 +60,9 @@ class ProblemKind(StrEnum):
     # ledger does not hold or Shopify no longer has; its subject is the
     # Sales Order's name.
     ORPHANED_SALES_ORDER = "orphaned_sales_order"
+    # ERPNext refused to close the Sales Order of an order Shopify has
+    # nothing left to fulfil on.
+    ORDER_CLOSE_FAILED = "order_close_failed"
     # Notices: opened once, resolved once emailed.
     ORDER_VAT_ID = "order_vat_id"
 
@@ -128,6 +131,7 @@ ORDER_SUBJECT_KINDS = frozenset(
         ProblemKind.ORDER_STOCK_SHORTFALL,
         ProblemKind.ORDER_VAT_ID,
         ProblemKind.ORDER_DIVERGED,
+        ProblemKind.ORDER_CLOSE_FAILED,
     }
 )
 

@@ -23,7 +23,7 @@ The connector was built for one shop and makes choices that suit it. It fits if 
 - **An EU seller, for order booking.** The configuration must name a VAT account for each of the 27 EU member states, and an order that carries tax but ships outside the EU is not booked. Orders to non-EU destinations without tax are booked.
 - **One currency per order.** An order whose amounts are in more than one currency is not booked. Documents are booked in the shop's currency as Shopify reports it; the connector sets no exchange rate.
 - **Plain orders.** An order with a gift card, a tip, a duty, a custom item without a variant, or a SKU not bound to an Item is not booked: it is reported as a problem. The connector books it once its SKUs are bound, and never books one with the others.
-- **Refunds, edits and cancellations by hand.** The connector records them in the order's record without emailing them; it does not change the booked documents.
+- **Refunds, edits and cancellations by hand.** The connector records them in the order's record without emailing them and books no credit note or refund for them. Once they leave Shopify nothing to fulfil on an order, it closes the order's Sales Order, which releases the stock it reserves.
 - **Two environments.** Each connector is `staging` or `production`; there is no third name.
 - **Docker Compose with Caddy in front.** The example deployment runs the connector and Caddy with Docker Compose. Caddy serves the operator API over TLS with a certificate read from files, issued elsewhere.
 - **Polling, outbound only.** The connector polls ERPNext and Shopify; neither calls it. Only operators and monitoring connect to it.

@@ -292,6 +292,19 @@ MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE orders ADD COLUMN fulfillment_ids TEXT;
     ALTER TABLE orders ADD COLUMN net_payment TEXT;
     """,
+    """
+    -- A connector-owned order whose Sales Order may need closing: one with
+    -- an edit, refund or cancellation recorded, or a fulfillment booked
+    -- after its Sales Order was closed. The check after booking clears it.
+    ALTER TABLE orders ADD COLUMN close_check_due INTEGER NOT NULL DEFAULT 0
+        CHECK (close_check_due IN (0, 1));
+    UPDATE orders SET close_check_due = 1
+        WHERE classification = 'connector-owned' AND EXISTS (
+            SELECT 1 FROM order_events e WHERE e.order_id = orders.order_id
+            AND (e.source = 'cancellation'
+                OR (e.source = 'agreement' AND e.kind != 'ORDER')
+                OR (e.source = 'transaction' AND e.kind = 'REFUND')));
+    """,
 )
 
 # Every table holding rows of one order, keyed by `order_id`.

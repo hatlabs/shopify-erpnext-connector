@@ -449,6 +449,50 @@ def test_orders_from_before_the_refunds_migration_have_no_order_state(
     connection.close()
 
 
+STORES_BEFORE_CLOSE_CHECKS = 12
+
+
+@pytest.mark.parametrize(
+    ("classification", "source", "kind", "marked"),
+    [
+        ("connector-owned", "agreement", "REFUND", True),
+        ("connector-owned", "agreement", "ORDER_EDIT", True),
+        ("connector-owned", "cancellation", "CANCELLATION", True),
+        ("connector-owned", "transaction", "REFUND", True),
+        ("connector-owned", "agreement", "ORDER", False),
+        ("connector-owned", "transaction", "SALE", False),
+        ("connector-owned", "fulfillment", "FULFILLMENT", False),
+        ("pre-cutover", "cancellation", "CANCELLATION", False),
+        ("erpnext-first", "agreement", "REFUND", False),
+    ],
+)
+def test_the_close_check_migration_marks_owned_orders_with_a_change(
+    db_path: Path, classification: str, source: str, kind: str, marked: bool
+) -> None:
+    connection = sqlite3.connect(db_path, isolation_level=None)
+    migrate(connection, MIGRATIONS[:STORES_BEFORE_CLOSE_CHECKS])
+    stamp = utc_timestamp(NOW)
+    connection.execute(
+        "INSERT INTO orders (order_id, name, created_at, updated_at,"
+        " classification, classified_at, dry_run)"
+        " VALUES (?, '#1001', ?, ?, ?, ?, 0)",
+        (ORDER_ID, stamp, stamp, classification, stamp),
+    )
+    stream = "fulfillment" if source == "fulfillment" else "accounting"
+    connection.execute(
+        "INSERT INTO order_events (source_id, state, order_id, source, kind,"
+        " stream, occurred_at, recorded_at, status, data)"
+        " VALUES ('gid://shopify/Event/2', '', ?, ?, ?, ?, ?, ?, 'manual', '{}')",
+        (ORDER_ID, source, kind, stream, stamp, stamp),
+    )
+
+    migrate(connection, MIGRATIONS)
+
+    row = connection.execute("SELECT close_check_due FROM orders").fetchone()
+    assert row == (int(marked),)
+    connection.close()
+
+
 def test_a_fresh_store_reads_no_orders(store: sqlite3.Connection) -> None:
     settings = order_settings(store)
 

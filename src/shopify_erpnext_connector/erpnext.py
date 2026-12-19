@@ -405,6 +405,15 @@ class ErpNextClient:
         """
         self.call_method(_UPDATE_SALES_ORDER_STATUS, {"status": "Closed", "name": name})
 
+    def reopen_sales_order(self, name: str) -> None:
+        """Reopen the Closed Sales Order as desk's Re-open does, restoring
+        its undelivered reservations.
+
+        Not retried after an unknown outcome; the caller re-reads the order's
+        status before trying again.
+        """
+        self.call_method(_UPDATE_SALES_ORDER_STATUS, {"status": "Draft", "name": name})
+
     def cancel(self, doctype: str, name: str) -> None:
         """Cancel the submitted document; Frappe refuses any other.
 
