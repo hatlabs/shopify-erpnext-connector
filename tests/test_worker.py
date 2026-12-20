@@ -32,12 +32,17 @@ from order_fixtures import (
     shopify_time,
 )
 from order_fixtures import transaction as order_transaction
+from order_ledger import add_order
 
 from shopify_erpnext_connector import worker as worker_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
 from shopify_erpnext_connector.backup import KEEP_BACKUPS, backup_directory
 from shopify_erpnext_connector.bindings import bound_item_code
-from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
+from shopify_erpnext_connector.booking import (
+    BOOKED_RECORD_ACTION,
+    PLACED_LINE_ITEMS,
+    UNANSWERED_ALERT_AFTER,
+)
 from shopify_erpnext_connector.config import ApiConfig, Config, Secret
 from shopify_erpnext_connector.decisions import (
     Decision,
@@ -48,6 +53,7 @@ from shopify_erpnext_connector.decisions import (
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import (
     EventStatus,
+    append_record,
     order_events,
     order_record,
     stored_order,
@@ -1229,6 +1235,41 @@ def test_a_part_sold_on_its_own_shows_what_build_demand_leaves(
     assert world.shopify.available(3) == 2
     assert decision(world, 3).explanation["pool"] == 2
     assert world.shopify.available(1) == 2
+
+
+def test_units_an_edit_removed_take_nothing_from_the_pool(world: World) -> None:
+    # Order 1001 for 2 of item 1, one removed by an edit that the Sales Order
+    # keeps reserved, and a Work Order for the one left.
+    world.bind(1, reserved=2, planned=1)
+    world.bind(2)
+    world.bind(3, actual=3)
+    world.erpnext.set_bin(item_code(3), actual=3, reserved_for_production=1)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(3): 1})
+    world.erpnext.mark_build_to_order(item_code(2), {item_code(3): 1})
+    world.erpnext.add_sales_order_line(1, item_code(1), 2)
+    line = "gid://shopify/LineItem/1"
+    with transaction(world.store):
+        add_order(world.store, order_id(1), sales_order="SAL-ORD-TEST-00001")
+        world.store.execute(
+            "UPDATE orders SET line_items = ?",
+            (
+                json.dumps(
+                    [{"id": line, "current_quantity": 1, "unfulfilled_quantity": 1}]
+                ),
+            ),
+        )
+        append_record(
+            world.store,
+            order_id(1),
+            NOW,
+            BOOKED_RECORD_ACTION,
+            {PLACED_LINE_ITEMS: {line: item_code(1)}},
+        )
+
+    world.worker.run_pass(NOW)
+
+    assert decision(world, 1).explanation["demand"] == 1
+    assert [world.shopify.available(n) for n in (1, 2, 3)] == [2, 2, 2]
 
 
 def test_a_part_change_recomputes_every_item_sharing_the_pool(
