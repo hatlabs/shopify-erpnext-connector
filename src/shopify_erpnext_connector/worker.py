@@ -63,6 +63,13 @@ Bins, so the inventory part of the pass recomputes them.
 ERPNext's time zone, in which documents are dated, is read before the first
 booking. A full pass also purges raw order payloads past their retention.
 
+With orders on and automatic Work Orders switched on, a pass whose Bin poll
+found a build-to-order Item changed, a full pass, and a pass after one whose
+Work Orders an outage ended, then makes the Work Orders those Items' open
+Shopify order lines need, before inventory sync, which so sees their Bin
+effects. In dry-run it records the Work Orders it would make instead. A
+failure is logged and does not end the inventory part of the pass.
+
 Between passes the loop backs up the store once a day; a failed backup is
 retried after `BACKUP_RETRY_INTERVAL`, not on every iteration. The last
 backup's time comes from the backup files, so it survives a restart.
@@ -161,6 +168,7 @@ from shopify_erpnext_connector.store import (
     purge_order_payloads,
     purge_push_history,
 )
+from shopify_erpnext_connector.work_orders import make_work_orders, plan_from_erpnext
 
 FULL_PASS_INTERVAL = timedelta(hours=1)
 # The longest wait before a failed item or full pass is retried.
@@ -336,6 +344,8 @@ class Worker:
         # The unmirrored units of the pool's Items when last read.
         self._pool_unmirrored: dict[str, int] | None = None
         self._orders_read_at: datetime | None = None
+        # Whether an outage ended the last attempt to make Work Orders.
+        self._work_orders_unsettled = False
         self._backup_directory = backup_directory(config.store_path)
         self._last_backup_at = last_backup_at(self._backup_directory)
         self._backup_failed_at: datetime | None = None
@@ -364,6 +374,12 @@ class Worker:
     def last_backup_at(self) -> datetime | None:
         """When the newest store backup was taken; None if there is none."""
         return self._last_backup_at
+
+    @property
+    def work_order_boms(self) -> dict[str, str]:
+        """The default BOM of each bound build-to-order Item with a usable
+        parts list, as the last full pass read them."""
+        return {code: pl.bom for code, pl in self._parts_lists.items()}
 
     def request_pass(
         self,
@@ -553,6 +569,7 @@ class Worker:
             # stale push either.
             drop_unbound_pending(connection)
             mark_dirty(connection, list(by_item), now)
+        self._work_orders(now, full=full, dry=dry)
 
         dirty = dirty_items(connection)
         # An unbound variant's Shopify quantity is left alone.
@@ -665,6 +682,45 @@ class Worker:
             )
         for order_id in result.progressed:
             self._order_backoff.pop(order_id, None)
+
+    def _work_orders(self, now: datetime, *, full: bool, dry: bool) -> None:
+        orders = self._config.orders
+        if orders is None or not self._parts_lists:
+            return
+        settings = order_settings(self._connection)
+        if settings.mode is not OrderMode.ON or settings.work_orders_since is None:
+            return
+        changed = not set(self._parts_lists).isdisjoint(dirty_items(self._connection))
+        if not (full or changed or self._work_orders_unsettled):
+            return
+        boms = self.work_order_boms
+        try:
+            plan, found = plan_from_erpnext(
+                self._connection, self._erpnext, boms, self._config.warehouse
+            )
+            settled = make_work_orders(
+                self._connection,
+                self._erpnext,
+                plan,
+                found,
+                boms,
+                company=orders.company,
+                warehouse=self._config.warehouse,
+                now=now,
+                dry_run=dry,
+            )
+        except ErpNextError as error:
+            _log.warning("Work Orders wait for a later pass: %s", error)
+            self._work_orders_unsettled = True
+            return
+        self._work_orders_unsettled = not settled
+        for code, units in plan.unassigned.items():
+            _log.info(
+                "%s: no Shopify order line can take %s units of demand;"
+                " no Work Order is made for them",
+                code,
+                units,
+            )
 
     def _rebuild_parts_lists(self, bound: Collection[str], now: datetime) -> None:
         """Read the parts list of each bound Item marked build-to-order."""
