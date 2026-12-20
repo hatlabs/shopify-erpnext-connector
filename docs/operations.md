@@ -96,6 +96,20 @@ Problem emails go to `email.recipient` through ERPNext, as described in [Install
 - While ERPNext is unreachable, emails wait for a later pass.
 - With `email.enabled = false` nothing is sent and every email stays unsent.
 
+## Build-to-order items
+
+An Item marked `build_to_order` (see [Custom fields](install.md#custom-fields)) sells its finished stock plus what its parts allow. Its parts are the stock rows of its active default BOM's explosion table, the parts a Work Order with multi-level BOM reserves, each per unit of the BOM's quantity. Every full pass re-reads them. The parts form one pool shared by every build-to-order Item and by the parts bound to variants of their own:
+
+- A part's **pool** is its stock less its own Sales Orders' reservations, Work Orders' reservations and its unmirrored Shopify orders. It is not floored at 0.
+- An Item's **own term** is its stock less its open demand and its reservations for production, plus its planned output, less its unmirrored orders. Open demand is what its open Sales Orders still need. For a Shopify order the connector booked, that is Shopify's current quantity, up to the Sales Order's, less what ERPNext has delivered: units an edit removed or a refund returned do not count while the Sales Order still reserves them, and a unit Shopify has shipped before its Delivery Note is booked still does. Any other order counts its undelivered quantity.
+- An Item whose own term is negative, which is demand with no Work Order yet, takes those units' parts from the pool before anything else is counted.
+- The **buildable** count is how many units the scarcest part's pool allows, never less than minus the Item's planned output, so a Work Order short of parts cuts only its own Item's planned output. The Item sells its own term, when positive, plus the buildable count.
+- A part bound to a variant sells what is left of its pool.
+
+Booking an order's Sales Order, submitting its Work Order and booking its Manufacture entry each leave these quantities unchanged. A Bin change of any Item in the pool recomputes all of them in the next pass. A Shopify order lowers only its own variant until its Sales Order is booked or a pass reads the open orders while computing another Item; the pass after that recomputes the rest.
+
+For a build-to-order Item, `record` shows `demand`, `own_term`, `limiting_part` (the part that allows the fewest units), `limiting_part_pool` and `buildable` beside the Bin quantities; for a part bound to a variant, its `pool` after build-to-order demand took its share.
+
 ## Operator CLI
 
 The CLI reads and changes a connector through its API. [Installation](install.md#the-operator-cli) sets it up.

@@ -60,9 +60,9 @@ Built means the code does what the requirement says; partly built says what is m
 | R8, R9 | Not built (phase C). |
 | R10 | Not built (later). |
 | R11 | Partly built. Variants of active or unlisted products with inventory tracking are bound by SKU; unbound, ambiguous and changed SKUs are reported. A sold-online Item without a variant is not reported, since the sold-online flag comes with phase C (R8). |
-| R12 | Partly built: sellable is `actual − reserved − reserved_for_production` less Shopify orders that ERPNext has not mirrored yet, floored at 0. Buildable stock from BOM components is phase D. |
-| R13 | Partly built: Bins are polled every pass (5 s by default) and every value is recomputed on an hourly full pass, rather than on an event trigger (later). The inventory policy is never changed. |
-| R14 | Partly built: an oversell is emailed per variant, not per order (later). A variant whose inventory policy keeps selling at zero is not flagged, since it takes backorders by design. |
+| R12 | Built. Sellable is `actual − reserved − reserved_for_production` less Shopify orders that ERPNext has not mirrored yet, floored at 0. An Item marked `build_to_order` adds what the stock parts of its active default BOM's explosion table allow, against one pool shared with the other build-to-order Items and with parts sold on their own; its own term counts its open demand in place of `reserved` and adds its planned output. See [Build-to-order items](operations.md#build-to-order-items). |
+| R13 | Partly built: Bins are polled every pass (5 s by default) and every value is recomputed on an hourly full pass, rather than on an event trigger (later). A Bin change of a build-to-order Item or of one of the parts in their pool recomputes all of them, and so does a change in their unmirrored Shopify units once a pass reads the open orders. Parts lists are re-read on the full pass, so a BOM change shows within the hour. The inventory policy is never changed. |
+| R14 | Partly built: an oversell is emailed per variant, not per order (later). A variant whose inventory policy keeps selling at zero is not flagged, since it takes backorders by design. A build-to-order Item's oversell counts the demand that finished stock, the planned output its parts back and the parts left cannot cover; a part's own listing counts only its own orders. |
 | R15 | Not built (later). |
 | R16 | Not built (phase D). |
 | R17 | Built. A Delivery Note short of stock is retried and emailed only once it has lasted the configured delay. When a fulfillment is cancelled in Shopify, the connector cancels the Delivery Note it made for it, so a replacement fulfillment gets its own; a Delivery Note made by hand is left. |
@@ -114,7 +114,7 @@ Built means the code does what the requirement says; partly built says what is m
 - R11. A Shopify variant is bound to the ERPNext Item whose item code equals the variant's SKU. A variant or sold-online Item without a counterpart, or a SKU matching more than one record, is reported (R19); nothing is left silently unbound. A SKU change on an already-bound variant is reported rather than silently rebinding the variant to another Item.
 
 **Availability**
-- R12. Each variant's sellable quantity in Shopify is computed from ERPNext: finished stock not reserved for other orders, plus, for an item with an active default BOM, the number of units buildable from component stock across all BOM levels, counting components already committed to open orders and submitted Work Orders as unavailable. Variants that share components are each computed against the whole shared pool; a sale of one reduces its siblings at the next recompute (R13), and orders landing before that are R14 oversells.
+- R12. Each variant's sellable quantity in Shopify is computed from ERPNext: finished stock not reserved for other orders, plus, for an item marked build-to-order, the number of units buildable from component stock across the levels a multi-level Work Order breaks down, which stop at sub-assemblies marked not to be exploded, counting components already committed to open orders and submitted Work Orders as unavailable. Variants that share components are each computed against the whole shared pool, and a component sold on its own shows what build-to-order demand leaves of it; a sale of one reduces the others at the next recompute (R13), and orders landing before that are R14 oversells.
 - R13. Sellable quantities are recomputed and pushed after every event that changes them (for example order, edit, refund, cancellation, Work Order, stock entry, receipt, Delivery Note), rather than waiting for a schedule; the periodic reconciliation (R39) is a backstop, not the main path. Whether Shopify keeps selling a variant at zero (its inventory policy, i.e. backorder) is set by hand and is outside the connector, which never changes it.
 - R14. An order that arrives when its items can no longer be supplied (the window between a sale and the recompute reaching Shopify) is accepted and flagged by email (R19). Telling the customer about a delay stays with the operator; the email prompts it.
 - R15. Later phase: confirmed incoming stock (open purchase orders with an expected date) counts toward availability, and the customer is told before ordering that the item is backordered and when it is expected.
@@ -203,13 +203,18 @@ Resolved in the order-booking plan ([issue 43](https://github.com/hatlabs/shopif
 - Cancellation of fulfilled orders (R24): Shopify allows it. The connector closes the Sales Order once every fulfillment has its Delivery Note, leaving delivered lines delivered; with refund booking on, its refunds are booked as credit notes (R2), otherwise they are left to the operator, without email.
 - Refunds without item lines (R2): returned shipping and amount-only refunds become rows of configured non-stock service items on the credit note (`shipping_item`, `adjustment_item`). Duties are not supported: an order carrying one is not booked.
 
+### Resolved for buildable stock
+
+Resolved in the phase D plan ([issue 102](https://github.com/hatlabs/shopify-erpnext-connector/issues/102)) and its observations (`docs/erpnext-semantics.md`).
+
+- Components committed to open orders and Work Orders (R12): ERPNext's Bins already express them, as a part's `reserved_qty` and `reserved_qty_for_production`, so the connector reads them and does not compute them. Its pool of parts also subtracts parts' unmirrored Shopify orders, and the parts of build-to-order demand that has no Work Order yet.
+- Netting an order's reservation against its Work Order's (R12, R16): a build-to-order Item's own term counts its open demand in place of its `reserved_qty` and adds its `planned_qty`. A Work Order's submit raises the Item's planned quantity by what its part reservations take from the pool, and its Manufacture entry turns both into finished stock, so neither changes the sellable quantity.
+
 ### Still open
 
 Questions owned by a later phase, resolved in that phase's plan.
 
 - Phase C: how the item's VAT rate is read from ERPNext, and how Shopify's tax-inclusive pricing interacts with destination-country VAT under OSS (R8).
-- Phase D: whether ERPNext's reserved and projected quantities already express components committed to open orders and Work Orders, or the connector computes it (R12).
-- Phase D: how the finished-item reservation of an order and the component reservation of its Work Order are netted, so that one unit is not subtracted twice (R12, R16).
 - Phase E: confirm on the development store that a notification template can build the documents link from `order_status_url`'s key and that the connector can verify it, before the page is designed (R6, R28–R34).
 - Phase E: how the documents-link key is versioned so issued links keep working across rotation (R35).
 - Phase E: invoice and credit-note print format: language, OSS VAT presentation, invoice numbering at the switch from Order Printer Pro (R5).
