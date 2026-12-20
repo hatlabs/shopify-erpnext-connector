@@ -22,6 +22,7 @@ from shopify_erpnext_connector import service
 from shopify_erpnext_connector import shopify as shopify_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
 from shopify_erpnext_connector.config import DEFAULT_API_PORT, Config, load_config
+from shopify_erpnext_connector.custom_fields import BUILD_TO_ORDER_FIELD
 from shopify_erpnext_connector.erpnext import ErpNextClient
 from shopify_erpnext_connector.order_checks import CONNECTOR_KEY_FIELD
 from shopify_erpnext_connector.service import install_stop_handlers, serve
@@ -481,7 +482,7 @@ def inventory_setup(
     return shopify, FakeErpNext(make_orders_config()), runs
 
 
-def test_without_orders_section_only_the_warehouse_is_checked(
+def test_without_orders_section_only_the_warehouse_and_item_are_checked(
     inventory_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
 ) -> None:
     shopify, erpnext, runs = inventory_setup
@@ -491,8 +492,75 @@ def test_without_orders_section_only_the_warehouse_is_checked(
     assert len(runs) == 1
     assert erpnext.requests
     assert {request.url.path for request in erpnext.requests} == {
-        "/api/resource/Warehouse"
+        "/api/resource/Warehouse",
+        "/api/resource/Item",
     }
+
+
+@pytest.mark.parametrize("orders", [False, True], ids=["inventory", "orders"])
+def test_missing_build_to_order_field_refuses_naming_create_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api_port: int,
+    orders: bool,
+) -> None:
+    config_path = write_config(
+        tmp_path, monkeypatch, tmp_path / "connector.sqlite3", api_port, orders=orders
+    )
+    runs: list[Worker] = []
+    monkeypatch.setattr(Worker, "run", lambda self, stop: runs.append(self))
+    erpnext = FakeErpNext(
+        load_config(config_path, tmp_path).orders or make_orders_config()
+    )
+    erpnext.fields["Item"].remove(BUILD_TO_ORDER_FIELD)
+
+    assert serve_orders(FakeShopify(), erpnext) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert err.splitlines()[-1].startswith("configuration error: ")
+    assert f"field {BUILD_TO_ORDER_FIELD} on Item" in err
+    assert "create-fields" in err
+    assert runs == []
+
+
+def test_unreadable_item_refuses_naming_the_doctype(
+    inventory_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = inventory_setup
+    erpnext.unreadable.add("Item")
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert "configuration error: the connector's ERPNext user cannot read Item" in err
+    assert runs == []
+
+
+def test_erpnext_outage_at_the_field_check_exits_unavailable(
+    inventory_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = inventory_setup
+
+    def item_missing(request: httpx.Request) -> httpx.Response:
+        # 404 is not retried, so the test does not wait out the retry backoff.
+        if request.url.path == "/api/resource/Item":
+            return httpx.Response(404)
+        return erpnext(request)
+
+    result = serve(
+        threading.Event(),
+        shopify_transport=httpx.MockTransport(shopify),
+        erpnext_transport=httpx.MockTransport(item_missing),
+    )
+
+    assert result == os.EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "cannot check the inventory fields" in err
+    assert "404" in err
+    assert runs == []
 
 
 def missing_warehouse(erpnext: FakeErpNext) -> None:
@@ -595,6 +663,22 @@ def test_missing_custom_field_refuses_naming_doctype_and_field(
     assert runs == []
 
 
+def test_missing_work_order_key_refuses_naming_create_fields(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    erpnext.fields["Work Order"].remove(CONNECTOR_KEY_FIELD)
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert err.splitlines()[-1].startswith("configuration error: ")
+    assert f"field {CONNECTOR_KEY_FIELD} on Work Order" in err
+    assert "create-fields" in err
+    assert runs == []
+
+
 @pytest.mark.parametrize("account", ["VAT DE - EX", "Shipping Income - EX"])
 def test_missing_account_refuses_naming_it(
     orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
@@ -686,8 +770,8 @@ def test_upstream_failure_at_the_order_setup_check_exits_unavailable(
 ) -> None:
     shopify, erpnext, runs = orders_setup
 
-    def missing_but_the_warehouse(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/resource/Warehouse":
+    def missing_but_the_inventory_checks(request: httpx.Request) -> httpx.Response:
+        if request.url.path in {"/api/resource/Warehouse", "/api/resource/Item"}:
             return erpnext(request)
         # Not retried, so the test does not wait out the retry backoff.
         return httpx.Response(404)
@@ -695,7 +779,7 @@ def test_upstream_failure_at_the_order_setup_check_exits_unavailable(
     result = serve(
         threading.Event(),
         shopify_transport=httpx.MockTransport(shopify),
-        erpnext_transport=httpx.MockTransport(missing_but_the_warehouse),
+        erpnext_transport=httpx.MockTransport(missing_but_the_inventory_checks),
     )
 
     assert result == os.EX_UNAVAILABLE

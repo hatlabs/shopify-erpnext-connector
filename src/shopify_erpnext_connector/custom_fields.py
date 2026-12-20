@@ -7,9 +7,10 @@ is, so creating is safe to repeat.
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from http import HTTPStatus
 
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
@@ -26,6 +27,12 @@ CUSTOM_FIELD_DOCTYPE = "Custom Field"
 # The permission level every role with access to a doctype can write.
 BASE_PERMLEVEL = 0
 
+# The Item check an operator ticks on items built per order.
+BUILD_TO_ORDER_FIELD = "build_to_order"
+
+# How Frappe refuses a list naming a field that is missing or unreadable.
+_REFUSED_FIELD_STATUSES = (HTTPStatus.FORBIDDEN, HTTPStatus.EXPECTATION_FAILED)
+
 
 @dataclass(frozen=True)
 class FieldDefinition:
@@ -36,6 +43,7 @@ class FieldDefinition:
     unique: bool = False
     no_copy: bool = False
     read_only: bool = True
+    default: str | None = None
 
 
 # The `shopify_*` names and types are those ecommerce-integrations creates, so
@@ -48,11 +56,14 @@ FIELD_DEFINITIONS: Mapping[str, FieldDefinition] = {
     "shopify_order_number": FieldDefinition("Shopify Order Number", "Small Text"),
     "shopify_fulfillment_id": FieldDefinition("Shopify Fulfillment Id", "Small Text"),
     "shopify_customer_id": FieldDefinition("Shopify Customer Id", "Data"),
+    BUILD_TO_ORDER_FIELD: FieldDefinition(
+        "Build to order", "Check", read_only=False, default="0"
+    ),
 }
 
 # The connector's own key field, and the ecommerce-integrations fields it also
 # fills so the unmirrored-order match and operators' habits keep working.
-CUSTOM_FIELDS: Mapping[str, tuple[str, ...]] = {
+ORDER_FIELDS: Mapping[str, tuple[str, ...]] = {
     "Sales Order": (CONNECTOR_KEY_FIELD, "shopify_order_id", "shopify_order_number"),
     "Sales Invoice": (
         CONNECTOR_KEY_FIELD,
@@ -68,7 +79,15 @@ CUSTOM_FIELDS: Mapping[str, tuple[str, ...]] = {
     "Payment Entry": (CONNECTOR_KEY_FIELD,),
     "Customer": (CONNECTOR_KEY_FIELD, "shopify_customer_id"),
     "Address": (CONNECTOR_KEY_FIELD,),
+    "Work Order": (CONNECTOR_KEY_FIELD,),
 }
+
+# The fields inventory sync reads, with or without order booking.
+INVENTORY_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "Item": (BUILD_TO_ORDER_FIELD,),
+}
+
+CUSTOM_FIELDS: Mapping[str, tuple[str, ...]] = {**ORDER_FIELDS, **INVENTORY_FIELDS}
 
 # The properties an existing field is compared on, besides its name.
 _COMPARED = ("fieldtype", "unique", "no_copy", "read_only", "permlevel")
@@ -167,12 +186,15 @@ def _differences(row: Document, expected: Mapping[str, object]) -> tuple[str, ..
 
 
 def _create(erpnext: ErpNextClient, doctype: str, field: str) -> FieldOutcome:
+    definition = FIELD_DEFINITIONS[field]
     body: Document = {
         "dt": doctype,
         "fieldname": field,
-        "label": FIELD_DEFINITIONS[field].label,
+        "label": definition.label,
         **_properties(field),
     }
+    if definition.default is not None:
+        body["default"] = definition.default
     try:
         erpnext.insert(CUSTOM_FIELD_DOCTYPE, body)
     except ErpNextError as error:
@@ -211,6 +233,62 @@ def _read_column(erpnext: ErpNextClient, doctype: str, field: str) -> None:
     commits a Custom Field's row before it alters the table, so the row alone
     does not show the column is there."""
     erpnext.get_list(doctype, fields=[field], limit=1)
+
+
+def field_problems(
+    erpnext: ErpNextClient, doctype: str, fields: Sequence[str]
+) -> tuple[list[str], set[str]]:
+    """Why the connector cannot read `doctype` or some of its `fields`, and
+    which of them it cannot read: all of them if not the doctype.
+
+    ERPNext errors other than a refused read propagate.
+    """
+    missing = _unreadable_fields(erpnext, doctype, fields)
+    if missing is None:
+        return [f"the connector's ERPNext user cannot read {doctype}"], set(fields)
+    problems = [
+        f"ERPNext has no field {field} on {doctype} that the connector can read;"
+        " create-fields creates it"
+        for field in fields
+        if field in missing
+    ]
+    return problems, missing
+
+
+def _unreadable_fields(
+    erpnext: ErpNextClient, doctype: str, fields: Sequence[str]
+) -> set[str] | None:
+    """The fields the connector cannot read, or None if it cannot read the
+    doctype at all."""
+    # Frappe v16 refuses a list naming a field the user cannot read, including
+    # one the doctype lacks, with 403, as it refuses an unreadable doctype
+    # (read from code); other versions may answer 417, or drop the field from
+    # the rows. One list asks for all fields; only a refusal is narrowed down
+    # field by field.
+    missing = _missing_fields(erpnext, doctype, ["name", *fields])
+    if missing is not None:
+        return missing
+    if _missing_fields(erpnext, doctype, ["name"]) is None:
+        return None
+    return {
+        field for field in fields if _missing_fields(erpnext, doctype, [field]) != set()
+    }
+
+
+def _missing_fields(
+    erpnext: ErpNextClient, doctype: str, fields: Sequence[str]
+) -> set[str] | None:
+    """The fields a returned row lacks, or None if the list is refused.
+
+    A doctype without rows lacks nothing: there is no row to tell by.
+    """
+    try:
+        rows = erpnext.get_list(doctype, fields=fields, limit=1)
+    except ErpNextHTTPError as error:
+        if error.status in _REFUSED_FIELD_STATUSES:
+            return None
+        raise
+    return {field for field in fields if rows and field not in rows[0]}
 
 
 def _reasons(error: ErpNextError) -> tuple[str, ...]:

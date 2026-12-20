@@ -6,7 +6,7 @@ import pytest
 from helpers import ERPNEXT_URL, FakeErpNext, make_config, make_orders_config
 
 from shopify_erpnext_connector.config import OrdersConfig
-from shopify_erpnext_connector.custom_fields import CUSTOM_FIELDS
+from shopify_erpnext_connector.custom_fields import BUILD_TO_ORDER_FIELD, ORDER_FIELDS
 from shopify_erpnext_connector.erpnext import (
     ErpNextClient,
     ErpNextHTTPError,
@@ -23,7 +23,7 @@ ORDERS = make_orders_config()
 # Company, Cost Center, Customer Group, Customer, Account and Item.
 MASTER_DOCTYPES = 6
 # One metadata read per doctype carrying connector_key.
-KEYED_DOCTYPES = 6
+KEYED_DOCTYPES = 7
 
 
 def client_of(erpnext: FakeErpNext) -> ErpNextClient:
@@ -56,17 +56,16 @@ def test_complete_setup_passes_without_probing_fields_one_by_one() -> None:
 
     check(erpnext)
 
-    assert (
-        len(erpnext.requests) == len(CUSTOM_FIELDS) + KEYED_DOCTYPES + MASTER_DOCTYPES
-    )
+    assert len(erpnext.requests) == len(ORDER_FIELDS) + KEYED_DOCTYPES + MASTER_DOCTYPES
 
 
 def test_custom_fields_cover_every_document_the_connector_writes() -> None:
     assert {
         doctype
-        for doctype, fields in CUSTOM_FIELDS.items()
+        for doctype, fields in ORDER_FIELDS.items()
         if CONNECTOR_KEY_FIELD in fields
     } == {
+        "Work Order",
         "Sales Order",
         "Sales Invoice",
         "Payment Entry",
@@ -74,11 +73,11 @@ def test_custom_fields_cover_every_document_the_connector_writes() -> None:
         "Customer",
         "Address",
     }
-    assert "shopify_fulfillment_id" in CUSTOM_FIELDS["Delivery Note"]
-    assert "shopify_customer_id" in CUSTOM_FIELDS["Customer"]
+    assert "shopify_fulfillment_id" in ORDER_FIELDS["Delivery Note"]
+    assert "shopify_customer_id" in ORDER_FIELDS["Customer"]
     for doctype in ["Sales Order", "Sales Invoice", "Delivery Note"]:
         assert {"shopify_order_id", "shopify_order_number"} <= set(
-            CUSTOM_FIELDS[doctype]
+            ORDER_FIELDS[doctype]
         )
 
 
@@ -87,6 +86,7 @@ def test_custom_fields_cover_every_document_the_connector_writes() -> None:
     [
         ("Sales Order", CONNECTOR_KEY_FIELD),
         ("Address", CONNECTOR_KEY_FIELD),
+        ("Work Order", CONNECTOR_KEY_FIELD),
         ("Delivery Note", "shopify_fulfillment_id"),
         ("Customer", "shopify_customer_id"),
     ],
@@ -100,7 +100,15 @@ def test_missing_custom_field_is_named_with_its_doctype(
     message = refusal(erpnext)
 
     assert f"field {field} on {doctype}" in message
+    assert "create-fields" in message
     assert message.count("field ") == 1
+
+
+def test_build_to_order_is_left_to_the_inventory_checks() -> None:
+    erpnext = FakeErpNext(ORDERS)
+    erpnext.fields["Item"].remove(BUILD_TO_ORDER_FIELD)
+
+    check(erpnext)
 
 
 def test_every_missing_field_is_named() -> None:
