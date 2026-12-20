@@ -1,0 +1,557 @@
+"""Work Orders for the open Shopify order lines of build-to-order items.
+
+An item's shortfall is its open demand and production reservations beyond
+its finished stock and planned output. Planned output counts every open
+Work Order of the item, hand-made ones and those left on closed orders
+included, so they serve the next order instead of being duplicated. The
+shortfall goes to the lines of Shopify orders, newest Sales Order first, so
+finished stock covers the oldest orders. A line takes at most its need: its
+share of its order's demand less the remaining output of its own open Work
+Orders, and of hand-made ones that name its Sales Order but no line,
+allocated in line order. It also takes at most what ERPNext's per-order cap
+leaves: the order's quantity of the item less its submitted Work Orders,
+Closed ones at what they produced, assuming an overproduction allowance of
+0, since the connector cannot read Manufacturing Settings. Shortfall no line
+can take, from hand-made orders or lines at the cap, is not built.
+
+A line's Work Orders are keyed by the line and the count of its connector
+Work Orders that are submitted or cancelled, so a draft left by a failed
+submit carries the key the next attempt uses. A draft is submitted when its
+quantity fits what the line is assigned, and deleted otherwise; deleting a
+draft is not cancelling, which the connector never does. ERPNext refusing a
+line is a problem of its Sales Order, and the other lines go on; an outage
+ends the attempt, left to the next.
+"""
+
+import logging
+import sqlite3
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from http import HTTPStatus
+
+from shopify_erpnext_connector.availability import (
+    ZERO_BIN,
+    BinQuantities,
+    fetch_bins,
+    quantity,
+)
+from shopify_erpnext_connector.demand import OpenLine, fetch_open_lines
+from shopify_erpnext_connector.erpnext import (
+    CONNECTOR_KEY_FIELD,
+    Document,
+    ErpNextClient,
+    ErpNextDuplicateKeyError,
+    ErpNextError,
+    ErpNextHTTPError,
+    ErpNextKeyCancelledError,
+    ErpNextKeyNotStoredError,
+    HeldDraft,
+)
+from shopify_erpnext_connector.intake import append_record, order_record
+from shopify_erpnext_connector.numeric import is_number
+from shopify_erpnext_connector.problems import (
+    Problem,
+    ProblemKind,
+    record_check,
+    record_found,
+)
+from shopify_erpnext_connector.reconcile import check_deadline
+from shopify_erpnext_connector.store import transaction
+
+WORK_ORDER = "Work Order"
+# Sales Order names per Work Order request, keeping the `in` filter's URL short.
+WORK_ORDER_CHUNK_SIZE = 100
+# Statuses of a submitted Work Order that plans and reserves nothing more.
+FINISHED_STATUSES = ("Stopped", "Completed", "Closed")
+_CLOSED = "Closed"
+_DRAFT = 0
+_SUBMITTED = 1
+_CANCELLED = 2
+
+# Why a candidate line gets no Work Order.
+REMOVED_OR_REFUNDED = "removed or refunded units"
+COVERED_BY_WORK_ORDER = "covered by an open Work Order"
+COVERED_BY_STOCK = "covered by stock"
+AT_CAP = "at ERPNext's cap"
+
+# The order record entries of a Work Order made, and of one a dry run would make.
+CREATED_RECORD_ACTION = "work order created"
+WOULD_CREATE_RECORD_ACTION = "would create work order"
+
+_FIELDS = (
+    "name",
+    "docstatus",
+    "status",
+    "production_item",
+    "qty",
+    "produced_qty",
+    "sales_order",
+    "sales_order_item",
+    "bom_no",
+    CONNECTOR_KEY_FIELD,
+)
+# Errors of a keyed write that leave nothing to retry by itself.
+_KEY_ERRORS = (
+    ErpNextKeyNotStoredError,
+    ErpNextKeyCancelledError,
+    ErpNextDuplicateKeyError,
+)
+
+_log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WorkOrder:
+    name: str
+    docstatus: int
+    status: str
+    item_code: str
+    qty: Decimal
+    produced: Decimal
+    sales_order: str | None
+    line: str | None
+    bom: str | None
+    key: str | None
+
+    @property
+    def open(self) -> bool:
+        return self.docstatus == _SUBMITTED and self.status not in FINISHED_STATUSES
+
+    @property
+    def remaining(self) -> Decimal:
+        return max(Decimal(0), self.qty - self.produced)
+
+    @property
+    def counted(self) -> Decimal:
+        """What it counts towards ERPNext's per-order cap once submitted."""
+        if self.status == _CLOSED:
+            return self.produced
+        return max(self.qty, self.produced)
+
+
+@dataclass(frozen=True)
+class LinePlan:
+    """A candidate line, the quantity planned for it, and why none if 0."""
+
+    line: OpenLine
+    quantity: Decimal
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class Plan:
+    lines: tuple[LinePlan, ...]
+    # Each item's shortfall no line can take.
+    unassigned: Mapping[str, Decimal]
+
+
+def plan_work_orders(
+    boms: Mapping[str, str],
+    lines: Sequence[OpenLine],
+    work_orders: Sequence[WorkOrder],
+    bins: Mapping[str, BinQuantities],
+) -> Plan:
+    """The Work Orders the open `lines` of the items in `boms` need.
+
+    The candidates are the undelivered lines of Shopify orders, newest Sales
+    Order first.
+    """
+    planned: list[LinePlan] = []
+    unassigned: dict[str, Decimal] = {}
+    for code in sorted(boms):
+        item_lines = [line for line in lines if line.item_code == code]
+        item_orders = [w for w in work_orders if w.item_code == code]
+        bin = bins.get(code, ZERO_BIN)
+        left = max(
+            Decimal(0),
+            sum((line.demand for line in item_lines), Decimal(0))
+            + quantity(bin.reserved_for_production)
+            - quantity(bin.actual)
+            - quantity(bin.planned),
+        )
+        shopify = [line for line in item_lines if line.shopify_order_id is not None]
+        caps = _caps(shopify, item_orders)
+        covered = _covered(shopify, item_orders)
+        for line in _newest_first(shopify):
+            if line.undelivered <= 0:
+                continue
+            need = max(Decimal(0), line.demand - covered[line.line])
+            made = min(left, need, caps[line.sales_order])
+            left -= made
+            caps[line.sales_order] -= made
+            planned.append(LinePlan(line, made, _reason(line, need, left, made)))
+        if left > 0:
+            unassigned[code] = left
+    return Plan(tuple(planned), unassigned)
+
+
+def _caps(
+    lines: Sequence[OpenLine], work_orders: Sequence[WorkOrder]
+) -> dict[str, Decimal]:
+    """What ERPNext's per-order cap leaves of each order's quantity."""
+    caps: defaultdict[str, Decimal] = defaultdict(Decimal)
+    for line in lines:
+        caps[line.sales_order] += line.qty
+    for w in work_orders:
+        if w.docstatus == _SUBMITTED and w.sales_order in caps:
+            caps[w.sales_order] -= w.counted
+    return {order: max(Decimal(0), cap) for order, cap in caps.items()}
+
+
+def _covered(
+    lines: Sequence[OpenLine], work_orders: Sequence[WorkOrder]
+) -> dict[str, Decimal]:
+    """The remaining output of open Work Orders meant for each line: those
+    naming it, then those naming only its order, in line order."""
+    covered = {
+        line.line: sum(
+            (w.remaining for w in work_orders if w.open and w.line == line.line),
+            Decimal(0),
+        )
+        for line in lines
+    }
+    unnamed: defaultdict[str, Decimal] = defaultdict(Decimal)
+    for w in work_orders:
+        if w.open and not w.line and w.sales_order is not None:
+            unnamed[w.sales_order] += w.remaining
+    for line in sorted(lines, key=lambda line: line.position):
+        take = min(
+            unnamed[line.sales_order], max(Decimal(0), line.demand - covered[line.line])
+        )
+        covered[line.line] += take
+        unnamed[line.sales_order] -= take
+    return covered
+
+
+def _newest_first(lines: Sequence[OpenLine]) -> list[OpenLine]:
+    in_order = sorted(lines, key=lambda line: line.position)
+    # A stable sort keeps line order within an order.
+    return sorted(
+        in_order, key=lambda line: (line.created, line.sales_order), reverse=True
+    )
+
+
+def _reason(line: OpenLine, need: Decimal, left: Decimal, made: Decimal) -> str | None:
+    if made > 0:
+        return None
+    if line.demand <= 0:
+        return REMOVED_OR_REFUNDED
+    if need <= 0:
+        return COVERED_BY_WORK_ORDER
+    if left <= 0:
+        return COVERED_BY_STOCK
+    return AT_CAP
+
+
+def fetch_work_orders(
+    erpnext: ErpNextClient,
+    sales_orders: Sequence[str],
+    item_codes: Sequence[str],
+    deadline: float | None = None,
+) -> list[WorkOrder]:
+    """The Work Orders of the items naming the Sales Orders, drafts and
+    cancelled ones included. Starts no read after `deadline`."""
+    names = sorted(set(sales_orders))
+    found: list[WorkOrder] = []
+    for start in range(0, len(names), WORK_ORDER_CHUNK_SIZE):
+        check_deadline(deadline)
+        rows = erpnext.get_list(
+            WORK_ORDER,
+            fields=_FIELDS,
+            filters=[
+                ("sales_order", "in", names[start : start + WORK_ORDER_CHUNK_SIZE]),
+                ("production_item", "in", sorted(set(item_codes))),
+            ],
+        )
+        found += [_parse(row) for row in rows]
+    return found
+
+
+def open_work_orders(erpnext: ErpNextClient, sales_order: str) -> list[str]:
+    """The names of the Sales Order's open Work Orders."""
+    rows = erpnext.get_list(
+        WORK_ORDER,
+        fields=_FIELDS,
+        filters=[("sales_order", "=", sales_order), ("docstatus", "=", _SUBMITTED)],
+    )
+    return sorted(w.name for w in map(_parse, rows) if w.open)
+
+
+def _parse(row: Mapping[str, object]) -> WorkOrder:
+    texts = [row.get(f) for f in ("name", "status", "production_item")]
+    optional = [
+        row.get(f)
+        for f in ("sales_order", "sales_order_item", "bom_no", CONNECTOR_KEY_FIELD)
+    ]
+    qty, produced, docstatus = (
+        row.get("qty"),
+        row.get("produced_qty"),
+        row.get("docstatus"),
+    )
+    if (
+        not all(isinstance(t, str) for t in texts)
+        or not all(o is None or isinstance(o, str) for o in optional)
+        or not is_number(qty)
+        or not is_number(produced)
+        or docstatus not in (_DRAFT, _SUBMITTED, _CANCELLED)
+    ):
+        raise ErpNextError("Work Order list: unexpected row")
+    name, status, item_code = (str(t) for t in texts)
+    sales_order, line, bom, key = (str(o) if o else None for o in optional)
+    return WorkOrder(
+        name=name,
+        docstatus=int(str(docstatus)),
+        status=status,
+        item_code=item_code,
+        qty=quantity(qty),
+        produced=quantity(produced),
+        sales_order=sales_order,
+        line=line,
+        bom=bom,
+        key=key,
+    )
+
+
+def plan_from_erpnext(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    boms: Mapping[str, str],
+    warehouse: str,
+    deadline: float | None = None,
+) -> tuple[Plan, list[WorkOrder]]:
+    """The plan for the items in `boms` against ERPNext as it stands, and
+    the Work Orders it was made from.
+
+    Lines and Work Orders are read before Bins: a Work Order submitted in
+    between then counts as planned output without covering its line, which
+    plans too little for one pass rather than too much.
+    """
+    codes = sorted(boms)
+    if not codes:
+        return Plan((), {}), []
+    lines = fetch_open_lines(connection, erpnext, codes, warehouse, deadline)
+    orders = [line.sales_order for line in lines if line.shopify_order_id is not None]
+    work_orders = fetch_work_orders(erpnext, orders, codes, deadline) if orders else []
+    check_deadline(deadline)
+    bins = fetch_bins(erpnext, codes, warehouse)
+    return plan_work_orders(boms, lines, work_orders, bins), work_orders
+
+
+def make_work_orders(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    plan: Plan,
+    work_orders: Sequence[WorkOrder],
+    boms: Mapping[str, str],
+    *,
+    company: str,
+    warehouse: str,
+    now: datetime,
+    dry_run: bool,
+) -> bool:
+    """Carry out `plan`; False if an outage or a write of unknown outcome
+    ended it, leaving the rest to a later attempt.
+
+    In a dry run nothing is written to ERPNext and the order record gets a
+    `WOULD_CREATE_RECORD_ACTION` entry, unless its last one for the line
+    names the same quantity.
+    """
+    maker = _Maker(connection, erpnext, work_orders, boms, company, warehouse, now)
+    for planned in plan.lines:
+        if dry_run:
+            if planned.quantity > 0:
+                maker.would_make(planned)
+            continue
+        try:
+            maker.settle(planned)
+        except ErpNextError as error:
+            if isinstance(error, _KEY_ERRORS) or _refused(error):
+                maker.refused(planned.line, error)
+                continue
+            _log.warning("Work Orders end for this pass: %s", error)
+            record_found(connection, list(maker.problems.values()), now)
+            return False
+    if not dry_run:
+        record_check(
+            connection,
+            ProblemKind.WORK_ORDER_FAILED,
+            list(maker.problems.values()),
+            now,
+        )
+    return True
+
+
+def _refused(error: ErpNextError) -> bool:
+    return (
+        isinstance(error, ErpNextHTTPError)
+        and error.status < HTTPStatus.INTERNAL_SERVER_ERROR
+    )
+
+
+class _Maker:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        erpnext: ErpNextClient,
+        work_orders: Sequence[WorkOrder],
+        boms: Mapping[str, str],
+        company: str,
+        warehouse: str,
+        now: datetime,
+    ) -> None:
+        self._connection = connection
+        self._erpnext = erpnext
+        self._work_orders = work_orders
+        self._boms = boms
+        self._company = company
+        self._warehouse = warehouse
+        self._now = now
+        self.problems: dict[str, Problem] = {}
+
+    def settle(self, planned: LinePlan) -> None:
+        """Submit or delete the line's drafts, then make what is still due."""
+        line = planned.line
+        bom = self._boms[line.item_code]
+        mine = [
+            w for w in self._work_orders if w.line == line.line and w.key is not None
+        ]
+        count = sum(w.docstatus in (_SUBMITTED, _CANCELLED) for w in mine)
+        due = planned.quantity
+        for draft in (w for w in mine if w.docstatus == _DRAFT):
+            assert draft.key is not None
+            if 0 < draft.qty <= due and draft.bom == bom:
+                if self._submit(line, draft.key, draft.qty):
+                    due -= draft.qty
+                    count += 1
+            else:
+                self._erpnext.delete(WORK_ORDER, draft.name)
+                _log.info(
+                    "Work Order draft %s deleted: line %s needs %s",
+                    draft.name,
+                    line.line,
+                    due,
+                )
+        if due > 0:
+            self._submit(line, _key(line.line, count), due)
+
+    def _submit(self, line: OpenLine, key: str, qty: Decimal) -> bool:
+        """Insert and submit the line's Work Order for `qty` under `key`;
+        False if ERPNext changed what it would make."""
+        bom = self._boms[line.item_code]
+
+        def matches(doc: Document) -> bool:
+            made = doc.get("qty")
+            return (
+                is_number(made) and quantity(made) == qty and doc.get("bom_no") == bom
+            )
+
+        outcome = self._erpnext.insert_and_submit(
+            WORK_ORDER, key, self._body(line, qty), matches
+        )
+        if isinstance(outcome, HeldDraft):
+            _log.warning(
+                "Work Order draft for line %s held: ERPNext changed it", line.line
+            )
+            return False
+        doc = outcome.document
+        made = doc.get("qty")
+        self._record(
+            line,
+            CREATED_RECORD_ACTION,
+            {
+                "work order": doc.get("name"),
+                **_detail(line, quantity(made) if is_number(made) else qty),
+            },
+        )
+        return True
+
+    def _body(self, line: OpenLine, qty: Decimal) -> Document:
+        return {
+            "production_item": line.item_code,
+            "bom_no": self._boms[line.item_code],
+            "qty": _number(qty),
+            "company": self._company,
+            "sales_order": line.sales_order,
+            "sales_order_item": line.line,
+            "use_multi_level_bom": 1,
+            "skip_transfer": 1,
+            "source_warehouse": self._warehouse,
+            "fg_warehouse": self._warehouse,
+        }
+
+    def would_make(self, planned: LinePlan) -> None:
+        line = planned.line
+        detail = _detail(line, planned.quantity)
+        assert line.shopify_order_id is not None
+        last = next(
+            (
+                entry.detail
+                for entry in reversed(
+                    order_record(self._connection, line.shopify_order_id)
+                )
+                if entry.action == WOULD_CREATE_RECORD_ACTION
+                and entry.detail.get("line") == line.line
+            ),
+            None,
+        )
+        if last != detail:
+            self._record(line, WOULD_CREATE_RECORD_ACTION, detail)
+
+    def _record(
+        self, line: OpenLine, action: str, detail: Mapping[str, object]
+    ) -> None:
+        assert line.shopify_order_id is not None
+        with transaction(self._connection):
+            append_record(
+                self._connection, line.shopify_order_id, self._now, action, detail
+            )
+
+    def refused(self, line: OpenLine, error: ErpNextError) -> None:
+        """Add the refused line to its Sales Order's problem."""
+        if isinstance(error, ErpNextHTTPError):
+            refusal = error.detail.exc_type if error.detail is not None else None
+            what = " ".join(str(part) for part in (error.status, refusal) if part)
+            reason = f"ERPNext refused the Work Order ({what})"
+        else:
+            reason = (
+                f"The Work Order's connector key is unusable ({type(error).__name__})"
+            )
+        _log.warning(
+            "Work Order for line %s of %s refused: %s",
+            line.line,
+            line.sales_order,
+            reason,
+        )
+        known = self.problems.get(line.sales_order)
+        details = (
+            dict(known.details)
+            if known is not None
+            else {
+                "Sales Order": line.sales_order,
+                "Shopify order": str(line.shopify_order_id),
+            }
+        )
+        details[f"Line {line.line}"] = f"{line.item_code}: {reason}"
+        self.problems[line.sales_order] = Problem(
+            ProblemKind.WORK_ORDER_FAILED, line.sales_order, details
+        )
+
+
+def _key(line: str, count: int) -> str:
+    return f"{line}:work-order:{count}"
+
+
+def _detail(line: OpenLine, qty: Decimal) -> dict[str, object]:
+    return {
+        "sales order": line.sales_order,
+        "line": line.line,
+        "item": line.item_code,
+        "qty": _number(qty),
+    }
+
+
+def _number(value: Decimal) -> int | float:
+    return int(value) if value == value.to_integral_value() else float(value)

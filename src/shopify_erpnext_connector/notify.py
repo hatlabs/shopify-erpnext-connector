@@ -462,6 +462,35 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "undelivered lines reserve stock."
         ),
     ),
+    ProblemKind.WORK_ORDER_FAILED: KindText(
+        title="Work Order not made for a Sales Order line",
+        subject_label="Sales Order",
+        what_is_wrong=(
+            "Automatic Work Orders are on, and a line of this Sales Order, of an "
+            "Item marked Build to order, needs a Work Order that finished stock "
+            "and open Work Orders do not cover. ERPNext refused the Work Order "
+            "the connector made for it; each line detail gives the Item and "
+            "ERPNext's error type. Until a Work Order covers the line, ERPNext "
+            "does not reserve its parts, while the Item's Shopify quantity "
+            "already counts the order."
+        ),
+        how_it_resolves=(
+            "The connector tries the line again whenever the Bin of the Item "
+            "changes in the connector's warehouse, and on every full pass, hourly "
+            "or when rerun asks for one. The problem closes once the line gets "
+            "its Work Order, or once it needs none: when finished stock or an "
+            "open Work Order covers it, or when the Sales Order is delivered, "
+            "closed or put on hold. ERPNext refuses a Work Order against a Closed "
+            "or On Hold Sales Order, for an Item not on the order, or past the "
+            "order's quantity counting its submitted Work Orders for the Item; "
+            "the connector plans within that quantity, so such a refusal mostly "
+            "means the order changed meanwhile. A submitted Work Order naming "
+            "the Sales Order covers its lines whoever made it. The connector "
+            "never cancels a Work Order. work-orders preview lists what the "
+            "connector would make for each open line and why it makes none for "
+            "the others."
+        ),
+    ),
     ProblemKind.ORDER_VAT_ID: KindText(
         title="Zero-VAT EU order without a valid VAT ID",
         subject_label="Shopify order",

@@ -66,6 +66,9 @@ class ProblemKind(StrEnum):
     # ERPNext refused to close the Sales Order of an order Shopify has
     # nothing left to fulfil on.
     ORDER_CLOSE_FAILED = "order_close_failed"
+    # ERPNext refused a Work Order for a line of a Sales Order; its subject is
+    # the Sales Order's name.
+    WORK_ORDER_FAILED = "work_order_failed"
     # Notices: opened once, resolved once emailed.
     ORDER_VAT_ID = "order_vat_id"
 
