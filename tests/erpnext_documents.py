@@ -276,6 +276,8 @@ class FakeDocuments:
         if any(d.get(CONNECTOR_KEY_FIELD) == key for d in docs):
             return httpx.Response(417, json={"exc_type": "UniqueValidationError"})
         doc = {**body, "name": f"{_PREFIXES[doctype]}-{len(docs) + 1:04d}"}
+        # Later inserts are newer, as ERPNext's creation times are.
+        doc["creation"] = f"2026-11-12 09:00:00.{len(self.requests):06}"
         if doctype in self.drops_key:
             del doc[CONNECTOR_KEY_FIELD]
         if doctype in _SELLING:
@@ -588,7 +590,10 @@ class FakeDocuments:
         return [
             {
                 "name": order["name"],
+                "creation": order.get("creation"),
                 "shopify_order_id": order.get("shopify_order_id"),
+                "sales_order_item": row["name"],
+                "sales_order_item_idx": row["idx"],
                 "item_code": row["item_code"],
                 "stock_qty": row["qty"],
                 "delivered_qty": row["delivered_qty"],

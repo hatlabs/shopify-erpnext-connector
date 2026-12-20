@@ -14,7 +14,12 @@ from shopify_erpnext_connector.booking import (
     PLACED_LINE_ITEMS,
     UNITS_ADDED_RECORD_ACTION,
 )
-from shopify_erpnext_connector.demand import DEMAND_CHUNK_SIZE, fetch_open_demand
+from shopify_erpnext_connector.demand import (
+    DEMAND_CHUNK_SIZE,
+    OpenLine,
+    fetch_open_demand,
+    fetch_open_lines,
+)
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import append_record
 from shopify_erpnext_connector.store import open_store
@@ -58,10 +63,16 @@ def line(
     warehouse: str = WAREHOUSE,
     conversion_factor: float = 1,
     delivered_by_supplier: int = 0,
+    line_name: str = "SO-0001-I1",
+    idx: int = 1,
+    creation: str = "2026-11-20 09:00:00.000000",
 ) -> dict[str, object]:
     return {
         "name": name,
+        "creation": creation,
         "shopify_order_id": shopify_order_id,
+        "sales_order_item": line_name,
+        "sales_order_item_idx": idx,
         "item_code": code,
         "stock_qty": qty,
         "delivered_qty": delivered,
@@ -115,6 +126,9 @@ def test_demand_reads_open_sales_order_lines_of_the_items(
     fetch_open_demand(store, client(recorder), [X, Y], WAREHOUSE)
 
     assert recorder.requests[0].url.path == "/api/resource/Sales Order"
+    fields = json.loads(recorder.requests[0].url.params["fields"])
+    assert "`tabSales Order Item`.name as sales_order_item" in fields
+    assert "`tabSales Order Item`.idx as sales_order_item_idx" in fields
     assert recorder.filters(0) == [
         ["docstatus", "=", 1],
         ["status", "not in", ["Closed", "On Hold"]],
@@ -258,3 +272,65 @@ def test_an_unexpected_row_raises_an_erpnext_error(
 ) -> None:
     with pytest.raises(ErpNextError):
         demand(store, row)
+
+
+def lines(store: sqlite3.Connection, *rows_: dict[str, object]) -> list[OpenLine]:
+    return fetch_open_lines(store, client(Recorder(rows(*rows_))), (X,), WAREHOUSE)
+
+
+def test_each_line_names_its_sales_order_row_and_order(
+    store: sqlite3.Connection,
+) -> None:
+    (found,) = lines(store, line(X, 2, delivered=1, name="SO-0007", line_name="r7"))
+
+    assert found == OpenLine(
+        sales_order="SO-0007",
+        line="r7",
+        position=1,
+        created="2026-11-20 09:00:00.000000",
+        shopify_order_id=ORDER_ID,
+        item_code=X,
+        qty=Decimal(2),
+        delivered=Decimal(1),
+        demand=Decimal(1),
+    )
+
+
+def test_a_booked_orders_demand_goes_to_its_lines_in_line_order(
+    store: sqlite3.Connection,
+) -> None:
+    # Shopify has 3 of the 4 units left; the rows arrive out of order.
+    booked(store, {LINE_1: 3}, {LINE_1: X})
+
+    found = lines(
+        store,
+        line(X, 2, line_name="r2", idx=2),
+        line(X, 2, delivered=1, line_name="r1", idx=1),
+    )
+
+    assert [(f.line, f.demand) for f in found] == [
+        ("r1", Decimal(1)),
+        ("r2", Decimal(1)),
+    ]
+
+
+def test_a_hand_made_orders_lines_need_their_undelivered_quantities(
+    store: sqlite3.Connection,
+) -> None:
+    found = lines(
+        store,
+        line(X, 3, delivered=1, shopify_order_id=None, line_name="r1"),
+        line(X, 2, shopify_order_id=None, line_name="r2", idx=2),
+    )
+
+    assert [(f.line, f.demand) for f in found] == [
+        ("r1", Decimal(2)),
+        ("r2", Decimal(2)),
+    ]
+
+
+def test_a_line_without_its_row_name_is_unexpected(
+    store: sqlite3.Connection,
+) -> None:
+    with pytest.raises(ErpNextError):
+        lines(store, {**line(X, 1), "sales_order_item": None})

@@ -384,9 +384,14 @@ class FakeErpNext:
     ) -> None:
         """A line of order `order`'s Sales Order; without `shopify` it was
         made by hand, with no Shopify order."""
+        name = f"SAL-ORD-TEST-{order:05}"
+        idx = 1 + sum(line["name"] == name for line in self.sales_order_lines)
         self.sales_order_lines.append(
             {
-                "name": f"SAL-ORD-TEST-{order:05}",
+                "name": name,
+                "creation": f"2026-11-12 08:00:00.{order:06}",
+                "sales_order_item": f"{name}-I{idx}",
+                "sales_order_item_idx": idx,
                 "shopify_order_id": order_id(order) if shopify else None,
                 "item_code": code,
                 "stock_qty": qty,
