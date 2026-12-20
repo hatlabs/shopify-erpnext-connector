@@ -129,7 +129,7 @@ The CLI reads and changes a connector through its API. [Installation](install.md
 | `problems show <kind:subject>` | one problem, open or resolved, its details and email state |
 | `bindings` | unbound and ambiguous variants, and variants held after their SKU changed with the new SKU |
 | `record <variant GID>` | a variant's binding, the explanation of its sellable stock and when it was computed, and its last ten push attempts |
-| `report` | the inventory dry-run comparison: per bound variant, Shopify's value, the computed one and the quantities it comes from |
+| `report` | the inventory dry-run comparison: per bound variant, Shopify's value, the computed one and the Bin quantities it comes from. For an Item marked build-to-order and for its parts, the computed value also depends on the shared pool of parts, which `report` does not show; `record` explains it, and [Build-to-order items](#build-to-order-items) says how it is computed |
 | `order <order>` | an order's classification, Sales Order and Sales Invoice, its events in ledger order with their status and whether they are halted, the ERPNext documents the connector wrote for it, each named by what it is to the order (a credit note as `Credit Note`, though ERPNext keeps it as a Sales Invoice), its record entries with the operator who ran each command, and its problems, open and resolved. Problem emails about an order name this command |
 | `order-report` | the order dry-run comparison: how many placements were compared with Shopify's totals and how many match to the cent, how many could not be compared because they were read before Shopify's totals were recorded, and how many would be blocked; then each differing order with its built and Shopify's grand total and tax |
 
