@@ -9,12 +9,17 @@ from helpers import ERPNEXT_URL, make_config
 
 from shopify_erpnext_connector.availability import (
     BIN_CHUNK_SIZE,
+    NO_DEFAULT_BOM,
+    NO_STOCK_PARTS,
     BinQuantities,
     Part,
+    PartsListUnusable,
     Sellable,
     compute_build_to_order,
     compute_sellable,
     fetch_bins,
+    fetch_build_to_order_items,
+    fetch_parts_list,
 )
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 
@@ -515,3 +520,163 @@ def test_fetch_bins_rejects_an_unexpected_row(row: dict[str, object]) -> None:
 
     with pytest.raises(ErpNextError):
         fetch_bins(erpnext_client(recorder), ["TEST-ITEM-001"], WAREHOUSE)
+
+
+def bom_row(
+    code: str | None, stock_qty: float, quantity: float = 1, name: str = "BOM-X-001"
+) -> dict[str, object]:
+    return {
+        "name": name,
+        "quantity": quantity,
+        "item_code": code,
+        "stock_qty": stock_qty,
+    }
+
+
+def item_row(code: str, is_stock_item: int = 1) -> dict[str, object]:
+    return {"item_code": code, "is_stock_item": is_stock_item}
+
+
+def test_build_to_order_items_are_the_items_ticked_in_erpnext() -> None:
+    recorder = Recorder(rows({"item_code": X}, {"item_code": Y}))
+
+    assert fetch_build_to_order_items(erpnext_client(recorder)) == {X, Y}
+    assert recorder.requests[0].url.path == "/api/resource/Item"
+    assert recorder.filters(0) == [["build_to_order", "=", 1]]
+
+
+def test_a_parts_list_is_the_default_boms_stock_explosion_rows() -> None:
+    recorder = Recorder(
+        rows(bom_row(PART, 2, quantity=4), bom_row(OTHER_PART, 1, quantity=4)),
+        rows(item_row(PART), item_row(OTHER_PART)),
+    )
+
+    parts = fetch_parts_list(erpnext_client(recorder), X)
+
+    assert parts == (Part(PART, Fraction(1, 2)), Part(OTHER_PART, Fraction(1, 4)))
+    assert recorder.requests[0].url.path == "/api/resource/BOM"
+    assert json.loads(recorder.requests[0].url.params["fields"]) == [
+        "name",
+        "quantity",
+        "`tabBOM Explosion Item`.item_code",
+        "`tabBOM Explosion Item`.stock_qty",
+    ]
+    assert recorder.filters(0) == [
+        ["item", "=", X],
+        ["is_active", "=", 1],
+        ["is_default", "=", 1],
+        ["docstatus", "=", 1],
+    ]
+    assert recorder.filters(1) == [["item_code", "in", [PART, OTHER_PART]]]
+
+
+def test_a_parts_per_unit_quantity_divides_by_the_bom_quantity_exactly() -> None:
+    recorder = Recorder(rows(bom_row(PART, 26.4, quantity=80)), rows(item_row(PART)))
+
+    (wire,) = fetch_parts_list(erpnext_client(recorder), X)
+
+    assert wire.per_unit == Fraction(33, 100)
+
+
+def test_non_stock_rows_are_no_parts() -> None:
+    recorder = Recorder(
+        rows(bom_row(PART, 1), bom_row(OTHER_PART, 2)),
+        rows(item_row(PART), item_row(OTHER_PART, is_stock_item=0)),
+    )
+
+    assert fetch_parts_list(erpnext_client(recorder), X) == one_each(PART)
+
+
+def test_a_sub_assembly_taken_from_stock_is_one_part_read_no_further() -> None:
+    # A do_not_explode line stays one explosion row; its own BOM is not read.
+    assembly = "TEST-ASSEMBLY"
+    recorder = Recorder(
+        rows(bom_row(assembly, 1), bom_row(PART, 1)),
+        rows(item_row(assembly), item_row(PART)),
+    )
+
+    parts = fetch_parts_list(erpnext_client(recorder), X)
+
+    assert parts == one_each(assembly, PART)
+    assert len(recorder.requests) == 2
+
+
+def test_an_item_without_an_active_default_bom_is_unusable() -> None:
+    recorder = Recorder(rows())
+
+    with pytest.raises(PartsListUnusable) as raised:
+        fetch_parts_list(erpnext_client(recorder), X)
+
+    assert raised.value.reason == NO_DEFAULT_BOM
+
+
+@pytest.mark.parametrize(
+    "bom",
+    [
+        [bom_row(PART, 1)],
+        # A BOM with no explosion rows lists once, without a child row.
+        [bom_row(None, 0)],
+    ],
+)
+def test_a_bom_without_stock_parts_is_unusable(bom: list[dict[str, object]]) -> None:
+    recorder = Recorder(rows(*bom), rows(item_row(PART, is_stock_item=0)))
+
+    with pytest.raises(PartsListUnusable) as raised:
+        fetch_parts_list(erpnext_client(recorder), X)
+
+    assert raised.value.reason == NO_STOCK_PARTS
+
+
+def test_a_row_of_no_quantity_is_no_limit() -> None:
+    recorder = Recorder(
+        rows(bom_row(PART, 0), bom_row(OTHER_PART, 1)),
+        rows(item_row(OTHER_PART)),
+    )
+
+    assert fetch_parts_list(erpnext_client(recorder), X) == one_each(OTHER_PART)
+
+
+@pytest.mark.parametrize("doctype", ["BOM", "Item"])
+def test_a_refused_read_makes_the_item_unusable(doctype: str) -> None:
+    refused = httpx.Response(403, json={"exc_type": "PermissionError"})
+    responses = [refused] if doctype == "BOM" else [rows(bom_row(PART, 1)), refused]
+    recorder = Recorder(*responses)
+
+    with pytest.raises(PartsListUnusable) as raised:
+        fetch_parts_list(erpnext_client(recorder), X)
+
+    assert doctype in raised.value.reason
+
+
+def test_a_failed_bom_read_raises_an_erpnext_error() -> None:
+    recorder = Recorder(*[httpx.Response(500, json={})] * 5)
+
+    with pytest.raises(ErpNextError):
+        fetch_parts_list(erpnext_client(recorder), X)
+
+
+@pytest.mark.parametrize(
+    "bom",
+    [
+        [bom_row(PART, 1), bom_row(OTHER_PART, 1, name="BOM-X-002")],
+        [bom_row(PART, 1, quantity=0)],
+        [{**bom_row(PART, 1), "stock_qty": "1"}],
+        [{**bom_row(PART, 1), "item_code": 7}],
+    ],
+)
+def test_an_unexpected_bom_row_raises_an_erpnext_error(
+    bom: list[dict[str, object]],
+) -> None:
+    recorder = Recorder(rows(*bom), rows(item_row(PART), item_row(OTHER_PART)))
+
+    with pytest.raises(ErpNextError):
+        fetch_parts_list(erpnext_client(recorder), X)
+
+
+def test_a_part_missing_from_the_item_list_raises_an_erpnext_error() -> None:
+    recorder = Recorder(
+        rows(bom_row(PART, 1), bom_row(OTHER_PART, 1)), rows(item_row(PART))
+    )
+
+    with pytest.raises(ErpNextError):
+        fetch_parts_list(erpnext_client(recorder), X)

@@ -27,7 +27,11 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
 
-from shopify_erpnext_connector.custom_fields import INVENTORY_FIELDS, field_problems
+from shopify_erpnext_connector.custom_fields import (
+    BUILD_TO_ORDER_FIELD,
+    INVENTORY_FIELDS,
+    field_problems,
+)
 from shopify_erpnext_connector.erpnext import (
     ErpNextClient,
     ErpNextError,
@@ -37,6 +41,19 @@ from shopify_erpnext_connector.numeric import is_number
 
 # Item codes per Bin request, keeping the `in` filter's URL short.
 BIN_CHUNK_SIZE = 100
+
+# A BOM list with these child fields answers one row per explosion row, which
+# a Stock User may not list directly.
+BOM_FIELDS = (
+    "name",
+    "quantity",
+    "`tabBOM Explosion Item`.item_code",
+    "`tabBOM Explosion Item`.stock_qty",
+)
+
+# Why a build-to-order item's parts list cannot be built.
+NO_DEFAULT_BOM = "The Item has no active default BOM"
+NO_STOCK_PARTS = "The Item's default BOM has no stock parts"
 
 # Keys of `Sellable.explanation`, which decision records store.
 ACTUAL_QTY = "actual_qty"
@@ -337,6 +354,114 @@ def check_inventory_fields(client: ErpNextClient) -> None:
     ]
     if problems:
         raise InventoryFieldsError("; ".join(problems))
+
+
+class PartsListUnusable(Exception):
+    """A build-to-order item's parts list cannot be built; `reason` says why."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def fetch_build_to_order_items(client: ErpNextClient) -> set[str]:
+    rows = client.get_list(
+        "Item", fields=["item_code"], filters=[(BUILD_TO_ORDER_FIELD, "=", 1)]
+    )
+    codes = {row.get("item_code") for row in rows}
+    if not all(isinstance(code, str) for code in codes):
+        raise ErpNextError("Item list: unexpected row")
+    return {str(code) for code in codes}
+
+
+def fetch_parts_list(client: ErpNextClient, item_code: str) -> tuple[Part, ...]:
+    """The stock parts one unit of the item takes, by item code.
+
+    They are the stock rows of its active default BOM's explosion table,
+    which a multi-level Work Order reserves: a sub-assembly marked
+    `do_not_explode` is one part. Raises `PartsListUnusable` for an item
+    without such a BOM or stock parts, or whose BOM or parts the connector
+    may not read; other ERPNext errors propagate.
+    """
+    try:
+        rows = client.get_list(
+            "BOM",
+            fields=BOM_FIELDS,
+            filters=[
+                ("item", "=", item_code),
+                ("is_active", "=", 1),
+                ("is_default", "=", 1),
+                ("docstatus", "=", 1),
+            ],
+        )
+    except ErpNextPermissionError:
+        raise PartsListUnusable(_unreadable("BOM")) from None
+    if not rows:
+        raise PartsListUnusable(NO_DEFAULT_BOM)
+    bom_quantity, totals = _parse_explosion(rows)
+    # A row of no quantity limits nothing.
+    used = sorted(code for code, total in totals.items() if total > 0)
+    stock = _stock_items(client, used) if used else {}
+    parts = tuple(
+        Part(code, Fraction(totals[code]) / bom_quantity)
+        for code in used
+        if stock[code]
+    )
+    if not parts:
+        raise PartsListUnusable(NO_STOCK_PARTS)
+    return parts
+
+
+def _parse_explosion(
+    rows: Sequence[Mapping[str, object]],
+) -> tuple[Fraction, dict[str, Decimal]]:
+    """The BOM's quantity and each explosion row item's total stock quantity."""
+    if len({row.get("name") for row in rows}) != 1:
+        raise _unexpected_bom()
+    bom_quantity = rows[0].get("quantity")
+    if not is_number(bom_quantity) or bom_quantity <= 0:
+        raise _unexpected_bom()
+    totals: dict[str, Decimal] = {}
+    for row in rows:
+        code = row.get("item_code")
+        stock_qty = row.get("stock_qty")
+        if code is None:
+            continue
+        if not isinstance(code, str) or not is_number(stock_qty):
+            raise _unexpected_bom()
+        totals[code] = totals.get(code, Decimal(0)) + quantity(stock_qty)
+    return Fraction(quantity(bom_quantity)), totals
+
+
+def _stock_items(client: ErpNextClient, codes: Sequence[str]) -> dict[str, bool]:
+    """Whether each item is a stock item; every one must be listed."""
+    flags: dict[str, bool] = {}
+    for start in range(0, len(codes), BIN_CHUNK_SIZE):
+        chunk = list(codes[start : start + BIN_CHUNK_SIZE])
+        try:
+            rows = client.get_list(
+                "Item",
+                fields=["item_code", "is_stock_item"],
+                filters=[("item_code", "in", chunk)],
+            )
+        except ErpNextPermissionError:
+            raise PartsListUnusable(_unreadable("Item")) from None
+        for row in rows:
+            code, flag = row.get("item_code"), row.get("is_stock_item")
+            if not isinstance(code, str) or flag not in (0, 1):
+                raise ErpNextError("Item list: unexpected row")
+            flags[code] = bool(flag)
+    if set(codes) - set(flags):
+        raise ErpNextError("Item list: a BOM part is missing")
+    return flags
+
+
+def _unreadable(doctype: str) -> str:
+    return f"The connector's ERPNext user cannot read {doctype}"
+
+
+def _unexpected_bom() -> ErpNextError:
+    return ErpNextError("BOM list: unexpected row")
 
 
 def fetch_bins(
