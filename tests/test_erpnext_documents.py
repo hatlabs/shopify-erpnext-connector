@@ -1,5 +1,5 @@
-"""The fake ERPNext's return Sales Invoices and refund payments behave as
-`docs/erpnext-semantics.md` records ERPNext's."""
+"""The fake ERPNext's return Sales Invoices, refund payments and Work Orders
+behave as `docs/erpnext-semantics.md` records ERPNext's."""
 
 import pytest
 from erpnext_documents import FakeDocuments, fake_erpnext
@@ -185,3 +185,180 @@ def test_a_positive_allocation_to_a_return_is_refused(
         refund_payment(erpnext, 10.0)
 
     assert documents.of("Payment Entry") == []
+
+
+# Work Orders
+
+ITEM = "TEST-BTO-X"
+PART = "TEST-PART"
+BOM = "BOM-TEST-BTO-X-001"
+
+
+def sales_order(erpnext: ErpNextClient, *quantities: int) -> Document:
+    """A submitted Sales Order with a row of ITEM per quantity."""
+    rows = [{"item_code": ITEM, "qty": q, "rate": 10.0} for q in quantities]
+    return submit(erpnext, "Sales Order", "order", {"items": rows})
+
+
+def work_order(
+    order: Document, qty: float, *, row: int | None = 0, item: str = ITEM
+) -> Document:
+    rows = order["items"]
+    assert isinstance(rows, list)
+    return {
+        "production_item": item,
+        "bom_no": BOM,
+        "qty": qty,
+        "sales_order": order["name"],
+        "sales_order_item": None if row is None else rows[row]["name"],
+    }
+
+
+@pytest.fixture
+def manufacturing(documents: FakeDocuments) -> FakeDocuments:
+    documents.boms[BOM] = {PART: 2}
+    return documents
+
+
+def refused_as(error: pytest.ExceptionInfo[ErpNextHTTPError]) -> str | None:
+    assert error.value.status == 417
+    assert error.value.detail is not None
+    return error.value.detail.exc_type
+
+
+def test_a_submitted_work_order_plans_its_output_and_reserves_its_parts(
+    erpnext: ErpNextClient, manufacturing: FakeDocuments
+) -> None:
+    order = sales_order(erpnext, 2)
+    submit(erpnext, "Work Order", "wo", work_order(order, 2))
+
+    assert manufacturing.work_order_bins() == {
+        ITEM: {"planned_qty": 2.0, "reserved_qty_for_production": 0.0},
+        PART: {"planned_qty": 0.0, "reserved_qty_for_production": 4.0},
+    }
+
+
+def test_a_draft_moves_no_bin(
+    erpnext: ErpNextClient, manufacturing: FakeDocuments
+) -> None:
+    erpnext.insert_once("Work Order", "wo", work_order(sales_order(erpnext, 1), 1))
+
+    assert manufacturing.work_order_bins() == {}
+
+
+@pytest.mark.parametrize("status", ["Stopped", "Completed", "Closed"])
+def test_a_finished_work_order_moves_no_bin(
+    erpnext: ErpNextClient, manufacturing: FakeDocuments, status: str
+) -> None:
+    done = submit(erpnext, "Work Order", "wo", work_order(sales_order(erpnext, 1), 1))
+    manufacturing.set_work_order(done["name"], status=status)
+
+    assert manufacturing.work_order_bins() == {}
+
+
+def test_partial_output_leaves_the_rest_planned_and_reserved(
+    erpnext: ErpNextClient, manufacturing: FakeDocuments
+) -> None:
+    done = submit(erpnext, "Work Order", "wo", work_order(sales_order(erpnext, 3), 3))
+    manufacturing.set_work_order(done["name"], produced=1)
+
+    bins = manufacturing.work_order_bins()
+    assert bins[ITEM]["planned_qty"] == 2
+    assert bins[PART]["reserved_qty_for_production"] == 4
+
+
+@pytest.mark.parametrize(
+    ("status", "exc_type"),
+    [("Closed", "InvalidStatusError"), ("On Hold", "InvalidStatusError")],
+)
+def test_a_work_order_against_a_closed_or_held_order_is_refused(
+    erpnext: ErpNextClient, manufacturing: FakeDocuments, status: str, exc_type: str
+) -> None:
+    order = sales_order(erpnext, 1)
+    manufacturing.doc("Sales Order", order["name"])["status"] = status
+
+    with pytest.raises(ErpNextHTTPError) as raised:
+        erpnext.insert_once("Work Order", "wo", work_order(order, 1))
+
+    assert refused_as(raised) == exc_type
+
+
+def test_a_work_order_for_an_item_not_on_the_order_is_refused(
+    erpnext: ErpNextClient, manufacturing: FakeDocuments
+) -> None:
+    order = sales_order(erpnext, 1)
+
+    with pytest.raises(ErpNextHTTPError) as raised:
+        erpnext.insert_once("Work Order", "wo", work_order(order, 1, item=PART))
+
+    assert refused_as(raised) == "ValidationError"
+
+
+@pytest.mark.parametrize(
+    ("status", "produced", "accepted"),
+    [
+        ("Not Started", 0, False),
+        ("Stopped", 0, False),
+        ("Completed", 1, False),
+        ("Closed", 0, True),
+        ("Cancelled", 0, True),
+    ],
+)
+def test_the_orders_submitted_work_orders_cap_a_new_one(
+    erpnext: ErpNextClient,
+    manufacturing: FakeDocuments,
+    status: str,
+    produced: int,
+    accepted: bool,
+) -> None:
+    order = sales_order(erpnext, 1)
+    first = submit(erpnext, "Work Order", "first", work_order(order, 1))
+    if status == "Cancelled":
+        manufacturing.cancel("Work Order", first["name"])
+    else:
+        manufacturing.set_work_order(first["name"], status=status, produced=produced)
+
+    if accepted:
+        submit(erpnext, "Work Order", "second", work_order(order, 1))
+    else:
+        with pytest.raises(ErpNextHTTPError) as raised:
+            erpnext.insert_once("Work Order", "second", work_order(order, 1))
+        assert refused_as(raised) == "OverProductionError"
+
+
+def test_a_work_order_without_a_line_counts_against_the_cap(
+    erpnext: ErpNextClient, manufacturing: FakeDocuments
+) -> None:
+    order = sales_order(erpnext, 2)
+    submit(erpnext, "Work Order", "hand", work_order(order, 1, row=None))
+
+    with pytest.raises(ErpNextHTTPError):
+        erpnext.insert_once("Work Order", "too many", work_order(order, 2))
+    submit(erpnext, "Work Order", "fits", work_order(order, 1))
+
+
+def test_a_draft_is_refused_at_submit_once_others_reach_the_cap(
+    erpnext: ErpNextClient, manufacturing: FakeDocuments
+) -> None:
+    order = sales_order(erpnext, 1)
+    erpnext.insert_once("Work Order", "draft", work_order(order, 1))
+    submit(erpnext, "Work Order", "other", work_order(order, 1))
+
+    with pytest.raises(ErpNextHTTPError) as raised:
+        submit(erpnext, "Work Order", "draft", work_order(order, 1))
+
+    assert refused_as(raised) == "OverProductionError"
+    assert manufacturing.of("Work Order")[0]["docstatus"] == 0
+
+
+def test_a_draft_is_refused_at_submit_once_its_order_is_closed(
+    erpnext: ErpNextClient, manufacturing: FakeDocuments
+) -> None:
+    order = sales_order(erpnext, 1)
+    erpnext.insert_once("Work Order", "draft", work_order(order, 1))
+    manufacturing.doc("Sales Order", order["name"])["status"] = "Closed"
+
+    with pytest.raises(ErpNextHTTPError) as raised:
+        submit(erpnext, "Work Order", "draft", work_order(order, 1))
+
+    assert refused_as(raised) == "InvalidStatusError"
