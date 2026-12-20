@@ -303,7 +303,10 @@ class FakeErpNext:
 
     `failing` names the reads that answer 500: "Bin poll", "Bin", "Item",
     "Sales Order", "Booking" for order booking's document reads, "BOM" or
-    "Time zone". A BOM read of an item in `unreadable_boms` answers 403.
+    "Time zone". A BOM read of an item in `unreadable_boms` answers 403, of
+    one in `broken_boms` answers a row without a quantity, and every BOM read
+    fails to connect while `boms_unreachable` is set. `bom_reads` lists the
+    item code of each BOM read.
     """
 
     def __init__(self) -> None:
@@ -314,6 +317,9 @@ class FakeErpNext:
         # explosion rows of (item code, stock_qty).
         self.boms: dict[str, tuple[float, list[tuple[str, float]]]] = {}
         self.unreadable_boms: set[str] = set()
+        self.broken_boms: set[str] = set()
+        self.boms_unreachable = False
+        self.bom_reads: list[str] = []
         self.communications: dict[str, dict[str, object]] = {}
         self.make_calls = 0
         self.failing: set[str] = set()
@@ -447,7 +453,7 @@ class FakeErpNext:
                 "Sales Order", [r for r in lines if r["shopify_order_id"] in ids]
             )
         if doctype == "BOM":
-            return self._bom(filters)
+            return self._bom(request, filters)
         raise AssertionError(f"unexpected request: {path}")
 
     def _items(
@@ -463,14 +469,21 @@ class FakeErpNext:
                 items = [i for i in items if i["item_code"] in value]
         return [{f: i[f] for f in fields} for i in items]
 
-    def _bom(self, filters: list[list[object]]) -> httpx.Response:
+    def _bom(
+        self, request: httpx.Request, filters: list[list[object]]
+    ) -> httpx.Response:
         (code,) = [f[2] for f in filters if f[0] == "item"]
         assert isinstance(code, str)
+        self.bom_reads.append(code)
+        if self.boms_unreachable:
+            raise httpx.ConnectError("synthetic outage", request=request)
         if code in self.unreadable_boms:
             return httpx.Response(403, json={"exc_type": "PermissionError"})
         if code not in self.boms:
             return self._answer("BOM", [])
         quantity, rows = self.boms[code]
+        if code in self.broken_boms:
+            return self._answer("BOM", [{"name": f"BOM-{code}-001"}])
         name = f"BOM-{code}-001"
         explosion = rows or [(None, None)]
         return self._answer(
@@ -1394,19 +1407,82 @@ def test_an_unreadable_bom_is_a_problem_and_a_usable_one_closes_it(
     assert world.shopify.available(1) == 5
 
 
-def test_a_failed_bom_read_keeps_the_last_parts_list(world: World) -> None:
+def fail_bom_reads(world: World, outage: str) -> None:
+    if outage == "unreachable":
+        world.erpnext.boms_unreachable = True
+    else:
+        world.erpnext.failing.add("BOM")
+
+
+@pytest.mark.parametrize("outage", ["500", "unreachable"])
+def test_a_bom_read_outage_ends_the_full_pass_and_keeps_every_parts_list(
+    world: World, outage: str
+) -> None:
     world.bind(1)
+    world.bind(2, actual=2)
     world.part(PART, actual=3)
     world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {})
+    del world.erpnext.boms[item_code(2)]
     world.worker.run_pass(NOW)
+    opened = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(2))
+    assert opened is not None
+    world.erpnext.bom_reads.clear()
 
-    world.erpnext.failing.add("BOM")
-    world.erpnext.set_bin(PART, actual=4)
+    fail_bom_reads(world, outage)
     world.worker.run_pass(NOW + FULL_PASS_INTERVAL)
 
-    assert world.worker.last_pass_full
+    assert world.worker.last_full_pass_at == NOW
+    assert set(world.erpnext.bom_reads) == {item_code(1)}
+    kept = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(2))
+    assert kept is not None
+    assert kept.opened_at == opened.opened_at
+
+    # The full pass waits out its backoff; the kept list still counts parts.
+    world.erpnext.set_bin(PART, actual=4)
+    world.worker.run_pass(NOW + FULL_PASS_INTERVAL + SECOND)
+
+    assert not world.worker.last_pass_full
     assert world.shopify.available(1) == 4
-    assert world.open_of(ProblemKind.BUILD_TO_ORDER_UNUSABLE) == []
+
+
+@pytest.mark.parametrize("outage", ["500", "unreachable"])
+def test_a_first_full_pass_whose_bom_read_fails_pushes_nothing_until_retried(
+    world: World, outage: str
+) -> None:
+    world.bind(1, available=5)
+    world.part(PART, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    fail_bom_reads(world, outage)
+
+    world.worker.run_pass(NOW)
+
+    assert world.worker.last_full_pass_at is None
+    assert world.shopify.mutations == []
+
+    world.erpnext.failing.clear()
+    world.erpnext.boms_unreachable = False
+    world.worker.run_pass(NOW + POLL)
+
+    assert world.worker.last_full_pass_at == NOW + POLL
+    assert world.shopify.available(1) == 3
+
+
+def test_an_unexpected_bom_row_is_a_problem_and_sells_finished_stock(
+    world: World,
+) -> None:
+    world.bind(1, actual=2)
+    world.part(PART, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.broken_boms.add(item_code(1))
+
+    world.worker.run_pass(NOW)
+
+    assert world.worker.last_full_pass_at == NOW
+    problem = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(1))
+    assert problem is not None
+    assert "BOM list: unexpected row" in problem.details["Reason"]
+    assert world.shopify.available(1) == 2
 
 
 def test_unticking_an_item_closes_its_problem(world: World) -> None:

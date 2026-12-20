@@ -11,8 +11,9 @@ edit made in Shopify is corrected within the hour.
 
 A full pass also rebuilds, in memory, the parts list of each bound Item
 marked build-to-order, so a ticked flag or a BOM change takes effect within
-the hour. A parts list that cannot be built is a problem and the Item gets
-the finished-stock value; one whose read failed keeps its last list. The
+the hour. A parts list that cannot be built or read is a problem and the
+Item gets the finished-stock value. ERPNext failing or unreachable during
+those reads ends the full pass instead, with every last list kept. The
 build-to-order Items and their parts share one pool, so a Bin change of any
 of them marks all of them dirty, and so does a change in the unmirrored
 Shopify units of one of them, noticed whenever a pass reads the open orders.
@@ -72,6 +73,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from http import HTTPStatus
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shopify_erpnext_connector.availability import (
@@ -106,7 +108,12 @@ from shopify_erpnext_connector.decisions import (
     save_decisions,
 )
 from shopify_erpnext_connector.demand import fetch_open_demand
-from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
+from shopify_erpnext_connector.erpnext import (
+    ErpNextClient,
+    ErpNextError,
+    ErpNextHTTPError,
+    ErpNextTransportError,
+)
 from shopify_erpnext_connector.intake import held_order_ids, poll_orders
 from shopify_erpnext_connector.notify import send_pending
 from shopify_erpnext_connector.orders import (
@@ -128,7 +135,6 @@ from shopify_erpnext_connector.poller import (
 from shopify_erpnext_connector.problems import (
     Problem,
     ProblemKind,
-    open_problems,
     record_check,
 )
 from shopify_erpnext_connector.push import (
@@ -656,27 +662,19 @@ class Worker:
         flagged = sorted(fetch_build_to_order_items(self._erpnext) & set(bound))
         lists: dict[str, tuple[Part, ...]] = {}
         found: list[Problem] = []
-        unread: set[str] = set()
         for code in flagged:
             try:
                 lists[code] = fetch_parts_list(self._erpnext, code)
             except PartsListUnusable as unusable:
                 found.append(Problem(kind, code, {"Reason": unusable.reason}))
             except ErpNextError as error:
-                _log.warning(
-                    "parts list of %s not read; keeping the last: %s", code, error
-                )
-                unread.add(code)
-                if code in self._parts_lists:
-                    lists[code] = self._parts_lists[code]
+                # An outage ends the pass with every last list kept.
+                if _is_outage(error):
+                    raise
+                reason = f"The connector cannot read its parts list: {error}"
+                found.append(Problem(kind, code, {"Reason": reason}))
         self._parts_lists = lists
-        checked: set[str] | None = None
-        if unread:
-            subjects = {
-                p.subject for p in open_problems(self._connection) if p.kind == kind
-            }
-            checked = (subjects | {p.subject for p in found}) - unread
-        record_check(self._connection, kind, found, now, checked=checked)
+        record_check(self._connection, kind, found, now)
 
     def _pool_items(self) -> set[str]:
         """The build-to-order Items with a parts list and their parts."""
@@ -922,6 +920,16 @@ class Worker:
             [(c.binding.variant_id, c.decision(action)) for c, action in decisions],
             now,
         )
+
+
+def _is_outage(error: ErpNextError) -> bool:
+    """Whether ERPNext could not answer, rather than refused the request."""
+    if isinstance(error, ErpNextTransportError):
+        return True
+    return (
+        isinstance(error, ErpNextHTTPError)
+        and error.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+    )
 
 
 def _is_oversold(computed: _Computed) -> bool:
