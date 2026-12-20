@@ -80,7 +80,7 @@ from http import HTTPStatus
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shopify_erpnext_connector.availability import (
-    Part,
+    PartsList,
     PartsListUnusable,
     Sellable,
     compute_build_to_order,
@@ -331,8 +331,8 @@ class Worker:
         self._last_order_poll_at: datetime | None = None
         self._order_backoff: dict[str, _Backoff] = {}
         self._time_zone: ZoneInfo | None = None
-        # Each build-to-order Item's parts, rebuilt by every full pass.
-        self._parts_lists: dict[str, tuple[Part, ...]] = {}
+        # Each build-to-order Item's BOM and parts, rebuilt by every full pass.
+        self._parts_lists: dict[str, PartsList] = {}
         # The unmirrored units of the pool's Items when last read.
         self._pool_unmirrored: dict[str, int] | None = None
         self._orders_read_at: datetime | None = None
@@ -670,7 +670,7 @@ class Worker:
         """Read the parts list of each bound Item marked build-to-order."""
         kind = ProblemKind.BUILD_TO_ORDER_UNUSABLE
         flagged = sorted(fetch_build_to_order_items(self._erpnext) & set(bound))
-        lists: dict[str, tuple[Part, ...]] = {}
+        lists: dict[str, PartsList] = {}
         found: list[Problem] = []
         for code in flagged:
             try:
@@ -683,7 +683,7 @@ class Worker:
                     raise
                 reason = f"The connector cannot read its parts list: {error}"
                 found.append(Problem(kind, code, {"Reason": reason}))
-        for code, cycle in in_cycles(lists).items():
+        for code, cycle in in_cycles({c: pl.parts for c, pl in lists.items()}).items():
             del lists[code]
             reason = f"The BOMs of {', '.join(cycle)} use each other as parts"
             found.append(Problem(kind, code, {"Reason": reason}))
@@ -692,7 +692,7 @@ class Worker:
 
     def _pool_items(self) -> set[str]:
         """The build-to-order Items with a parts list and their parts."""
-        parts = {p.item_code for parts in self._parts_lists.values() for p in parts}
+        parts = {p.item_code for pl in self._parts_lists.values() for p in pl.parts}
         return set(self._parts_lists) | parts
 
     def _order_due(self, order_id: str, now: datetime) -> bool:
@@ -758,7 +758,8 @@ class Worker:
                 list(dict.fromkeys([*codes, *sorted(pool)])),
                 self._config.warehouse,
             )
-            pooled = compute_build_to_order(self._parts_lists, bins, demand, by_item)
+            parts = {code: pl.parts for code, pl in self._parts_lists.items()}
+            pooled = compute_build_to_order(parts, bins, demand, by_item)
         self._watch_pool_unmirrored(pool, by_item, bindings, codes, now)
         last_pushed = last_pushed_values(self._connection)
         computed: list[_Computed] = []
