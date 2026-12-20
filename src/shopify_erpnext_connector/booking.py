@@ -1729,7 +1729,8 @@ _CLOSED = "Closed"
 _SET_VALUE = "frappe.client.set_value"
 # The record entries of a placement's booking, and the key of their map of
 # line item ID to the item code booked.
-_PLACED = ("booked", "would book")
+BOOKED_RECORD_ACTION = "booked"
+_PLACED = (BOOKED_RECORD_ACTION, "would book")
 PLACED_LINE_ITEMS = "line items"
 # What dry-run names the Sales Order it has not made.
 _DRY_RUN_SALES_ORDER = "the order's Sales Order"
@@ -3242,7 +3243,7 @@ class _Booking:
                 Problem(ProblemKind.ORDER_VAT_ID, order.order_id, details, documents),
             )
         detail |= {"sales order": sales_order, "sales invoice": invoice}
-        return _Done("booked", detail, sales_order, invoice, notices)
+        return _Done(BOOKED_RECORD_ACTION, detail, sales_order, invoice, notices)
 
     def _pay(self, order: StoredOrder, event: StoredEvent) -> _Done:
         kind, status = event.kind, event.state
