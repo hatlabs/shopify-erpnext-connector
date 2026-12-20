@@ -173,6 +173,22 @@ class Part:
     per_unit: Fraction
 
 
+def used_as_parts(parts_lists: Mapping[str, Sequence[Part]]) -> dict[str, list[str]]:
+    """Each build-to-order item that another's parts list holds, with the
+    items whose lists hold it, sorted.
+
+    Such an item is counted as a part only: its finished units cover the
+    other item's orders, so selling them on its own term as well would offer
+    them twice.
+    """
+    users: dict[str, list[str]] = {}
+    for user, parts in sorted(parts_lists.items()):
+        for part in parts:
+            if part.item_code in parts_lists:
+                users.setdefault(part.item_code, []).append(user)
+    return users
+
+
 def compute_build_to_order(
     parts_lists: Mapping[str, Sequence[Part]],
     bins: Mapping[str, BinQuantities],

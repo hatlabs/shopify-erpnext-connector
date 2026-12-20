@@ -1485,6 +1485,31 @@ def test_an_unexpected_bom_row_is_a_problem_and_sells_finished_stock(
     assert world.shopify.available(1) == 2
 
 
+def test_a_ticked_part_of_a_ticked_item_lists_what_its_orders_leave(
+    world: World,
+) -> None:
+    world.bind(1, reserved=5)
+    world.bind(2, actual=5)
+    world.part(PART, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(2): 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    world.erpnext.add_sales_order_line(1, item_code(1), 5)
+
+    world.worker.run_pass(NOW)
+
+    problem = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(2))
+    assert problem is not None
+    assert f"part of {item_code(1)}" in problem.details["Reason"]
+    assert (world.shopify.available(1), world.shopify.available(2)) == (0, 0)
+    assert world.problem(ProblemKind.OVERSELL, variant_id(1)) is None
+
+    world.erpnext.items[0]["build_to_order"] = 0
+    world.worker.run_pass(NOW + FULL_PASS_INTERVAL)
+
+    assert world.open_of(ProblemKind.BUILD_TO_ORDER_UNUSABLE) == []
+    assert world.shopify.available(2) == 8
+
+
 def test_unticking_an_item_closes_its_problem(world: World) -> None:
     world.bind(1, actual=2)
     world.erpnext.mark_build_to_order(item_code(1), {})

@@ -215,18 +215,22 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         title="Build-to-order item without a usable parts list",
         subject_label="Item",
         what_is_wrong=(
-            "The Item is marked Build to order, but the connector cannot read "
-            "its parts from ERPNext: it has no active default BOM, the BOM has "
-            "no stock parts, or the connector's ERPNext user cannot read the "
-            "BOM or its parts' Items. Until it can, the Item's Shopify quantity "
-            "counts its finished stock only, as for an Item not marked Build "
-            "to order."
+            "The Item is marked Build to order, but the connector cannot use "
+            "its parts list: the Reason says whether it has no active default "
+            "BOM, the BOM has no stock parts, the connector's ERPNext user "
+            "cannot read the BOM or its parts' Items, ERPNext answered with an "
+            "error or a row the connector does not expect, or other Items "
+            "marked Build to order use the Item as a part. Until it can, the "
+            "Item's Shopify quantity counts its finished stock only, as for an "
+            "Item not marked Build to order; an Item used as a part sells what "
+            "is left of its pool, as a part does."
         ),
         how_it_resolves=(
             "The problem closes once the Item has a submitted, active default "
             "BOM with at least one stock part, readable by the connector's "
-            "ERPNext user, or once the Item is no longer marked Build to "
-            f"order. {_FULL_PASS}, and from then on counts what the parts allow."
+            "ERPNext user, and no other Item marked Build to order uses it as "
+            "a part, or once the Item is no longer marked Build to order. "
+            f"{_FULL_PASS}, and from then on counts what the parts allow."
         ),
     ),
     ProblemKind.ORDER_ACCESS: KindText(

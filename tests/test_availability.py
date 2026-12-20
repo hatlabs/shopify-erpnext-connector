@@ -20,6 +20,7 @@ from shopify_erpnext_connector.availability import (
     fetch_bins,
     fetch_build_to_order_items,
     fetch_parts_list,
+    used_as_parts,
 )
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 
@@ -422,6 +423,25 @@ def test_the_explanation_names_the_limiting_part_and_its_pool() -> None:
         "old_formula": -1,
     }
     assert result[PART].explanation()["pool"] == 8
+
+
+def test_a_build_to_order_item_in_anothers_parts_list_is_used_by_it() -> None:
+    lists = {X: one_each(Y, PART), Y: one_each(PART), "TEST-BTO-Z": one_each(Y)}
+
+    assert used_as_parts(lists) == {Y: [X, "TEST-BTO-Z"]}
+
+
+def test_siblings_sharing_a_part_use_no_build_to_order_item() -> None:
+    assert used_as_parts({X: one_each(PART), Y: one_each(PART)}) == {}
+
+
+def test_a_sub_assembly_counted_as_a_part_lists_what_anothers_orders_leave() -> None:
+    bins = {X: bin_of(reserved=5), Y: bin_of(actual=5)}
+
+    result = build({X: one_each(Y)}, bins, demand={X: 5})
+
+    assert (result[X].sellable, result[Y].sellable) == (0, 0)
+    assert result[X].shortfall == 0
 
 
 class Recorder:

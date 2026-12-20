@@ -13,10 +13,12 @@ A full pass also rebuilds, in memory, the parts list of each bound Item
 marked build-to-order, so a ticked flag or a BOM change takes effect within
 the hour. A parts list that cannot be built or read is a problem and the
 Item gets the finished-stock value. ERPNext failing or unreachable during
-those reads ends the full pass instead, with every last list kept. The
-build-to-order Items and their parts share one pool, so a Bin change of any
-of them marks all of them dirty, and so does a change in the unmirrored
-Shopify units of one of them, noticed whenever a pass reads the open orders.
+those reads ends the full pass instead, with every last list kept. A
+build-to-order Item that another's parts list holds is a problem as well,
+and counts as a part only. The build-to-order Items and their parts share
+one pool, so a Bin change of any of them marks all of them dirty, and so
+does a change in the unmirrored Shopify units of one of them, noticed
+whenever a pass reads the open orders.
 
 The whole pass holds the writer lock, so a CLI mutation never interleaves
 with a pass's reads and writes. Dry-run is read once at the start of a pass,
@@ -85,6 +87,7 @@ from shopify_erpnext_connector.availability import (
     fetch_bins,
     fetch_build_to_order_items,
     fetch_parts_list,
+    used_as_parts,
 )
 from shopify_erpnext_connector.backup import (
     backup_directory,
@@ -673,6 +676,10 @@ class Worker:
                     raise
                 reason = f"The connector cannot read its parts list: {error}"
                 found.append(Problem(kind, code, {"Reason": reason}))
+        for code, users in used_as_parts(lists).items():
+            del lists[code]
+            reason = f"It is a part of {', '.join(users)}, also marked Build to order"
+            found.append(Problem(kind, code, {"Reason": reason}))
         self._parts_lists = lists
         record_check(self._connection, kind, found, now)
 
