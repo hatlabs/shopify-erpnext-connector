@@ -641,10 +641,11 @@ class Worker:
 
     def _next_backoff(self, previous: _Backoff | None, now: datetime) -> _Backoff:
         failures = 1 if previous is None else previous.failures + 1
-        wait = min(
-            self._config.worker.poll_interval * 2 ** (failures - 1),
-            MAX_RETRY_BACKOFF,
-        )
+        poll = self._config.worker.poll_interval
+        factor = 2 ** (failures - 1)
+        # Compared as numbers: an uncapped wait overflows timedelta after ~45 failures.
+        capped = factor >= MAX_RETRY_BACKOFF / poll
+        wait = MAX_RETRY_BACKOFF if capped else poll * factor
         return _Backoff(failures, now + wait)
 
     def _compute(

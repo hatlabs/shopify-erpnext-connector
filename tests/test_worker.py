@@ -878,6 +878,23 @@ def test_the_retry_wait_doubles_up_to_the_cap(world: World) -> None:
     assert last - NOW < FULL_PASS_INTERVAL
 
 
+def test_the_retry_wait_stays_at_the_cap_however_many_failures(world: World) -> None:
+    world.bind(1, actual=3, available=0)
+    world.shopify.rejects[inventory_item_id(1)] = REJECTED_CODE
+    world.worker.run_pass(NOW)
+    last = NOW
+    wait = POLL
+    # An uncapped wait of 2**45 polls no longer fits in a timedelta.
+    failures = 60
+
+    for _ in range(failures):
+        last += wait
+        wait = min(2 * wait, MAX_RETRY_BACKOFF)
+        world.shopify.mutations.clear()
+        world.worker.run_pass(last)
+        assert inventory_item_id(1) in sent_items(world)
+
+
 def test_a_full_pass_retries_a_variant_waiting_on_its_backoff(
     world: World,
 ) -> None:
