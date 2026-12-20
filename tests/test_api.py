@@ -3158,6 +3158,24 @@ def test_work_orders_go_on_and_off_audited_and_shown_in_status(
     assert status["work_orders_since"] is None
 
 
+def test_work_orders_on_while_on_with_orders_off_changes_nothing(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    work_order_permissions(documents)
+    orders_on(store)
+    post_work_orders(client, True)
+    orders_mode(store, OrderMode.OFF)
+    reads = len(documents.requests)
+
+    again = post_work_orders(client, True)
+
+    assert again.status_code == 200
+    assert again.json()["changed"] is False
+    assert again.json()["work_orders_since"] == utc_timestamp(NOW)
+    assert len(documents.requests) == reads
+    assert [row[1] for row in audit_rows(store)] == ["work-orders"]
+
+
 def test_work_orders_set_to_their_state_change_and_audit_nothing(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:

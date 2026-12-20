@@ -620,6 +620,22 @@ def test_work_orders_check_starts_no_read_after_a_slow_one_passes_the_deadline()
     assert len(erpnext.requests) == 1
 
 
+def test_work_orders_check_reads_no_roles_after_the_deadline() -> None:
+    erpnext = work_orders(existing=False)
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.05)
+        return erpnext(request)
+
+    http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(slow))
+    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _s: None)
+
+    with pytest.raises(ReadDeadlinePassed):
+        check_work_order_setup(client, time.monotonic() + 0.02)
+
+    assert len(erpnext.requests) == 1
+
+
 def test_work_orders_server_error_is_not_a_setup_refusal() -> None:
     def failing(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={})
