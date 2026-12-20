@@ -31,6 +31,8 @@ from shopify_erpnext_connector.worker import PassResult
 SHOP_DOMAIN = "example.myshopify.com"
 LOCATION_ID = "gid://shopify/Location/1234567890"
 ERPNEXT_URL = "https://erpnext.example.com"
+_HAS_PERMISSION = "frappe.client.has_permission"
+_GET_CURRENT_USER_ROLES = "frappe.core.doctype.user.user.get_current_user_roles"
 WAREHOUSE = "Stores - TEST"
 POLL_INTERVAL = timedelta(seconds=5)
 PUSH_STALE_AFTER = timedelta(minutes=30)
@@ -156,7 +158,9 @@ class FakeErpNext:
     None the list answers and drops the field from its rows instead.
     Its desk metadata lists each doctype's `fields`, with `connector_key`
     carrying the properties in `key_field`; `meta_status` answers a
-    doctype's metadata with an error status instead.
+    doctype's metadata with an error status instead. `has_permission`
+    answers for an existing record whether `granted` holds its doctype and
+    the permission type, and 404 for any other; the user's roles are `roles`.
     """
 
     def __init__(self, orders: OrdersConfig) -> None:
@@ -209,10 +213,16 @@ class FakeErpNext:
         for doctype, rows in self.records.items():
             if doctype in self.fields:
                 self.fields[doctype] |= {key for row in rows.values() for key in row}
+        self.granted: set[tuple[str, str]] = set()
+        self.roles: list[str] = ["Stock User", "Inbox User", "All"]
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.url.path == f"/api/method/{_HAS_PERMISSION}":
+            return self._has_permission(request)
+        if request.url.path == f"/api/method/{_GET_CURRENT_USER_ROLES}":
+            return httpx.Response(200, json={"message": self.roles})
         if request.url.path.startswith("/api/method/"):
             return self._meta(request)
         doctype = unquote(request.url.path.removeprefix("/api/resource/"))
@@ -238,6 +248,15 @@ class FakeErpNext:
                 ]
             },
         )
+
+    def _has_permission(self, request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        params = request.url.params
+        doctype = params["doctype"]
+        if params["docname"] not in self.records.get(doctype, {}):
+            return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
+        granted = (doctype, params["perm_type"]) in self.granted
+        return httpx.Response(200, json={"message": {"has_permission": granted}})
 
     def _meta(self, request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"

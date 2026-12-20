@@ -173,7 +173,7 @@ class AcceptRefused(Exception):
 
 
 class ReadDeadlinePassed(Exception):
-    """Reading the order's documents from ERPNext took past its deadline."""
+    """Reading ERPNext took past its deadline."""
 
 
 def reconcile_orders(
@@ -726,7 +726,7 @@ def _check_payment(
         raise AcceptRefused(f"{label}: no live document stands for it{advice}")
     if not invoices:
         return
-    _check_deadline(deadline)
+    check_deadline(deadline)
     references = erpnext.get_doc(_PAYMENT_ENTRY, payment.name).get("references")
     rows = references if isinstance(references, list) else []
     if not any(
@@ -742,7 +742,7 @@ def _check_payment(
         )
 
 
-def _check_deadline(deadline: float | None) -> None:
+def check_deadline(deadline: float | None) -> None:
     if deadline is not None and time.monotonic() >= deadline:
         raise ReadDeadlinePassed
 
@@ -804,7 +804,7 @@ def _rows(
     unique = sorted(set(values))
     rows: list[Document] = []
     for start in range(0, len(unique), CHUNK_SIZE):
-        _check_deadline(deadline)
+        check_deadline(deadline)
         rows += erpnext.get_list(
             doctype,
             fields=fields,
