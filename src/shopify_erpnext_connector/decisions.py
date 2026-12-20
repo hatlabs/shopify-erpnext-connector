@@ -18,6 +18,7 @@ from shopify_erpnext_connector.availability import (
     RESERVED_QTY_FOR_PRODUCTION,
     SELLABLE,
     UNMIRRORED,
+    ExplanationValue,
 )
 from shopify_erpnext_connector.numeric import is_integer, is_number
 from shopify_erpnext_connector.store import transaction, utc_timestamp
@@ -30,13 +31,14 @@ PUSHED_ACTION = "pushed"
 class Decision:
     """The last computation for a variant, as stored in its decision record.
 
-    `explanation` holds the Bin quantities and the values computed from them.
+    `explanation` holds the Bin quantities and the values computed from them,
+    and for a build-to-order item the code of its limiting part.
     `note` says when Shopify's value differed from what the connector last
     pushed, that is, it was changed outside the connector.
     """
 
     item_code: str
-    explanation: Mapping[str, float | int]
+    explanation: Mapping[str, ExplanationValue]
     shopify_available: int | None
     last_pushed: int | None
     action: str
@@ -116,7 +118,7 @@ def comparison_report(connection: sqlite3.Connection) -> list[ReportRow]:
     for variant_id, record in rows:
         decision = _decode(record)
         explanation = decision.explanation
-        computed = int(explanation[SELLABLE])
+        computed = int(_number(explanation, SELLABLE))
         pushed = decision.action == PUSHED_ACTION
         report.append(
             ReportRow(
@@ -124,15 +126,24 @@ def comparison_report(connection: sqlite3.Connection) -> list[ReportRow]:
                 item_code=decision.item_code,
                 shopify_available=computed if pushed else decision.shopify_available,
                 computed=computed,
-                old_formula=int(explanation[OLD_FORMULA]),
-                actual_qty=explanation[ACTUAL_QTY],
-                reserved_qty=explanation[RESERVED_QTY],
-                reserved_qty_for_production=explanation[RESERVED_QTY_FOR_PRODUCTION],
-                planned_qty=explanation[PLANNED_QTY],
-                unmirrored=int(explanation[UNMIRRORED]),
+                old_formula=int(_number(explanation, OLD_FORMULA)),
+                actual_qty=_number(explanation, ACTUAL_QTY),
+                reserved_qty=_number(explanation, RESERVED_QTY),
+                reserved_qty_for_production=_number(
+                    explanation, RESERVED_QTY_FOR_PRODUCTION
+                ),
+                planned_qty=_number(explanation, PLANNED_QTY),
+                unmirrored=int(_number(explanation, UNMIRRORED)),
             )
         )
     return report
+
+
+def _number(explanation: Mapping[str, ExplanationValue], key: str) -> float | int:
+    value = explanation[key]
+    if isinstance(value, str):
+        raise ValueError(f"decision record: {key} is not a quantity")
+    return value
 
 
 def _encode(decision: Decision) -> str:
@@ -154,7 +165,8 @@ def _decode(record: str) -> Decision:
         raise ValueError("decision record: not an object")
     explanation = data.get("explanation")
     if not isinstance(explanation, dict) or not all(
-        isinstance(k, str) and is_number(v) for k, v in explanation.items()
+        isinstance(k, str) and (is_number(v) or isinstance(v, str))
+        for k, v in explanation.items()
     ):
         raise ValueError("decision record: malformed explanation")
     item_code = data.get("item_code")

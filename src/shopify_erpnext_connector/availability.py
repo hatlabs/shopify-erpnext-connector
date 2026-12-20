@@ -7,12 +7,25 @@ reservations and unmirrored Shopify orders, beyond what stock on hand and
 planned production leave once Work Orders have taken their reservations.
 Planned production is not sellable, but it does cover demand. Work Orders
 reserving more than there is raise no shortfall by themselves.
+
+A build-to-order item also sells what its parts allow, from one pool of
+parts shared by every build-to-order item and by the parts sold on their
+own. Its own term counts its open demand in place of the Bin's reservations
+and adds its planned output, so booking a Sales Order, submitting a Work
+Order and booking its Manufacture entry each leave the sellable values as
+they were. An item whose own term is negative takes the missing units' parts
+from the pool before anything else is counted. Its buildable count is never
+below minus its planned output: a part deficit cuts only an item's own
+planned output, never finished units on the shelf. A part's own oversell
+keeps the finished-stock rule, so a Work Order's reservation alone is never
+an oversell on the part's listing.
 """
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
+from fractions import Fraction
 
 from shopify_erpnext_connector.custom_fields import INVENTORY_FIELDS, field_problems
 from shopify_erpnext_connector.erpnext import (
@@ -34,6 +47,15 @@ UNMIRRORED = "unmirrored"
 SELLABLE = "sellable"
 SHORTFALL = "shortfall"
 OLD_FORMULA = "old_formula"
+DEMAND = "demand"
+OWN_TERM = "own_term"
+LIMITING_PART = "limiting_part"
+LIMITING_PART_POOL = "limiting_part_pool"
+BUILDABLE = "buildable"
+POOL = "pool"
+
+# A decision record's explanation value: a quantity, or the limiting part's code.
+ExplanationValue = float | int | str
 
 BIN_FIELDS = (
     "item_code",
@@ -70,7 +92,8 @@ class Sellable:
 
     `shortfall` is the order demand that stock and planned production leave
     uncovered after Work Order reservations, 0 when there is no oversell.
-    `old_formula` is what ecommerce-integrations would push.
+    `old_formula` is what ecommerce-integrations would push. `pooled` holds
+    the shared pool's figures for a build-to-order item or one of its parts.
     """
 
     bin: BinQuantities
@@ -78,14 +101,16 @@ class Sellable:
     sellable: int
     shortfall: int
     old_formula: int
+    pooled: Mapping[str, ExplanationValue] = field(default_factory=dict)
 
-    def explanation(self) -> dict[str, float | int]:
+    def explanation(self) -> dict[str, ExplanationValue]:
         return {
             ACTUAL_QTY: self.bin.actual,
             RESERVED_QTY: self.bin.reserved,
             RESERVED_QTY_FOR_PRODUCTION: self.bin.reserved_for_production,
             PLANNED_QTY: self.bin.planned,
             UNMIRRORED: self.unmirrored,
+            **self.pooled,
             SELLABLE: self.sellable,
             SHORTFALL: self.shortfall,
             OLD_FORMULA: self.old_formula,
@@ -114,9 +139,147 @@ def compute_sellable(bin: BinQuantities, unmirrored: int) -> Sellable:
         unmirrored=unmirrored,
         sellable=max(0, math.floor(free)),
         shortfall=max(0, math.ceil(uncovered)),
-        # ecommerce-integrations pushes cint(actual) - cint(reserved).
-        old_formula=int(bin.actual) - int(bin.reserved),
+        old_formula=_old_formula(bin),
     )
+
+
+def _old_formula(bin: BinQuantities) -> int:
+    # ecommerce-integrations pushes cint(actual) - cint(reserved).
+    return int(bin.actual) - int(bin.reserved)
+
+
+@dataclass(frozen=True)
+class Part:
+    """A stock part of a build-to-order item and how much one unit takes."""
+
+    item_code: str
+    per_unit: Fraction
+
+
+def compute_build_to_order(
+    parts_lists: Mapping[str, Sequence[Part]],
+    bins: Mapping[str, BinQuantities],
+    demand: Mapping[str, Decimal],
+    unmirrored: Mapping[str, int],
+) -> dict[str, Sellable]:
+    """The sellable stock of each build-to-order item in `parts_lists` and of
+    each of their parts, against one shared pool of parts.
+
+    `demand` is each build-to-order item's open demand, `unmirrored` the
+    unmirrored Shopify units per item code. Exact fractions keep a per-unit
+    quantity such as 2/3 from losing a unit to rounding.
+    """
+    pool = {
+        part.item_code: _pool(bins[part.item_code], unmirrored.get(part.item_code, 0))
+        for parts in parts_lists.values()
+        for part in parts
+    }
+    own = {
+        code: _own_term(bins[code], _exact(demand.get(code, Decimal(0))))
+        - unmirrored.get(code, 0)
+        for code in parts_lists
+    }
+    taken = {code: max(Fraction(0), -term) for code, term in own.items()}
+    for code, parts in parts_lists.items():
+        for part in parts:
+            pool[part.item_code] -= taken[code] * part.per_unit
+
+    results: dict[str, Sellable] = {}
+    for code, pooled in pool.items():
+        phase_a = compute_sellable(bins[code], unmirrored.get(code, 0))
+        results[code] = Sellable(
+            bin=bins[code],
+            unmirrored=unmirrored.get(code, 0),
+            sellable=max(0, math.floor(pooled)),
+            shortfall=phase_a.shortfall,
+            old_formula=phase_a.old_formula,
+            pooled={POOL: _shown(pooled)},
+        )
+    for code, parts in parts_lists.items():
+        results[code] = _build_to_order_sellable(
+            code,
+            parts,
+            bins[code],
+            _exact(demand.get(code, Decimal(0))),
+            unmirrored.get(code, 0),
+            own[code],
+            taken[code],
+            pool,
+        )
+    return results
+
+
+def _build_to_order_sellable(
+    code: str,
+    parts: Sequence[Part],
+    bin: BinQuantities,
+    demand: Fraction,
+    unmirrored: int,
+    own: Fraction,
+    taken: Fraction,
+    pool: Mapping[str, Fraction],
+) -> Sellable:
+    planned = _exact(quantity(bin.planned))
+    limiting, raw = min(
+        ((part, math.floor(pool[part.item_code] / part.per_unit)) for part in parts),
+        key=lambda counted: (counted[1], counted[0].item_code),
+    )
+    buildable = max(raw, -math.floor(planned))
+    # What the parts allowed before this item's own uncovered demand took its
+    # share: they back its planned output first, then cover its orders.
+    before = min(
+        math.floor(pool[part.item_code] / part.per_unit + taken) for part in parts
+    )
+    backed_planned = max(Fraction(0), planned + min(0, before))
+    finished = _exact(quantity(bin.actual)) - _exact(
+        quantity(bin.reserved_for_production)
+    )
+    covered = max(Fraction(0), finished + backed_planned) + max(0, before)
+    return Sellable(
+        bin=bin,
+        unmirrored=unmirrored,
+        sellable=max(0, math.floor(max(Fraction(0), own)) + buildable),
+        shortfall=max(0, math.ceil(demand + unmirrored - covered)),
+        old_formula=_old_formula(bin),
+        pooled={
+            DEMAND: _shown(demand),
+            OWN_TERM: _shown(own),
+            LIMITING_PART: limiting.item_code,
+            LIMITING_PART_POOL: _shown(pool[limiting.item_code]),
+            BUILDABLE: buildable,
+        },
+    )
+
+
+def _pool(bin: BinQuantities, unmirrored: int) -> Fraction:
+    """A part's stock that neither its own orders nor Work Orders hold, not
+    floored: a deficit lowers what the parts allow every item using it."""
+    free = (
+        quantity(bin.actual)
+        - quantity(bin.reserved)
+        - quantity(bin.reserved_for_production)
+    )
+    return _exact(free) - unmirrored
+
+
+def _own_term(bin: BinQuantities, demand: Fraction) -> Fraction:
+    """Finished stock and planned output less open demand and production
+    reservations, before unmirrored orders."""
+    return (
+        _exact(quantity(bin.actual))
+        - demand
+        - _exact(quantity(bin.reserved_for_production))
+        + _exact(quantity(bin.planned))
+    )
+
+
+def _exact(value: Decimal) -> Fraction:
+    return Fraction(value)
+
+
+def _shown(value: Fraction) -> float | int:
+    """A quantity as the decision record stores it."""
+    return value.numerator if value.denominator == 1 else float(value)
 
 
 class WarehouseError(Exception):

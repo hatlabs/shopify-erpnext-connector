@@ -1,5 +1,7 @@
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal
+from fractions import Fraction
 
 import httpx
 import pytest
@@ -8,6 +10,9 @@ from helpers import ERPNEXT_URL, make_config
 from shopify_erpnext_connector.availability import (
     BIN_CHUNK_SIZE,
     BinQuantities,
+    Part,
+    Sellable,
+    compute_build_to_order,
     compute_sellable,
     fetch_bins,
 )
@@ -163,6 +168,255 @@ def test_explanation_lists_the_quantities_used() -> None:
         "shortfall": 0,
         "old_formula": 3,
     }
+
+
+# Build-to-order items and their parts
+
+X, Y = "TEST-BTO-X", "TEST-BTO-Y"
+PART, OTHER_PART = "TEST-PART-1", "TEST-PART-2"
+
+
+def one_each(*codes: str) -> tuple[Part, ...]:
+    return tuple(Part(code, Fraction(1)) for code in codes)
+
+
+def build(
+    lists: Mapping[str, Sequence[Part]],
+    bins: Mapping[str, BinQuantities],
+    demand: Mapping[str, float] | None = None,
+    unmirrored: Mapping[str, int] | None = None,
+) -> dict[str, Sellable]:
+    return compute_build_to_order(
+        lists,
+        bins,
+        {code: Decimal(str(qty)) for code, qty in (demand or {}).items()},
+        unmirrored or {},
+    )
+
+
+def test_no_finished_stock_sells_what_the_parts_allow() -> None:
+    result = build({X: one_each(PART)}, {X: bin_of(), PART: bin_of(actual=4)})
+
+    assert result[X].sellable == 4
+
+
+def test_finished_stock_adds_to_what_the_parts_allow() -> None:
+    result = build({X: one_each(PART)}, {X: bin_of(actual=2), PART: bin_of(actual=4)})
+
+    assert result[X].sellable == 6
+
+
+def test_the_scarcest_part_limits_the_buildable_count() -> None:
+    lists = {X: (Part(PART, Fraction(2)), Part(OTHER_PART, Fraction(1)))}
+    bins = {X: bin_of(), PART: bin_of(actual=7), OTHER_PART: bin_of(actual=5)}
+
+    result = build(lists, bins)
+
+    assert result[X].sellable == 3
+
+
+def test_siblings_sharing_a_part_each_show_the_whole_pool() -> None:
+    lists = {X: one_each(PART), Y: one_each(PART)}
+    bins = {X: bin_of(), Y: bin_of(), PART: bin_of(actual=5)}
+
+    result = build(lists, bins)
+
+    assert (result[X].sellable, result[Y].sellable) == (5, 5)
+
+
+def test_a_siblings_order_without_a_work_order_takes_from_the_pool() -> None:
+    lists = {X: one_each(PART), Y: one_each(PART)}
+    bins = {X: bin_of(), Y: bin_of(reserved=1), PART: bin_of(actual=5)}
+
+    result = build(lists, bins, demand={Y: 1})
+
+    assert (result[X].sellable, result[Y].sellable) == (4, 4)
+
+
+def test_a_siblings_unmirrored_order_takes_from_the_pool() -> None:
+    lists = {X: one_each(PART), Y: one_each(PART)}
+    bins = {X: bin_of(), Y: bin_of(), PART: bin_of(actual=5)}
+
+    result = build(lists, bins, unmirrored={Y: 1})
+
+    assert (result[X].sellable, result[Y].sellable) == (4, 4)
+
+
+def test_a_part_sold_on_its_own_shows_what_build_demand_leaves() -> None:
+    bins = {X: bin_of(reserved=1), PART: bin_of(actual=3)}
+
+    result = build({X: one_each(PART)}, bins, demand={X: 1})
+
+    assert result[PART].sellable == 2
+    assert result[PART].shortfall == 0
+
+
+def test_an_unmirrored_order_of_a_part_lowers_the_buildable_count() -> None:
+    bins = {X: bin_of(), PART: bin_of(actual=3)}
+
+    result = build({X: one_each(PART)}, bins, unmirrored={PART: 1})
+
+    assert result[X].sellable == 2
+    assert result[PART].sellable == 2
+
+
+def test_a_parts_own_sales_orders_lower_the_buildable_count() -> None:
+    bins = {X: bin_of(), PART: bin_of(actual=3, reserved=1)}
+
+    result = build({X: one_each(PART)}, bins)
+
+    assert result[X].sellable == 2
+
+
+def test_a_work_order_counts_only_what_its_parts_can_become() -> None:
+    # A Work Order for 5 reserves 5 parts of the 3 in stock.
+    bins = {X: bin_of(planned=5), PART: bin_of(actual=3, reserved_for_production=5)}
+
+    result = build({X: one_each(PART)}, bins)
+
+    assert result[X].sellable == 3
+
+
+def test_a_siblings_short_work_order_never_hides_finished_units() -> None:
+    lists = {X: one_each(PART), Y: one_each(PART)}
+    bins = {
+        X: bin_of(planned=2),
+        Y: bin_of(actual=2),
+        PART: bin_of(reserved_for_production=2),
+    }
+
+    result = build(lists, bins)
+
+    assert result[Y].sellable == 2
+    assert result[X].sellable == 0
+
+
+def test_the_buildable_count_is_floored_after_dividing() -> None:
+    # 26.4 m of wire per BOM of 80 units: 0.33 m per unit.
+    wire = Part(PART, Fraction(Decimal("26.4")) / 80)
+    bins = {X: bin_of(), PART: bin_of(actual=0.99)}
+
+    result = build({X: (wire,)}, bins)
+
+    assert result[X].sellable == 3
+
+
+def test_a_third_per_unit_is_not_lost_to_rounding() -> None:
+    part = Part(PART, Fraction(2, 3))
+    bins = {X: bin_of(), PART: bin_of(actual=2)}
+
+    assert build({X: (part,)}, bins)[X].sellable == 3
+
+
+@pytest.mark.parametrize(
+    ("step", "x_bin", "part_bin", "demand", "unmirrored"),
+    [
+        ("sold in Shopify", bin_of(), bin_of(actual=3), 0, 1),
+        ("Sales Order booked", bin_of(reserved=1), bin_of(actual=3), 1, 0),
+        (
+            "Work Order submitted",
+            bin_of(reserved=1, planned=1),
+            bin_of(actual=3, reserved_for_production=1),
+            1,
+            0,
+        ),
+        ("Manufacture booked", bin_of(actual=1, reserved=1), bin_of(actual=2), 1, 0),
+        ("Delivery Note submitted", bin_of(), bin_of(actual=2), 0, 0),
+    ],
+)
+def test_each_step_of_an_orders_lifecycle_keeps_the_values(
+    step: str,
+    x_bin: BinQuantities,
+    part_bin: BinQuantities,
+    demand: float,
+    unmirrored: int,
+) -> None:
+    # One unit of X sold from parts for 3: Shopify shows 2 from the sale on.
+    lists = {X: one_each(PART), Y: one_each(PART)}
+    bins = {X: x_bin, Y: bin_of(), PART: part_bin}
+
+    result = build(lists, bins, demand={X: demand}, unmirrored={X: unmirrored})
+
+    assert (result[X].sellable, result[Y].sellable, result[PART].sellable) == (
+        2,
+        2,
+        2,
+    ), step
+    assert result[X].shortfall == 0, step
+
+
+def test_an_order_whose_work_order_is_short_of_parts_is_an_oversell() -> None:
+    bins = {
+        X: bin_of(reserved=1, planned=1),
+        PART: bin_of(reserved_for_production=1),
+    }
+
+    result = build({X: one_each(PART)}, bins, demand={X: 1})
+
+    assert result[X].shortfall == 1
+    assert result[PART].shortfall == 0
+
+
+def test_demand_beyond_what_the_parts_allow_is_an_oversell() -> None:
+    bins = {X: bin_of(), PART: bin_of(actual=1)}
+
+    result = build({X: one_each(PART)}, bins, demand={X: 2}, unmirrored={X: 1})
+
+    assert result[X].shortfall == 2
+    assert result[X].sellable == 0
+
+
+def test_a_backed_work_order_and_a_short_order_count_their_deficit_once() -> None:
+    # One order has a Work Order whose parts are reserved; the other has none
+    # and no parts are left for it.
+    bins = {
+        X: bin_of(reserved=2, planned=1),
+        PART: bin_of(actual=1, reserved_for_production=1),
+    }
+
+    assert build({X: one_each(PART)}, bins, demand={X: 2})[X].shortfall == 1
+
+
+def test_demand_within_finished_stock_and_parts_is_no_oversell() -> None:
+    bins = {X: bin_of(actual=1), PART: bin_of(actual=2)}
+
+    assert build({X: one_each(PART)}, bins, demand={X: 3})[X].shortfall == 0
+
+
+def test_a_parts_own_oversell_keeps_the_finished_stock_rule() -> None:
+    bins = {X: bin_of(), PART: bin_of(actual=1, reserved=1)}
+
+    result = build({X: one_each(PART)}, bins, unmirrored={PART: 1})
+
+    assert result[PART].shortfall == 1
+
+
+def test_the_explanation_names_the_limiting_part_and_its_pool() -> None:
+    lists = {X: (Part(PART, Fraction(1)), Part(OTHER_PART, Fraction(2)))}
+    bins = {
+        X: bin_of(actual=1, reserved=2),
+        PART: bin_of(actual=9),
+        OTHER_PART: bin_of(actual=7),
+    }
+
+    result = build(lists, bins, demand={X: 2})
+
+    assert result[X].explanation() == {
+        "actual_qty": 1,
+        "reserved_qty": 2,
+        "reserved_qty_for_production": 0,
+        "planned_qty": 0,
+        "unmirrored": 0,
+        "demand": 2,
+        "own_term": -1,
+        "limiting_part": OTHER_PART,
+        "limiting_part_pool": 5,
+        "buildable": 2,
+        "sellable": 2,
+        "shortfall": 0,
+        "old_formula": -1,
+    }
+    assert result[PART].explanation()["pool"] == 8
 
 
 class Recorder:
