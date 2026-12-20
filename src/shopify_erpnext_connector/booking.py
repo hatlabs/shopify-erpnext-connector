@@ -515,6 +515,12 @@ def address_body(
     }
 
 
+def _rate_fields(rate: Decimal | float) -> Document:
+    """An item row's rate. ERPNext replaces a zero rate with the item's
+    price list rate unless the row's price list rate is zero."""
+    return {"rate": float(rate)} | ({} if rate else {"price_list_rate": 0})
+
+
 def sales_order_body(
     placement: Placement,
     parties: Parties,
@@ -533,7 +539,7 @@ def sales_order_body(
             {
                 "item_code": line.item_code,
                 "qty": line.qty,
-                "rate": float(line.rate),
+                **_rate_fields(line.rate),
                 "warehouse": warehouse,
                 "delivery_date": posting_date,
             }
@@ -566,7 +572,7 @@ def sales_invoice_body(
             {
                 "item_code": line.item_code,
                 "qty": line.qty,
-                "rate": float(line.rate),
+                **_rate_fields(line.rate),
                 "income_account": orders.income_account,
                 "cost_center": orders.cost_center,
                 "sales_order": sales_order,
@@ -830,12 +836,10 @@ def plan_credit_note(
             kept = min(rate, slot.rate)
             lost += rate - kept
             counted[(slot.name, kept)] = counted.get((slot.name, kept), 0) + 1
-        for (name, rate), qty in counted.items():
-            # ERPNext prices a zero-rate stock row from the price list.
-            if rate > 0:
-                product_rows.append(
-                    ReturnRow(code, qty, rate, orders.income_account, by_name[name])
-                )
+        product_rows += [
+            ReturnRow(code, qty, rate, orders.income_account, by_name[name])
+            for (name, rate), qty in counted.items()
+        ]
     if over:
         raise BookingBlocked(over)
     rows = product_rows + rows
@@ -891,7 +895,7 @@ def credit_note_body(
             {
                 "item_code": row.item_code,
                 "qty": -row.qty,
-                "rate": float(row.rate),
+                **_rate_fields(row.rate),
                 "income_account": row.income_account,
                 "cost_center": orders.cost_center,
             }
@@ -1412,7 +1416,7 @@ def delivery_note_body(
             {
                 "item_code": row.item_code,
                 "qty": float(qty),
-                "rate": row.rate,
+                **_rate_fields(row.rate),
                 "warehouse": warehouse,
                 "against_sales_order": sales_order.name,
                 "so_detail": row.name,

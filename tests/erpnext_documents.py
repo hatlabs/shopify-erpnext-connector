@@ -20,8 +20,11 @@ than are left to return; its `discount_amount` takes the sign of its
 amounts. Submitted with `update_outstanding_for_self` off and within the
 original's outstanding, it lowers that; otherwise the flag is set and the
 return owes its own total. A Payment Entry is refused a positive allocation
-to a return. Names are synthetic; customer data comes from the synthetic
-order fixtures.
+to a return. A Sales Order, Sales Invoice or Delivery Note row that leaves
+`price_list_rate` unset takes its item's, if the item has one, and a zero
+rate gives way to a non-zero price list rate, as ERPNext prices rows; rows
+`update_child_qty_rate` adds are not priced. Names are synthetic; customer
+data comes from the synthetic order fixtures.
 """
 
 import json
@@ -49,6 +52,7 @@ _PREFIXES = {
     "Delivery Note": "DN",
 }
 _SELLING = ("Sales Order", "Sales Invoice")
+_PRICED = (*_SELLING, "Delivery Note")
 _CENT = Decimal("0.01")
 _SUBMITTED = 1
 _CANCELLED = 2
@@ -136,13 +140,21 @@ class FakeDocuments:
     requests: list[tuple[str, str]] = field(default_factory=list)
     hold: Callable[[], None] | None = None
 
-    def add_item(self, code: str, *, is_sales_item: int = 1) -> None:
+    def add_item(
+        self,
+        code: str,
+        *,
+        is_sales_item: int = 1,
+        price_list_rate: float | None = None,
+    ) -> None:
         self.items[code] = {
             "name": code,
             "item_code": code,
             "is_sales_item": is_sales_item,
             "disabled": 0,
         }
+        if price_list_rate is not None:
+            self.items[code]["price_list_rate"] = price_list_rate
 
     def of(self, doctype: str) -> list[Document]:
         return self.docs.get(doctype, [])
@@ -233,6 +245,8 @@ class FakeDocuments:
             for row in _rows(body)
         ):
             return httpx.Response(417, json=_CLOSED_BODY)
+        if doctype in _PRICED:
+            self._price(body)
         refused = self._refused(doctype, body)
         if refused is not None:
             return refused
@@ -250,6 +264,17 @@ class FakeDocuments:
             self.nameless[doctype] -= 1
             return _ok("data", {k: v for k, v in doc.items() if k != "name"})
         return _ok("data", doc)
+
+    def _price(self, body: Document) -> None:
+        """ERPNext's pricing of `body`'s rows: `set_missing_item_details`
+        fills an unset `price_list_rate`, and `calculate_item_rate` replaces
+        a zero rate unless the price list rate is zero."""
+        for row in _rows(body):
+            price = self.items.get(str(row["item_code"]), {}).get("price_list_rate")
+            if row.get("price_list_rate") is None and price is not None:
+                row["price_list_rate"] = price
+            if not row["rate"] and row.get("price_list_rate"):
+                row["rate"] = row["price_list_rate"]
 
     def _refused(self, doctype: str, body: Document) -> httpx.Response | None:
         """ERPNext's refusal of a return's rows or a refund's allocation."""
