@@ -230,7 +230,7 @@ Each was refused at insert, with HTTP 417 unless noted. Messages are shown witho
 
 ### The per-order cap
 
-`validate_work_order_against_so` sums the submitted Work Orders that have the Sales Order and the item, whether or not they name a line, and refuses one that would take the sum past the order's quantity of the item plus the allowance. Completed and Stopped Work Orders count at their qty and Closed ones at what they produced (read from code: `qty_against_sales_order`). Observed with the allowance at 0:
+`validate_work_order_against_so` sums the submitted Work Orders that have the Sales Order and the item, whether or not they name a line, leaving out a Production Plan's sub-assembly Work Orders (`production_plan_sub_assembly_item` set), and refuses one that would take the sum past the order's quantity of the item plus the allowance. A Closed Work Order counts at what it produced. Any other counts at its qty less its process loss, but at least at what it produced; the loss is the larger of its recorded `process_loss_qty` (unless `complete_work_order_based_on` is Manufactured Qty) and its Production Plan Item's loss percentage of qty, so a Work Order with no loss and no Production Plan counts at its qty (read from code: `qty_against_sales_order`). Observed with the allowance at 0:
 
 | Order qty | Work Orders already submitted for it | New Work Order | Result |
 |---|---|---|---|
