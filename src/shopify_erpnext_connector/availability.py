@@ -14,7 +14,9 @@ own. Its own term counts its open demand in place of the Bin's reservations
 and adds its planned output, so booking a Sales Order, submitting a Work
 Order and booking its Manufacture entry each leave the sellable values as
 they were. An item whose own term is negative takes the missing units' parts
-from the pool before anything else is counted. Its buildable count is never
+from the pool before anything else is counted. An item another's parts list
+holds has that deficit's share of it taken off its own term too, so demand
+beyond its finished stock reaches its parts. Its buildable count is never
 below minus its planned output: a part deficit cuts only an item's own
 planned output, never finished units on the shelf. A part's own oversell
 keeps the finished-stock rule, so a Work Order's reservation alone is never
@@ -26,6 +28,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
+from graphlib import TopologicalSorter
 
 from shopify_erpnext_connector.custom_fields import (
     BUILD_TO_ORDER_FIELD,
@@ -173,20 +176,34 @@ class Part:
     per_unit: Fraction
 
 
-def used_as_parts(parts_lists: Mapping[str, Sequence[Part]]) -> dict[str, list[str]]:
-    """Each build-to-order item that another's parts list holds, with the
-    items whose lists hold it, sorted.
+def in_cycles(parts_lists: Mapping[str, Sequence[Part]]) -> dict[str, list[str]]:
+    """Each build-to-order item whose parts list leads back to it through
+    other build-to-order items' lists, with the items of its cycle, sorted.
 
-    Such an item is counted as a part only: its finished units cover the
-    other item's orders, so selling them on its own term as well would offer
-    them twice.
+    ERPNext refuses such BOMs, but `compute_build_to_order` takes its items
+    users first and needs lists without a cycle.
     """
-    users: dict[str, list[str]] = {}
-    for user, parts in sorted(parts_lists.items()):
-        for part in parts:
-            if part.item_code in parts_lists:
-                users.setdefault(part.item_code, []).append(user)
-    return users
+    holds = {
+        code: {part.item_code for part in parts if part.item_code in parts_lists}
+        for code, parts in parts_lists.items()
+    }
+    reach = {code: _reachable(holds, code) for code in holds}
+    return {
+        code: sorted(other for other in reach[code] if code in reach[other])
+        for code in holds
+        if code in reach[code]
+    }
+
+
+def _reachable(holds: Mapping[str, set[str]], start: str) -> set[str]:
+    seen: set[str] = set()
+    waiting = list(holds[start])
+    while waiting:
+        code = waiting.pop()
+        if code not in seen:
+            seen.add(code)
+            waiting.extend(holds[code])
+    return seen
 
 
 def compute_build_to_order(
@@ -200,21 +217,37 @@ def compute_build_to_order(
 
     `demand` is each build-to-order item's open demand, `unmirrored` the
     unmirrored Shopify units per item code. Exact fractions keep a per-unit
-    quantity such as 2/3 from losing a unit to rounding.
+    quantity such as 2/3 from losing a unit to rounding. The lists hold no
+    cycle (see `in_cycles`).
+
+    An item another's list holds is taken after its users: what their
+    uncovered demand takes of it comes off its own term too, so a deficit
+    there takes its parts in turn.
     """
     pool = {
         part.item_code: _pool(bins[part.item_code], unmirrored.get(part.item_code, 0))
         for parts in parts_lists.values()
         for part in parts
     }
-    own = {
-        code: _own_term(bins[code], _exact(demand.get(code, Decimal(0))))
-        - unmirrored.get(code, 0)
-        for code in parts_lists
-    }
-    taken = {code: max(Fraction(0), -term) for code, term in own.items()}
-    for code, parts in parts_lists.items():
+    users: dict[str, list[tuple[str, Fraction]]] = {code: [] for code in parts_lists}
+    for user, parts in parts_lists.items():
         for part in parts:
+            if part.item_code in users:
+                users[part.item_code].append((user, part.per_unit))
+    users_first = TopologicalSorter(
+        {code: {user for user, _ in held_by} for code, held_by in users.items()}
+    ).static_order()
+    own: dict[str, Fraction] = {}
+    taken: dict[str, Fraction] = {}
+    for code in users_first:
+        drawn = sum((taken[user] * per for user, per in users[code]), Fraction(0))
+        own[code] = (
+            _own_term(bins[code], _exact(demand.get(code, Decimal(0))))
+            - unmirrored.get(code, 0)
+            - drawn
+        )
+        taken[code] = max(Fraction(0), -own[code])
+        for part in parts_lists[code]:
             pool[part.item_code] -= taken[code] * part.per_unit
 
     results: dict[str, Sellable] = {}

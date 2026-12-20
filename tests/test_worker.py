@@ -1542,29 +1542,41 @@ def test_an_unexpected_bom_row_is_a_problem_and_sells_finished_stock(
     assert world.shopify.available(1) == 2
 
 
-def test_a_ticked_part_of_a_ticked_item_lists_what_its_orders_leave(
+def test_a_ticked_sub_assemblys_orders_take_its_part_sold_alone(
     world: World,
 ) -> None:
-    world.bind(1, reserved=5)
-    world.bind(2, actual=5)
-    world.part(PART, actual=3)
+    world.bind(1)
+    world.bind(2, reserved=3)
+    world.bind(3, actual=3, available=3)
     world.erpnext.mark_build_to_order(item_code(1), {item_code(2): 1})
-    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
-    world.erpnext.add_sales_order_line(1, item_code(1), 5)
+    world.erpnext.mark_build_to_order(item_code(2), {item_code(3): 1})
+    world.erpnext.add_sales_order_line(2, item_code(2), 3)
 
     world.worker.run_pass(NOW)
 
-    problem = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(2))
-    assert problem is not None
-    assert f"part of {item_code(1)}" in problem.details["Reason"]
-    assert (world.shopify.available(1), world.shopify.available(2)) == (0, 0)
-    assert world.problem(ProblemKind.OVERSELL, variant_id(1)) is None
-
-    world.erpnext.items[0]["build_to_order"] = 0
-    world.worker.run_pass(NOW + FULL_PASS_INTERVAL)
-
     assert world.open_of(ProblemKind.BUILD_TO_ORDER_UNUSABLE) == []
-    assert world.shopify.available(2) == 8
+    assert [world.shopify.available(n) for n in (1, 2, 3)] == [0, 0, 0]
+    assert world.problem(ProblemKind.OVERSELL, variant_id(2)) is None
+
+
+def test_items_whose_lists_hold_each_other_sell_finished_stock(
+    world: World,
+) -> None:
+    world.bind(1, actual=2)
+    world.bind(2, actual=1)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(2): 1, PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {item_code(1): 1})
+
+    world.worker.run_pass(NOW)
+
+    for n in (1, 2):
+        problem = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(n))
+        assert problem is not None
+        assert problem.details["Reason"] == (
+            f"The BOMs of {item_code(1)}, {item_code(2)} use each other as parts"
+        )
+    assert (world.shopify.available(1), world.shopify.available(2)) == (2, 1)
 
 
 def test_unticking_an_item_closes_its_problem(world: World) -> None:

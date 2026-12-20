@@ -20,7 +20,7 @@ from shopify_erpnext_connector.availability import (
     fetch_bins,
     fetch_build_to_order_items,
     fetch_parts_list,
-    used_as_parts,
+    in_cycles,
 )
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 
@@ -425,14 +425,87 @@ def test_the_explanation_names_the_limiting_part_and_its_pool() -> None:
     assert result[PART].explanation()["pool"] == 8
 
 
-def test_a_build_to_order_item_in_anothers_parts_list_is_used_by_it() -> None:
-    lists = {X: one_each(Y, PART), Y: one_each(PART), "TEST-BTO-Z": one_each(Y)}
-
-    assert used_as_parts(lists) == {Y: [X, "TEST-BTO-Z"]}
+W, V = "TEST-BTO-W", "TEST-BTO-V"
 
 
-def test_siblings_sharing_a_part_use_no_build_to_order_item() -> None:
-    assert used_as_parts({X: one_each(PART), Y: one_each(PART)}) == {}
+def test_build_to_order_items_whose_lists_hold_each_other_are_a_cycle() -> None:
+    lists = {
+        W: one_each(X),
+        X: one_each(Y, PART),
+        Y: one_each(X),
+        V: one_each(V),
+        "TEST-BTO-Z": one_each(PART),
+    }
+
+    assert in_cycles(lists) == {X: [X, Y], Y: [X, Y], V: [V]}
+
+
+def test_a_chain_of_build_to_order_items_is_no_cycle() -> None:
+    assert in_cycles({W: one_each(X), X: one_each(Y), Y: one_each(PART)}) == {}
+
+
+def test_a_sub_assemblys_orders_take_its_parts_from_one_sold_alone() -> None:
+    lists = {X: one_each(Y), Y: one_each(PART)}
+    bins = {X: bin_of(), Y: bin_of(reserved=3), PART: bin_of(actual=3)}
+
+    result = build(lists, bins, demand={Y: 3})
+
+    assert (result[X].sellable, result[Y].sellable, result[PART].sellable) == (
+        0,
+        0,
+        0,
+    )
+    assert result[Y].shortfall == 0
+
+
+def test_a_sub_assemblys_orders_take_the_parts_its_sibling_shares() -> None:
+    lists = {X: one_each(Y), Y: one_each(PART), V: one_each(PART)}
+    bins = {X: bin_of(), Y: bin_of(reserved=3), V: bin_of(), PART: bin_of(actual=3)}
+
+    result = build(lists, bins, demand={Y: 3})
+
+    assert result[V].sellable == 0
+    assert result[Y].shortfall == 0
+
+
+def test_orders_beyond_a_sub_assemblys_stock_take_its_parts() -> None:
+    lists = {X: one_each(Y), Y: one_each(PART)}
+    bins = {X: bin_of(reserved=2), Y: bin_of(), PART: bin_of(actual=3)}
+
+    result = build(lists, bins, demand={X: 2})
+
+    assert (result[X].sellable, result[Y].sellable, result[PART].sellable) == (
+        0,
+        1,
+        1,
+    )
+    assert result[Y].explanation()["own_term"] == -2
+    assert result[Y].shortfall == 0
+
+
+def test_a_sub_assemblys_finished_stock_covers_its_users_orders_first() -> None:
+    lists = {X: one_each(Y), Y: one_each(PART)}
+    bins = {X: bin_of(reserved=2), Y: bin_of(actual=5), PART: bin_of(actual=4)}
+
+    result = build(lists, bins, demand={X: 2})
+
+    assert result[X].sellable == 3
+    assert result[X].explanation()["buildable"] == 3
+    assert result[Y].sellable == 7
+    assert result[Y].explanation()["own_term"] == 3
+    assert result[PART].sellable == 4
+    assert (result[X].shortfall, result[Y].shortfall) == (0, 0)
+
+
+def test_demand_at_the_top_of_a_chain_reaches_the_bottom_parts() -> None:
+    lists = {W: one_each(X), X: one_each(Y), Y: (Part(PART, Fraction(2)),)}
+    bins = {W: bin_of(reserved=2), X: bin_of(), Y: bin_of(), PART: bin_of(actual=7)}
+
+    result = build(lists, bins, demand={W: 2})
+
+    assert [result[code].sellable for code in (W, X, Y, PART)] == [0, 0, 1, 3]
+    assert result[X].explanation()["own_term"] == -2
+    assert result[Y].explanation()["own_term"] == -2
 
 
 def test_a_sub_assembly_counted_as_a_part_lists_what_anothers_orders_leave() -> None:
