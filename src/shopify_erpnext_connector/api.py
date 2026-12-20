@@ -32,6 +32,8 @@ ERPNext the same way before switching refund booking on, in one read, and
 switches nothing when that read ends past the deadline. `work-orders` asks
 ERPNext the same way, starting no read after the deadline, whether the
 connector may create and submit Work Orders before switching them on.
+`work-orders/preview` reads ERPNext the same way, under the writer lock and
+within the deadline, and writes nothing.
 
 Request logs go through `logging` and never include headers, so a token is
 never logged.
@@ -48,6 +50,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from enum import Enum
 from functools import partial
 from http import HTTPStatus
@@ -130,6 +133,7 @@ from shopify_erpnext_connector.store import (
     set_work_orders,
     utc_timestamp,
 )
+from shopify_erpnext_connector.work_orders import plan_from_erpnext
 from shopify_erpnext_connector.worker import (
     BINDING_PROBLEM_KINDS,
     NO_SKU,
@@ -205,6 +209,9 @@ class WorkerState(Protocol):
 
     @property
     def last_backup_at(self) -> datetime | None: ...
+
+    @property
+    def work_order_boms(self) -> Mapping[str, str]: ...
 
     @property
     def writer_lock(self) -> threading.Lock: ...
@@ -1218,6 +1225,68 @@ class ApiServer:
             {"work_orders_since": _optional_timestamp(since), "changed": changed},
         )
 
+    def work_orders_preview(self, request: _Request) -> _Response:
+        """The Work Orders a pass would make now, and why each other open
+        line of a build-to-order Item gets none, in any order mode and with
+        Work Orders on or off. Reads ERPNext as `change_work_orders` does."""
+        if self._config.orders is None:
+            return self._no_orders_section("the Work Order preview needs")
+        if self._worker.last_full_pass_at is None:
+            return self.error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "no full pass has read the build-to-order Items' BOMs yet;"
+                " retry the command in a moment",
+            )
+        return self._locked(ApiServer._preview, request, transaction=False)
+
+    def _preview(self, request: _Request) -> _Response:
+        connection = request.connection
+        try:
+            plan, _ = plan_from_erpnext(
+                connection,
+                self._erpnext,
+                self._worker.work_order_boms,
+                self._config.warehouse,
+                time.monotonic() + self.accept_read_deadline,
+            )
+        except ErpNextError as error:
+            return self.error(
+                HTTPStatus.BAD_GATEWAY,
+                f"cannot read the open orders and Work Orders from ERPNext: {error}",
+            )
+        except ReadDeadlinePassed:
+            return self.error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "ERPNext did not give the open orders and Work Orders within"
+                f" {self.accept_read_deadline:g} seconds; retry the command in a"
+                " moment",
+            )
+        return self.json(
+            HTTPStatus.OK,
+            {
+                "work_orders_since": _optional_timestamp(
+                    order_settings(connection).work_orders_since
+                ),
+                "lines": [
+                    {
+                        "sales_order": p.line.sales_order,
+                        "line": p.line.line,
+                        "shopify_order_id": p.line.shopify_order_id,
+                        "item_code": p.line.item_code,
+                        "undelivered": _json_number(p.line.undelivered),
+                        "demand": _json_number(p.line.demand),
+                        "work_order_qty": _json_number(p.quantity),
+                        "reason": p.reason,
+                    }
+                    for p in plan.lines
+                ],
+                "unassigned": [
+                    {"item_code": code, "qty": _json_number(qty)}
+                    for code, qty in plan.unassigned.items()
+                ],
+            },
+        )
+
     def _body_order(self, request: _Request) -> StoredOrder | _Response:
         reference = request.body.get("order")
         if not isinstance(reference, str) or not reference:
@@ -1389,6 +1458,9 @@ _ROUTES: Mapping[str, _Route | _WaitingRoute] = {
     "/work-orders": _Route(
         "POST", _Access.OPERATOR, ApiServer.change_work_orders, transaction=False
     ),
+    "/work-orders/preview": _Route(
+        "GET", _Access.OPERATOR, ApiServer.work_orders_preview
+    ),
 }
 
 
@@ -1445,6 +1517,10 @@ def _aware_moment(value: object) -> datetime:
     if moment.utcoffset() is None:
         raise ValueError("no UTC offset")
     return moment
+
+
+def _json_number(value: Decimal) -> int | float:
+    return int(value) if value == value.to_integral_value() else float(value)
 
 
 def _optional_timestamp(moment: datetime | None) -> str | None:

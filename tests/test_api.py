@@ -14,7 +14,13 @@ from pathlib import Path
 import httpx
 import pytest
 from erpnext_documents import FakeDocuments, fake_erpnext
-from helpers import FakeWorker, PassRequest, make_config, make_orders_config
+from helpers import (
+    WAREHOUSE,
+    FakeWorker,
+    PassRequest,
+    make_config,
+    make_orders_config,
+)
 from order_ledger import (
     BOOKED_TOTALS,
     LATER_PAYMENT,
@@ -3352,3 +3358,174 @@ def test_work_orders_off_needs_no_orders_and_no_erpnext(
     assert response.json()["changed"] is True
     assert order_settings(store).work_orders_since is None
     assert len(documents.requests) == reads
+
+
+# Work Order preview
+
+PREVIEW_ITEM = "TEST-BTO-X"
+PREVIEW_BOM = "BOM-TEST-BTO-X-001"
+
+
+def preview_orders(documents: FakeDocuments, worker: FakeWorker, *count: int) -> None:
+    """Shopify orders 1 on, each a Sales Order of `count` units of the item,
+    with the item's parts list read by a full pass."""
+    erpnext = fake_erpnext(make_config(), documents)
+    for n, qty in enumerate(count, start=1):
+        body: dict[str, object] = {
+            "shopify_order_id": f"500000{n:04}",
+            "items": [
+                {
+                    "item_code": PREVIEW_ITEM,
+                    "qty": qty,
+                    "rate": 10.0,
+                    "warehouse": WAREHOUSE,
+                }
+            ],
+        }
+        erpnext.insert_and_submit("Sales Order", f"order {n}", body, lambda _: True)
+    documents.boms[PREVIEW_BOM] = {"TEST-PART": 1}
+    documents.requests.clear()
+    worker.work_order_boms = {PREVIEW_ITEM: PREVIEW_BOM}
+    worker.last_full_pass_at = NOW
+
+
+def get_preview(client: httpx.Client) -> httpx.Response:
+    return client.get("/work-orders/preview", headers=operator())
+
+
+def test_the_preview_lists_each_lines_work_order_and_writes_nothing(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    worker: FakeWorker,
+) -> None:
+    preview_orders(documents, worker, 1, 1, 1)
+    documents.bins[PREVIEW_ITEM] = 1
+
+    response = get_preview(client)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["work_orders_since"] is None
+    assert body["lines"][0] == {
+        "sales_order": "SO-0003",
+        "line": "SO-0003-I1",
+        "shopify_order_id": "5000000003",
+        "item_code": PREVIEW_ITEM,
+        "undelivered": 1,
+        "demand": 1,
+        "work_order_qty": 1,
+        "reason": None,
+    }
+    assert [line["reason"] for line in body["lines"]] == [
+        None,
+        None,
+        "covered by stock",
+    ]
+    assert body["unassigned"] == []
+    assert all(method == "GET" for method, _ in documents.requests)
+    assert documents.of("Work Order") == []
+    assert audit_rows(store) == []
+
+
+def test_the_preview_lists_demand_no_line_can_take(
+    client: httpx.Client, documents: FakeDocuments, worker: FakeWorker
+) -> None:
+    preview_orders(documents, worker, 1)
+    documents.docs["Work Order"] = [
+        {
+            "name": "WO-0001",
+            "docstatus": 1,
+            "status": "Completed",
+            "production_item": PREVIEW_ITEM,
+            "qty": 1,
+            "produced_qty": 1,
+            "sales_order": "SO-0001",
+            "sales_order_item": "SO-0001-I1",
+            "bom_no": PREVIEW_BOM,
+            "connector_key": None,
+        }
+    ]
+
+    body = get_preview(client).json()
+
+    assert [line["reason"] for line in body["lines"]] == ["at ERPNext's cap"]
+    assert body["unassigned"] == [{"item_code": PREVIEW_ITEM, "qty": 1}]
+
+
+def test_the_preview_works_with_orders_off(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    worker: FakeWorker,
+) -> None:
+    preview_orders(documents, worker, 1)
+    orders_mode(store, OrderMode.OFF)
+
+    response = get_preview(client)
+
+    assert response.status_code == 200
+    assert len(response.json()["lines"]) == 1
+
+
+@pytest.mark.parametrize("orders_config", [None])
+def test_the_preview_needs_an_orders_section(
+    client: httpx.Client, documents: FakeDocuments, worker: FakeWorker
+) -> None:
+    preview_orders(documents, worker, 1)
+
+    response = get_preview(client)
+
+    assert response.status_code == 409
+    assert "[orders]" in response.json()["error"]
+    assert documents.requests == []
+
+
+def test_the_preview_waits_for_a_first_full_pass(
+    client: httpx.Client, documents: FakeDocuments, worker: FakeWorker
+) -> None:
+    preview_orders(documents, worker, 1)
+    worker.last_full_pass_at = None
+
+    response = get_preview(client)
+
+    assert response.status_code == 503
+    assert "full pass" in response.json()["error"]
+    assert documents.requests == []
+
+
+def test_the_preview_waits_for_a_running_pass(
+    client: httpx.Client, documents: FakeDocuments, worker: FakeWorker
+) -> None:
+    preview_orders(documents, worker, 1)
+
+    with worker.writer_lock:
+        response = get_preview(client)
+
+    assert response.status_code == 503
+    assert documents.requests == []
+
+
+def test_the_preview_reports_an_erpnext_outage(
+    client: httpx.Client, documents: FakeDocuments, worker: FakeWorker
+) -> None:
+    preview_orders(documents, worker, 1)
+    documents.down = True
+
+    response = get_preview(client)
+
+    assert response.status_code == 502
+    assert "ERPNext" in response.json()["error"]
+
+
+@pytest.mark.parametrize("accept_read_deadline", [0.05])
+def test_the_preview_past_its_read_deadline_is_unavailable(
+    client: httpx.Client, documents: FakeDocuments, worker: FakeWorker
+) -> None:
+    preview_orders(documents, worker, 1)
+    documents.hold = lambda: time.sleep(0.1)
+
+    response = get_preview(client)
+
+    assert response.status_code == 503
+    assert "ERPNext" in response.json()["error"]

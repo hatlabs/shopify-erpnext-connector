@@ -28,7 +28,10 @@ submit are refused against a Sales Order that is not submitted, is Closed or
 On Hold, or has no row of its item, and when the order's submitted Work
 Orders for the item would pass the order's quantity, as observed with an
 overproduction allowance of 0; its required items come from `boms`, and
-`work_order_bins` gives what open Work Orders add to Bins. Names are
+`work_order_bins` gives what open Work Orders add to Bins. A Sales Order
+list filtered on its rows' items answers one row per line, as
+`sales_order_lines` gives them, and a Bin list answers `bins` with what
+Work Orders add. Names are
 synthetic; customer data comes from the synthetic order fixtures.
 """
 
@@ -160,6 +163,8 @@ class FakeDocuments:
         default_factory=lambda: ["Stock User", "Inbox User", "Sales User", "All"]
     )
     boms: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Each item's actual quantity in its Bin.
+    bins: dict[str, float] = field(default_factory=dict)
     down: bool = False
     failing_lists: set[str] = field(default_factory=set)
     requests: list[tuple[str, str]] = field(default_factory=list)
@@ -257,6 +262,17 @@ class FakeDocuments:
     def _list(self, doctype: str, request: httpx.Request) -> list[Document]:
         fields: list[str] = json.loads(request.url.params["fields"])
         filters: list[list[object]] = json.loads(request.url.params["filters"])
+        if doctype == "Sales Order" and any(len(f) == 4 for f in filters):
+            ((_, _, _, codes),) = [f for f in filters if len(f) == 4]
+            assert isinstance(codes, list)
+            columns = [_column(f) for f in fields]
+            return [
+                {c: r.get(c) for c in columns}
+                for r in self.sales_order_lines()
+                if r["item_code"] in codes
+            ]
+        if doctype == "Bin":
+            return self._bins(filters)
         if doctype == "Country":
             rows = [{"name": n, "code": c} for c, n in self.countries.items()]
         elif doctype == "Item":
@@ -267,6 +283,23 @@ class FakeDocuments:
         if fields == ["*"]:
             return found
         return [{f: r.get(f) for f in fields} for r in found]
+
+    def _bins(self, filters: list[list[object]]) -> list[Document]:
+        ((_, _, codes),) = [f for f in filters if f[0] == "item_code"]
+        assert isinstance(codes, list)
+        producing = self.work_order_bins()
+        return [
+            {
+                "item_code": code,
+                "actual_qty": self.bins.get(str(code), 0.0),
+                "reserved_qty": 0.0,
+                "reserved_qty_for_production": 0.0,
+                "planned_qty": 0.0,
+                **producing.get(str(code), {}),
+            }
+            for code in codes
+            if code in self.bins or code in producing
+        ]
 
     def _insert(self, doctype: str, body: Document) -> httpx.Response:
         self.writes.append(("insert", doctype))
@@ -775,6 +808,12 @@ def _matches(row: Mapping[str, object], condition: list[object]) -> bool:
         return (actual not in (None, "")) == (value == "set")
     assert operator in ("in", "not in") and isinstance(value, list)
     return (actual in value) == (operator == "in")
+
+
+def _column(field: str) -> str:
+    """The key Frappe answers a listed field under: its alias, if it has one,
+    else its name without the table."""
+    return field.rpartition(" as ")[2].rpartition(".")[2]
 
 
 def _parent(row: Mapping[str, object]) -> Document:
