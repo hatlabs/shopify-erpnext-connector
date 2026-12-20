@@ -15,17 +15,19 @@ The configuration is checked the same strict way in both directions: a connector
 ## Upgrading
 
 1. Read the changes between the running version and the new one for configuration keys, required ERPNext fields or roles and Shopify scopes that changed.
-2. Stop the connector and copy the store: `docker compose stop connector`, then copy the whole store volume, or at least `connector.sqlite3` and any `connector.sqlite3-wal` beside it. The daily backups in `backups/` also serve, but they can be up to a day old.
-3. Set the new image tag in the Compose file and run `docker compose up -d`.
-4. Check the log for the start-up checks, then `status` and `problems`. The first pass after a start is a full pass.
-5. Upgrade the operator CLI on each operator's machine to the same version, the commit of the image's `sha-` tag: `uv tool install --force git+https://github.com/hatlabs/shopify-erpnext-connector@<commit>`. A CLI older than the connector may not show what the connector added; a CLI newer than the connector shows `Order mode: unknown` or `Refund booking: unknown` in `status` for a connector that does not report it, and `order-mode on --cutover` fails rather than report a cutover the connector did not apply.
+2. Run [`create-fields`](install.md#custom-fields) against the site before starting the new version. It creates the custom fields the new version requires and leaves those in place alone; creating them first is safe, since the running version does not read them. Start-up refuses a site that lacks one, naming the field and `create-fields`: this version requires `build_to_order` on Item, with or without `[orders]`, and with `[orders]` `connector_key` on Work Order.
+3. Stop the connector and copy the store: `docker compose stop connector`, then copy the whole store volume, or at least `connector.sqlite3` and any `connector.sqlite3-wal` beside it. The daily backups in `backups/` also serve, but they can be up to a day old.
+4. Set the new image tag in the Compose file and run `docker compose up -d`.
+5. Check the log for the start-up checks, then `status` and `problems`. The first pass after a start is a full pass.
+6. Upgrade the operator CLI on each operator's machine to the same version, the commit of the image's `sha-` tag: `uv tool install --force git+https://github.com/hatlabs/shopify-erpnext-connector@<commit>`. A CLI older than the connector may not show what the connector added; a CLI newer than the connector shows `Order mode: unknown` or `Refund booking: unknown` in `status` for a connector that does not report it, and `order-mode on --cutover` fails rather than report a cutover the connector did not apply.
 
 The connector stops after finishing its current pass, so an upgrade does not cut a pass short unless the pass outlasts the Compose file's `stop_grace_period`. Every document the connector writes in ERPNext carries its `connector_key`, so a write cut short is found by its key on the next pass rather than written twice.
 
 ## Rolling back
 
-Set the previous image tag and run `docker compose up -d`, then install the operator CLI of that commit on each operator's machine, as step 5 of [Upgrading](#upgrading) does.
+Set the previous image tag and run `docker compose up -d`, then install the operator CLI of that commit on each operator's machine, as step 6 of [Upgrading](#upgrading) does.
 
+- Custom fields the newer version needed stay in ERPNext; an older version does not read them.
 - If the newer version added no migration, the older one starts on the store as it is, and nothing is lost.
 - If it did, the older one refuses the store and exits. Stop the connector, replace `connector.sqlite3` with the copy made before the upgrade, replace `connector.sqlite3-wal` with the copy's or delete it if the copy has none, since the one left there holds the newer version's migration, delete `connector.sqlite3-shm` if it exists, keep the owner uid 10001, and start the older version on it. If the copy is a daily backup instead, restore it as [Backups](operations.md#backups) describes. The restored store has forgotten what happened since the copy: the connector re-reads stock and orders and finds the documents it booked meanwhile by their keys, but operator commands run since the copy must be repeated, an `order-mode on` that set a cutover as `order-mode on --cutover <that cutover>`. A copy made before an `order-mode off` cannot be brought back to the same ownership periods, as [Backups](operations.md#backups) explains.
 - Sales Orders the newer version closed stay Closed. A version without the close check closes and reopens no Sales Order, so a fulfillment of such an order booked or cancelled after the rollback fails as `order_delivery_failed`: ERPNext neither takes nor cancels a Delivery Note against a Closed Sales Order.
