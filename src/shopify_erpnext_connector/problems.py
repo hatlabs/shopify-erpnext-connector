@@ -39,6 +39,9 @@ class ProblemKind(StrEnum):
     UNMIRRORED_ORDER = "unmirrored_order"
     OVERSELL = "oversell"
     STALE_PUSH = "stale_push"
+    # An Item marked build-to-order whose parts list cannot be read; its
+    # subject is the item code.
+    BUILD_TO_ORDER_UNUSABLE = "build_to_order_unusable"
     ORDER_ACCESS = "order_access"
     ERPNEXT_FIRST_ORDER = "erpnext_first_order"
     ORDER_UNREADABLE = "order_unreadable"
