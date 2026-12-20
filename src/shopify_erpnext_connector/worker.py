@@ -18,7 +18,8 @@ build-to-order Item that another's parts list holds is a problem as well,
 and counts as a part only. The build-to-order Items and their parts share
 one pool, so a Bin change of any of them marks all of them dirty, and so
 does a change in the unmirrored Shopify units of one of them, noticed
-whenever a pass reads the open orders.
+whenever a pass reads the open orders. While the pool is not empty, a pass
+with nothing to compute reads them if no pass has for `POOL_WATCH_INTERVAL`.
 
 The whole pass holds the writer lock, so a CLI mutation never interleaves
 with a pass's reads and writes. Dry-run is read once at the start of a pass,
@@ -171,6 +172,10 @@ SALE_SETTLE_HOLD = timedelta(seconds=60)
 # How often problem emails are sent and their delivery checked: each check
 # reads the status of every undelivered email.
 EMAIL_CHECK_INTERVAL = timedelta(minutes=1)
+# How often a pass with nothing to compute reads the open orders while
+# build-to-order Items are synced: a Shopify order moves no Bin, yet takes
+# parts from every Item in the pool.
+POOL_WATCH_INTERVAL = timedelta(minutes=1)
 BACKUP_INTERVAL = timedelta(days=1)
 # Long enough that a full disk is not retried every iteration, short enough
 # that a fixed one is backed up the same day.
@@ -330,6 +335,7 @@ class Worker:
         self._parts_lists: dict[str, tuple[Part, ...]] = {}
         # The unmirrored units of the pool's Items when last read.
         self._pool_unmirrored: dict[str, int] | None = None
+        self._orders_read_at: datetime | None = None
         self._backup_directory = backup_directory(config.store_path)
         self._last_backup_at = last_backup_at(self._backup_directory)
         self._backup_failed_at: datetime | None = None
@@ -559,6 +565,7 @@ class Worker:
             if code in by_item and (full or self._due(code, now))
         ]
         if not targets:
+            self._watch_pool(bindings, now)
             return
 
         self._computing = [b.item_code for b in targets]
@@ -731,21 +738,8 @@ class Worker:
             [b.inventory_item_id for b in targets],
             self._config.location_id,
         )
-        orders = fetch_open_orders(self._shopify)
-        so_lines = fetch_sales_order_lines(
-            self._erpnext,
-            [order.order_id for order in orders],
-            self._config.warehouse,
-        )
-        match = match_orders(
-            orders, so_lines, {b.variant_id: b.item_code for b in bindings}
-        )
+        match, by_item = self._read_orders(bindings, now)
         unmirrored = match.unmirrored_by_variant
-        by_item = {
-            b.item_code: unmirrored[b.variant_id]
-            for b in bindings
-            if b.variant_id in unmirrored
-        }
         codes = [b.item_code for b in targets]
         pool = self._pool_items()
         pooled: dict[str, Sellable] = {}
@@ -790,6 +784,40 @@ class Worker:
                 )
         self._skip_missing(missing, now)
         return match, computed
+
+    def _read_orders(
+        self, bindings: Sequence[Binding], now: datetime
+    ) -> tuple[OrderMatch, dict[str, int]]:
+        """Match the open Shopify orders with their Sales Order lines; return
+        the match and the unmirrored units per bound item code."""
+        # Set before reading, so a failing read waits out the pool watch too.
+        self._orders_read_at = now
+        orders = fetch_open_orders(self._shopify)
+        so_lines = fetch_sales_order_lines(
+            self._erpnext,
+            [order.order_id for order in orders],
+            self._config.warehouse,
+        )
+        match = match_orders(
+            orders, so_lines, {b.variant_id: b.item_code for b in bindings}
+        )
+        unmirrored = match.unmirrored_by_variant
+        by_item = {
+            b.item_code: unmirrored[b.variant_id]
+            for b in bindings
+            if b.variant_id in unmirrored
+        }
+        return match, by_item
+
+    def _watch_pool(self, bindings: Sequence[Binding], now: datetime) -> None:
+        """Read the open orders for the pool's sake if no pass has for
+        `POOL_WATCH_INTERVAL`: an unmirrored order moves no Bin."""
+        pool = self._pool_items()
+        last = self._orders_read_at
+        if not pool or (last is not None and now - last < POOL_WATCH_INTERVAL):
+            return
+        _, unmirrored = self._read_orders(bindings, now)
+        self._watch_pool_unmirrored(pool, unmirrored, bindings, (), now)
 
     def _watch_pool_unmirrored(
         self,

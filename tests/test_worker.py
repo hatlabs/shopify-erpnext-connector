@@ -91,6 +91,7 @@ from shopify_erpnext_connector.worker import (
     FULL_PASS_INTERVAL,
     HELD_ACTION,
     MAX_RETRY_BACKOFF,
+    POOL_WATCH_INTERVAL,
     SALE_SETTLE_HOLD,
     SKU_DETAIL,
     PassResult,
@@ -1345,20 +1346,76 @@ def test_an_unmirrored_order_of_a_pool_item_recomputes_the_pool(
 ) -> None:
     world.bind(1)
     world.bind(2)
-    world.bind(9, actual=1)
     world.part(PART, actual=5)
     world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
     world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
     world.worker.run_pass(NOW)
+    reads = world.shopify.order_reads
 
-    # Shopify lowers the sold variant itself; its sibling waits for a pass.
+    # Shopify lowers the sold variant itself; no Bin changes.
     world.shopify.add_order(1, [(1, 1)], created_at=NOW)
     world.shopify.set_available(1, 4)
-    world.erpnext.set_bin(item_code(9), actual=2)
-    world.worker.run_pass(NOW + 5 * SECOND)
-    world.worker.run_pass(NOW + 10 * SECOND)
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL - SECOND)
 
+    assert world.shopify.order_reads == reads
+    assert world.shopify.available(2) == 5
+
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL)
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL + POLL)
+
+    assert world.shopify.order_reads == reads + 2
     assert world.shopify.available(2) == 4
+
+
+def test_a_pass_that_reads_orders_restarts_the_pool_watch_wait(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(9, actual=1)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.worker.run_pass(NOW)
+    world.erpnext.set_bin(item_code(9), actual=2)
+    world.worker.run_pass(NOW + 30 * SECOND)
+    reads = world.shopify.order_reads
+
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL)
+    assert world.shopify.order_reads == reads
+
+    world.worker.run_pass(NOW + 30 * SECOND + POOL_WATCH_INTERVAL)
+    assert world.shopify.order_reads == reads + 1
+
+
+def test_a_failed_pool_watch_read_ends_the_pass_and_waits_its_interval(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.worker.run_pass(NOW)
+
+    world.shopify.orders_down = True
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL)
+
+    assert world.worker.last_pass_at == NOW
+    reads = world.shopify.order_reads
+
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL + POLL)
+
+    assert world.worker.last_pass_at == NOW + POOL_WATCH_INTERVAL + POLL
+    assert world.shopify.order_reads == reads
+
+
+def test_without_build_to_order_items_no_idle_pass_reads_orders(
+    world: World,
+) -> None:
+    world.bind(1, actual=2)
+    world.worker.run_pass(NOW)
+    reads = world.shopify.order_reads
+
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL)
+
+    assert world.shopify.order_reads == reads
 
 
 @pytest.mark.parametrize(
