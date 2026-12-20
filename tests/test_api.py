@@ -327,6 +327,7 @@ def test_status_before_the_first_pass(client: httpx.Client) -> None:
         "push_lag_seconds": 0,
         "order_mode": "off",
         "refund_booking_since": None,
+        "work_orders_since": None,
         "open_problems": 0,
         "unsent_emails": 0,
     }
@@ -3104,3 +3105,232 @@ def test_refund_booking_waits_for_a_running_pass(
     assert response.status_code == 503
     assert documents.requests == []
     assert order_settings(store).refund_booking_since is None
+
+
+# Work Orders
+
+WORK_ORDER = "MFG-WO-2026-00001"
+
+
+def work_order_permissions(documents: FakeDocuments) -> None:
+    documents.docs["Work Order"] = [{"name": WORK_ORDER, "docstatus": 1}]
+    documents.granted = {("Work Order", "create"), ("Work Order", "submit")}
+
+
+def post_work_orders(
+    client: httpx.Client, on: object, token: str = ALICE_TOKEN
+) -> httpx.Response:
+    return client.post("/work-orders", json={"on": on}, headers=operator(token))
+
+
+def test_work_orders_go_on_and_off_audited_and_shown_in_status(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    clock: Clock,
+) -> None:
+    work_order_permissions(documents)
+    orders_on(store)
+
+    on = post_work_orders(client, True)
+    status = client.get("/status", headers=operator()).json()
+    clock.now = NOW + timedelta(hours=1)
+    off = post_work_orders(client, False, BOB_TOKEN)
+
+    since = utc_timestamp(NOW)
+    assert on.status_code == off.status_code == 200
+    assert on.json() == {
+        "environment": "staging",
+        "work_orders_since": since,
+        "changed": True,
+    }
+    assert status["work_orders_since"] == since
+    assert off.json() == {
+        "environment": "staging",
+        "work_orders_since": None,
+        "changed": True,
+    }
+    assert audit_rows(store) == [
+        ("alice", "work-orders", {"old": None, "new": since}),
+        ("bob", "work-orders", {"old": since, "new": None}),
+    ]
+    status = client.get("/status", headers=operator()).json()
+    assert status["work_orders_since"] is None
+
+
+def test_work_orders_set_to_their_state_change_and_audit_nothing(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    work_order_permissions(documents)
+    orders_on(store)
+    post_work_orders(client, True)
+    reads = len(documents.requests)
+
+    again = post_work_orders(client, True)
+    off = post_work_orders(client, False)
+    off_again = post_work_orders(client, False)
+
+    assert again.status_code == 200
+    assert again.json()["changed"] is False
+    assert again.json()["work_orders_since"] == utc_timestamp(NOW)
+    assert off.json()["changed"] is True
+    assert off_again.json()["changed"] is False
+    assert len(documents.requests) == reads
+    assert [row[1] for row in audit_rows(store)] == ["work-orders"] * 2
+
+
+def test_work_orders_on_a_site_without_one_go_on_with_the_manufacturing_role(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    documents.roles.append("Manufacturing User")
+    orders_on(store)
+
+    response = post_work_orders(client, True)
+
+    assert response.status_code == 200
+    assert order_settings(store).work_orders_since == NOW
+
+
+def assert_work_orders_refused(
+    response: httpx.Response, store: sqlite3.Connection, *words: str
+) -> None:
+    assert response.status_code == 409
+    for word in words:
+        assert word in response.json()["error"]
+    assert audit_rows(store) == []
+    assert order_settings(store).work_orders_since is None
+
+
+@pytest.mark.parametrize("missing", ["create", "submit"])
+def test_work_orders_need_create_and_submit_permission(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    missing: str,
+) -> None:
+    work_order_permissions(documents)
+    documents.granted.discard(("Work Order", missing))
+    orders_on(store)
+
+    response = post_work_orders(client, True)
+
+    assert_work_orders_refused(
+        response,
+        store,
+        "Work Orders cannot go on",
+        f"may not {missing} Work Orders",
+        "Manufacturing User",
+    )
+
+
+def test_work_orders_on_a_site_without_one_need_the_manufacturing_role(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_on(store)
+
+    response = post_work_orders(client, True)
+
+    assert_work_orders_refused(response, store, "lacks the Manufacturing User role")
+
+
+@pytest.mark.parametrize("mode", [OrderMode.OFF, OrderMode.DRY_RUN])
+def test_work_orders_need_orders_on(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    mode: OrderMode,
+) -> None:
+    work_order_permissions(documents)
+    orders_mode(store, mode)
+
+    response = post_work_orders(client, True)
+
+    assert_work_orders_refused(
+        response, store, f"orders are {mode}; Work Orders need orders on"
+    )
+    assert documents.requests == []
+
+
+@pytest.mark.parametrize("orders_config", [None])
+def test_work_orders_need_an_orders_section(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    response = post_work_orders(client, True)
+
+    assert_work_orders_refused(response, store, "[orders]", "Work Orders need it")
+    assert documents.requests == []
+
+
+@pytest.mark.parametrize("on", [None, "on", 1])
+def test_work_orders_need_on_as_a_boolean(
+    client: httpx.Client, store: sqlite3.Connection, on: object
+) -> None:
+    response = post_work_orders(client, on)
+
+    assert response.status_code == 400
+    assert "'on'" in response.json()["error"]
+    assert audit_rows(store) == []
+
+
+def test_work_orders_report_an_erpnext_outage_and_stay_off(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    orders_on(store)
+    documents.down = True
+
+    response = post_work_orders(client, True)
+
+    assert response.status_code == 502
+    assert "ERPNext" in response.json()["error"]
+    assert audit_rows(store) == []
+    assert order_settings(store).work_orders_since is None
+
+
+@pytest.mark.parametrize("accept_read_deadline", [0.05])
+def test_work_orders_past_their_read_deadline_are_unavailable_and_stay_off(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    work_order_permissions(documents)
+    orders_on(store)
+    documents.hold = lambda: time.sleep(0.1)
+
+    response = post_work_orders(client, True)
+
+    assert response.status_code == 503
+    assert "ERPNext" in response.json()["error"]
+    assert audit_rows(store) == []
+    assert order_settings(store).work_orders_since is None
+
+
+def test_work_orders_wait_for_a_running_pass(
+    client: httpx.Client,
+    store: sqlite3.Connection,
+    documents: FakeDocuments,
+    worker: FakeWorker,
+) -> None:
+    work_order_permissions(documents)
+    orders_on(store)
+
+    with worker.writer_lock:
+        response = post_work_orders(client, True)
+
+    assert response.status_code == 503
+    assert documents.requests == []
+    assert order_settings(store).work_orders_since is None
+
+
+def test_work_orders_off_needs_no_orders_and_no_erpnext(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    work_order_permissions(documents)
+    orders_on(store)
+    post_work_orders(client, True)
+    orders_mode(store, OrderMode.OFF)
+    reads = len(documents.requests)
+
+    response = post_work_orders(client, False)
+
+    assert response.status_code == 200
+    assert response.json()["changed"] is True
+    assert order_settings(store).work_orders_since is None
+    assert len(documents.requests) == reads
