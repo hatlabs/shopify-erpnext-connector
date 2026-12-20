@@ -247,8 +247,8 @@ def field_problems(
     if missing is None:
         return [f"the connector's ERPNext user cannot read {doctype}"], set(fields)
     problems = [
-        f"ERPNext has no field {field} on {doctype} that the connector can read;"
-        " create-fields creates it"
+        f"ERPNext has no field {field} on {doctype} that the connector can read"
+        " (create-fields creates it)"
         for field in fields
         if field in missing
     ]

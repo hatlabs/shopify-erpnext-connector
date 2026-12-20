@@ -120,6 +120,7 @@ def test_every_missing_field_is_named() -> None:
 
     assert f"field {CONNECTOR_KEY_FIELD} on Sales Invoice" in message
     assert "field shopify_order_number on Sales Invoice" in message
+    assert all("create-fields creates it" in part for part in message.split("; "))
 
 
 def test_field_dropped_from_a_returned_row_is_named() -> None:
