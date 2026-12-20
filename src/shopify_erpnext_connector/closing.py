@@ -24,6 +24,11 @@ connector's close, opens a problem and keeps the mark, so the next read of
 the order tries again; a refused retry withdraws its request, so the record
 stops growing while ERPNext refuses. An ERPNext outage ends the check with
 the marks kept.
+
+Closing leaves the Sales Order's Work Orders as they are: the connector never
+cancels one, and what an open one builds goes to stock, where it serves the
+next order of its Item. The close records the open ones not recorded by an
+earlier close, read before the close is sent.
 """
 
 import logging
@@ -65,6 +70,10 @@ CLOSE_REQUESTED_RECORD_ACTION = "close requested"
 CLOSED_RECORD_ACTION = "closed"
 CLOSE_REFUSED_RECORD_ACTION = "close refused"
 REOPENED_RECORD_ACTION = "reopened"
+# The order record entry naming the open Work Orders a close left.
+WORK_ORDERS_LEFT_RECORD_ACTION = "work orders left"
+# Statuses of a submitted Work Order that plans and reserves nothing more.
+FINISHED_WORK_ORDER_STATUSES = ["Stopped", "Completed", "Closed"]
 _CLOSE_ACTIONS = (
     CLOSE_REQUESTED_RECORD_ACTION,
     CLOSED_RECORD_ACTION,
@@ -119,6 +128,11 @@ def close_finished_orders(
         if not _open(statuses.get(sales_order)):
             _clear(connection, order, now)
         elif _nothing_left(connection, order):
+            try:
+                left = _open_work_orders(erpnext, sales_order)
+            except ErpNextError as error:
+                _ended(order, sales_order, error)
+                return
             last = _last_close_action(connection, order.order_id)
             retry = last == CLOSE_REFUSED_RECORD_ACTION
             _requested(connection, order, sales_order, now)
@@ -133,7 +147,7 @@ def close_finished_orders(
                     continue
                 _ended(order, sales_order, error)
                 return
-            _closed(connection, order, sales_order, now)
+            _closed(connection, order, sales_order, left, now)
 
 
 def _requested(
@@ -230,8 +244,19 @@ def _cancelled(events: Sequence[StoredEvent]) -> bool:
 
 
 def _closed(
-    connection: sqlite3.Connection, order: StoredOrder, sales_order: str, now: datetime
+    connection: sqlite3.Connection,
+    order: StoredOrder,
+    sales_order: str,
+    work_orders: Sequence[str],
+    now: datetime,
 ) -> None:
+    recorded = {
+        name
+        for entry in order_record(connection, order.order_id)
+        if entry.action == WORK_ORDERS_LEFT_RECORD_ACTION
+        for name in _names(entry.detail.get("work orders"))
+    }
+    left = [name for name in work_orders if name not in recorded]
     cancelled = _cancelled(order_events(connection, order.order_id))
     reason = (
         "cancelled in Shopify" if cancelled else "nothing left to fulfil in Shopify"
@@ -244,8 +269,36 @@ def _closed(
             CLOSED_RECORD_ACTION,
             {"sales order": sales_order, "reason": reason},
         )
+        if left:
+            append_record(
+                connection,
+                order.order_id,
+                now,
+                WORK_ORDERS_LEFT_RECORD_ACTION,
+                {"sales order": sales_order, "work orders": left},
+            )
         _unmark(connection, order)
     _resolve(connection, order, now)
+
+
+def _open_work_orders(erpnext: ErpNextClient, sales_order: str) -> list[str]:
+    rows = erpnext.get_list(
+        "Work Order",
+        fields=["name"],
+        filters=[
+            ("sales_order", "=", sales_order),
+            ("docstatus", "=", _SUBMITTED),
+            ("status", "not in", FINISHED_WORK_ORDER_STATUSES),
+        ],
+    )
+    names = [row.get("name") for row in rows]
+    if not all(isinstance(name, str) for name in names):
+        raise ErpNextError("Work Order list: unexpected row")
+    return sorted(str(name) for name in names)
+
+
+def _names(value: object) -> list[str]:
+    return [str(name) for name in value] if isinstance(value, list) else []
 
 
 def _clear(connection: sqlite3.Connection, order: StoredOrder, now: datetime) -> None:

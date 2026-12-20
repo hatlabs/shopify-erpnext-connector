@@ -20,7 +20,11 @@ from order_ledger import (
     add_placement,
 )
 
-from shopify_erpnext_connector.closing import close_finished_orders, closed_by_connector
+from shopify_erpnext_connector.closing import (
+    WORK_ORDERS_LEFT_RECORD_ACTION,
+    close_finished_orders,
+    closed_by_connector,
+)
 from shopify_erpnext_connector.erpnext import ErpNextClient
 from shopify_erpnext_connector.intake import EventStatus, append_record, order_record
 from shopify_erpnext_connector.problems import ProblemKind, get_problem
@@ -569,3 +573,108 @@ def test_a_close_with_a_lost_answer_ends_the_check(
     assert close_problem(store) is None
     assert marked_order(store, ORDER_ID)
     assert marked_order(store, OTHER_ORDER_ID)
+
+
+# Work Orders of a closed order
+
+
+def work_order(
+    documents: FakeDocuments,
+    name: str,
+    status: str = "Not Started",
+    *,
+    docstatus: int = 1,
+    sales_order: str = SALES_ORDER,
+) -> None:
+    documents.docs.setdefault("Work Order", []).append(
+        {
+            "name": name,
+            "docstatus": docstatus,
+            "status": status,
+            "production_item": "TEST-BTO-X",
+            "qty": 1,
+            "produced_qty": 0,
+            "sales_order": sales_order,
+            "sales_order_item": None,
+            "bom_no": "BOM-TEST-BTO-X-001",
+            "connector_key": None,
+        }
+    )
+
+
+def left_entries(store: sqlite3.Connection) -> list[dict[str, object]]:
+    return [
+        dict(e.detail)
+        for e in order_record(store, ORDER_ID)
+        if e.action == WORK_ORDERS_LEFT_RECORD_ACTION
+    ]
+
+
+def test_closing_leaves_the_orders_open_work_orders_and_records_them(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    work_order(documents, "WO-0002")
+    work_order(documents, "WO-0001", "In Process")
+    work_order(documents, "WO-0003", "Completed")
+    work_order(documents, "WO-0004", docstatus=0)
+    work_order(documents, "WO-0005", sales_order="SO-0002")
+
+    close_finished_orders(store, erpnext, NOW)
+
+    assert status(documents) == "Closed"
+    assert left_entries(store) == [
+        {"sales order": SALES_ORDER, "work orders": ["WO-0001", "WO-0002"]}
+    ]
+    assert [w["docstatus"] for w in documents.of("Work Order")] == [1, 1, 1, 0, 1]
+    assert ("cancel", "Work Order") not in documents.writes
+
+
+def test_closing_without_open_work_orders_records_none(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    work_order(documents, "WO-0001", "Stopped")
+
+    close_finished_orders(store, erpnext, NOW)
+
+    assert status(documents) == "Closed"
+    assert left_entries(store) == []
+
+
+def test_closing_again_records_only_work_orders_not_yet_recorded(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    work_order(documents, "WO-0001")
+    append_record(
+        store,
+        ORDER_ID,
+        NOW,
+        WORK_ORDERS_LEFT_RECORD_ACTION,
+        {"sales order": SALES_ORDER, "work orders": ["WO-0001"]},
+    )
+    work_order(documents, "WO-0002")
+
+    close_finished_orders(store, erpnext, NOW)
+
+    assert left_entries(store)[1:] == [
+        {"sales order": SALES_ORDER, "work orders": ["WO-0002"]}
+    ]
+
+
+def test_an_unreadable_work_order_list_holds_the_close(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    seed(store, lines=[(1, 1)])
+    cancel(store)
+    documents.failing_lists.add("Work Order")
+
+    close_finished_orders(store, erpnext, NOW)
+
+    assert status(documents) == "To Deliver and Bill"
+    assert marked(store)
+    assert left_entries(store) == []

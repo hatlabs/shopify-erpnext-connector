@@ -38,6 +38,7 @@ from shopify_erpnext_connector.availability import (
     fetch_bins,
     quantity,
 )
+from shopify_erpnext_connector.closing import FINISHED_WORK_ORDER_STATUSES
 from shopify_erpnext_connector.demand import OpenLine, fetch_open_lines
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
@@ -64,8 +65,6 @@ from shopify_erpnext_connector.store import transaction
 WORK_ORDER = "Work Order"
 # Sales Order names per Work Order request, keeping the `in` filter's URL short.
 WORK_ORDER_CHUNK_SIZE = 100
-# Statuses of a submitted Work Order that plans and reserves nothing more.
-FINISHED_STATUSES = ("Stopped", "Completed", "Closed")
 _CLOSED = "Closed"
 _DRAFT = 0
 _SUBMITTED = 1
@@ -118,7 +117,10 @@ class WorkOrder:
 
     @property
     def open(self) -> bool:
-        return self.docstatus == _SUBMITTED and self.status not in FINISHED_STATUSES
+        return (
+            self.docstatus == _SUBMITTED
+            and self.status not in FINISHED_WORK_ORDER_STATUSES
+        )
 
     @property
     def remaining(self) -> Decimal:
@@ -268,16 +270,6 @@ def fetch_work_orders(
         )
         found += [_parse(row) for row in rows]
     return found
-
-
-def open_work_orders(erpnext: ErpNextClient, sales_order: str) -> list[str]:
-    """The names of the Sales Order's open Work Orders."""
-    rows = erpnext.get_list(
-        WORK_ORDER,
-        fields=_FIELDS,
-        filters=[("sales_order", "=", sales_order), ("docstatus", "=", _SUBMITTED)],
-    )
-    return sorted(w.name for w in map(_parse, rows) if w.open)
 
 
 def _parse(row: Mapping[str, object]) -> WorkOrder:

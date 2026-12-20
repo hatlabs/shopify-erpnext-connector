@@ -118,7 +118,8 @@ class FakeDocuments:
     user's roles are `roles`. `boms` holds each BOM's parts per unit, by BOM
     name; `set_work_order` sets a Work Order's status or produced quantity as
     a person's Manufacture entry, stop or close would, without moving Bins.
-    With `down` every request answers 503. `requests` lists each request's
+    With `down` every request answers 503, and lists of the doctypes in
+    `failing_lists` do. `requests` lists each request's
     method and doctype. `hold`, if set, runs once a request is listed and
     before it is answered, as a slow ERPNext would."""
 
@@ -160,6 +161,7 @@ class FakeDocuments:
     )
     boms: dict[str, dict[str, float]] = field(default_factory=dict)
     down: bool = False
+    failing_lists: set[str] = field(default_factory=set)
     requests: list[tuple[str, str]] = field(default_factory=list)
     hold: Callable[[], None] | None = None
 
@@ -232,6 +234,8 @@ class FakeDocuments:
         doctype = _doctype(path)
         name = _name(path)
         if request.method == "GET" and name is None:
+            if doctype in self.failing_lists:
+                return httpx.Response(503, json={})
             return _ok("data", self._list(doctype, request))
         if request.method == "GET":
             return _ok("data", self.doc(doctype, name))
