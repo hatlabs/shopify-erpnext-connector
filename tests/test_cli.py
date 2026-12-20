@@ -2663,3 +2663,106 @@ def test_status_from_a_connector_that_does_not_report_work_orders(
 
     assert code == 0, err
     assert "Work Orders: unknown" in out.splitlines()
+
+
+PREVIEW: dict[str, object] = {
+    "environment": "production",
+    "work_orders_since": None,
+    "lines": [
+        {
+            "sales_order": "SO-0003",
+            "line": "SO-0003-I1",
+            "shopify_order_id": "5000000003",
+            "item_code": "TEST-BTO-X",
+            "undelivered": 2,
+            "demand": 1,
+            "work_order_qty": 1,
+            "reason": None,
+        },
+        {
+            "sales_order": "SO-0001",
+            "line": "SO-0001-I1",
+            "shopify_order_id": "5000000001",
+            "item_code": "TEST-BTO-X",
+            "undelivered": 1,
+            "demand": 1,
+            "work_order_qty": 0,
+            "reason": "covered by stock",
+        },
+    ],
+    "unassigned": [{"item_code": "TEST-BTO-Y", "qty": 1.5}],
+}
+
+
+def test_work_orders_preview_lists_each_line_without_needing_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    state.answer(200, PREVIEW)
+    configure(monkeypatch, tmp_path, url, "production")
+    monkeypatch.setenv("CONNECTOR_ENV", "production")
+
+    code, out, err = run(capsys, "work-orders", "preview")
+
+    assert code == 0, err
+    assert out.splitlines() == [
+        "Environment: production",
+        "Work Orders: off",
+        "Lines:",
+        "  Sales Order  Line        Item        Shopify order  Undelivered  Needed"
+        "  Work Order  Why none",
+        "  SO-0003      SO-0003-I1  TEST-BTO-X  5000000003     2            1       1",
+        "  SO-0001      SO-0001-I1  TEST-BTO-X  5000000001     1            1"
+        "       -           covered by stock",
+        "Shortfall no line can take, not built:",
+        "  TEST-BTO-Y  1.5",
+    ]
+    assert state.posted == []
+
+
+def test_work_orders_preview_outwaits_the_connectors_erpnext_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure(monkeypatch, tmp_path, "http://connector.example.com")
+    calls: list[tuple[str, object]] = []
+
+    def get(url: str, **kwargs: object) -> httpx.Response:
+        calls.append((url, kwargs["timeout"]))
+        document = PREVIEW | {"environment": "staging", "lines": [], "unassigned": []}
+        return httpx.Response(200, json=document)
+
+    monkeypatch.setattr(httpx, "get", get)
+
+    code, out, err = run(capsys, "work-orders", "preview")
+
+    assert code == 0, err
+    assert calls == [
+        (
+            "http://connector.example.com/work-orders/preview",
+            cli.READING_MUTATION_TIMEOUT_SECONDS,
+        )
+    ]
+    assert "Lines: none" in out.splitlines()
+    assert "Shortfall no line can take, not built: none" in out.splitlines()
+
+
+@pytest.mark.parametrize("orders_config", [make_orders_config()])
+@pytest.mark.usefixtures("connected")
+def test_work_orders_preview_reads_the_connector(
+    worker: FakeWorker, capsys: pytest.CaptureFixture[str]
+) -> None:
+    worker.last_full_pass_at = NOW
+
+    code, out, err = run(capsys, "work-orders", "preview")
+
+    assert code == 0, err
+    assert out.splitlines()[1:] == [
+        "Work Orders: off",
+        "Lines: none",
+        "Shortfall no line can take, not built: none",
+    ]

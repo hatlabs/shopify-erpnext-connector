@@ -63,8 +63,9 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 MUTATION_TIMEOUT_SECONDS = WRITER_LOCK_TIMEOUT_SECONDS + REQUEST_TIMEOUT_SECONDS
 # `push` and `rerun` then wait for the pass they asked for.
 WAITING_MUTATION_TIMEOUT_SECONDS = MUTATION_TIMEOUT_SECONDS + PASS_WAIT_TIMEOUT_SECONDS
-# `order-accept`, `refund-booking` and `work-orders` then read ERPNext until their
-# deadline, and the last read started may take its worst case.
+# `order-accept`, `refund-booking`, `work-orders` and `work-orders preview` then
+# read ERPNext until their deadline, and the last read started may take its
+# worst case.
 READING_MUTATION_TIMEOUT_SECONDS = (
     MUTATION_TIMEOUT_SECONDS + ACCEPT_READ_DEADLINE_SECONDS + CALL_WORST_CASE_SECONDS
 )
@@ -814,6 +815,44 @@ def _render_work_orders(document: JsonObject) -> str:
     return "\n".join([_environment_line(document), f"Work Orders: {state}"])
 
 
+def _render_work_orders_preview(document: JsonObject) -> str:
+    rows = [
+        [
+            str(line.get("sales_order")),
+            str(line.get("line")),
+            str(line.get("item_code")),
+            str(line.get("shopify_order_id")),
+            _quantity(line.get("undelivered")),
+            _quantity(line.get("demand")),
+            _quantity(line.get("work_order_qty") or None),
+            str(line.get("reason") or ""),
+        ]
+        for line in _objects(document, "lines")
+    ]
+    headers = [
+        "Sales Order",
+        "Line",
+        "Item",
+        "Shopify order",
+        "Undelivered",
+        "Needed",
+        "Work Order",
+        "Why none",
+    ]
+    unassigned = [
+        f"{entry.get('item_code')}  {_quantity(entry.get('qty'))}"
+        for entry in _objects(document, "unassigned")
+    ]
+    return "\n".join(
+        [
+            _environment_line(document),
+            f"Work Orders: {_work_orders_state(document)}",
+            *_section("Lines", _table(headers, rows) if rows else []),
+            *_section("Shortfall no line can take, not built", unassigned),
+        ]
+    )
+
+
 def _render_refund_booking(document: JsonObject) -> str:
     state = _refund_booking_state(document)
     if not _field(document, "changed", bool):
@@ -867,9 +906,12 @@ class _Read:
     path: str
     render: Callable[[JsonObject], str]
     params: Callable[[Mapping[str, object]], dict[str, str]] = lambda _: {}
+    timeout: float = REQUEST_TIMEOUT_SECONDS
 
     def send(self, target: Target, values: Mapping[str, object]) -> JsonObject:
-        return request(target, self.path, params=self.params(values))
+        return request(
+            target, self.path, params=self.params(values), timeout=self.timeout
+        )
 
 
 @dataclass(frozen=True)
@@ -1103,16 +1145,32 @@ def _parser() -> argparse.ArgumentParser:
     work_orders = commands.add_parser(
         "work-orders",
         parents=[common],
-        help="switch automatic Work Orders on from now, once ERPNext lets the"
-        " connector create and submit them (on), or off (off)",
-    )
-    work_orders.add_argument("state", choices=[_ON, _OFF])
-    work_orders.set_defaults(
-        call=_Write(
-            "/work-orders",
-            _render_work_orders,
-            lambda v: {"on": v["state"] == _ON},
-            READING_MUTATION_TIMEOUT_SECONDS,
+        help="switch automatic Work Orders on or off, or preview them",
+    ).add_subparsers(dest="action", required=True)
+    for state, what in (
+        (_ON, "on from now, once ERPNext lets the connector create and submit them"),
+        (_OFF, "off"),
+    ):
+        work_orders.add_parser(
+            state, parents=[common], help=f"switch automatic Work Orders {what}"
+        ).set_defaults(
+            call=_Write(
+                "/work-orders",
+                _render_work_orders,
+                lambda _v, on=state == _ON: {"on": on},
+                READING_MUTATION_TIMEOUT_SECONDS,
+            )
+        )
+    work_orders.add_parser(
+        "preview",
+        parents=[common],
+        help="the Work Orders a pass would make now for each open order line"
+        " of a build-to-order Item, and why the others get none",
+    ).set_defaults(
+        call=_Read(
+            "/work-orders/preview",
+            _render_work_orders_preview,
+            timeout=READING_MUTATION_TIMEOUT_SECONDS,
         )
     )
     fields = commands.add_parser(
