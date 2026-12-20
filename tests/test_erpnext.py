@@ -215,6 +215,60 @@ def test_system_time_zone_rejects_an_answer_without_a_zone(
         make_client(recorder).system_time_zone()
 
 
+@pytest.mark.parametrize("granted", [True, False])
+def test_has_permission_asks_about_one_document(granted: bool) -> None:
+    recorder = Recorder(
+        httpx.Response(200, json={"message": {"has_permission": granted}})
+    )
+
+    answer = make_client(recorder).has_permission("Work Order", "WO-0001", "submit")
+
+    assert answer is granted
+    (request,) = recorder.requests
+    assert request.method == "GET"
+    assert request.url.path == "/api/method/frappe.client.has_permission"
+    assert dict(request.url.params) == {
+        "doctype": "Work Order",
+        "docname": "WO-0001",
+        "perm_type": "submit",
+    }
+
+
+@pytest.mark.parametrize(
+    "answer", [{}, {"message": None}, {"message": {"has_permission": 1}}]
+)
+def test_has_permission_rejects_an_answer_without_a_boolean(
+    answer: dict[str, object],
+) -> None:
+    recorder = Recorder(httpx.Response(200, json=answer))
+
+    with pytest.raises(ErpNextError):
+        make_client(recorder).has_permission("Work Order", "WO-0001", "create")
+
+
+def test_current_user_roles_lists_the_connectors_roles() -> None:
+    roles = ["Stock User", "Manufacturing User", "All"]
+    recorder = Recorder(httpx.Response(200, json={"message": roles}))
+
+    assert make_client(recorder).current_user_roles() == roles
+
+    (request,) = recorder.requests
+    assert request.method == "GET"
+    assert request.url.path == (
+        "/api/method/frappe.core.doctype.user.user.get_current_user_roles"
+    )
+
+
+@pytest.mark.parametrize("answer", [{}, {"message": None}, {"message": [1]}])
+def test_current_user_roles_rejects_an_answer_without_role_names(
+    answer: dict[str, object],
+) -> None:
+    recorder = Recorder(httpx.Response(200, json=answer))
+
+    with pytest.raises(ErpNextError):
+        make_client(recorder).current_user_roles()
+
+
 def test_get_meta_gets_the_desk_metadata_of_the_doctype() -> None:
     recorder = Recorder(
         httpx.Response(200, json={"docs": META_DOCS, "user_settings": "{}"})

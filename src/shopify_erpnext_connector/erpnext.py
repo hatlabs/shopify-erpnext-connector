@@ -49,6 +49,10 @@ _UPDATE_CHILD_QTY_RATE = "erpnext.controllers.accounts_controller.update_child_q
 # Answers with the site's time zone; open to any user (read from code).
 _GET_TIME_ZONE = "frappe.client.get_time_zone"
 _CANCEL = "frappe.client.cancel"
+# Both need only a logged-in user; `has_permission` answers 404 for a
+# document that does not exist (observed).
+_HAS_PERMISSION = "frappe.client.has_permission"
+_GET_CURRENT_USER_ROLES = "frappe.core.doctype.user.user.get_current_user_roles"
 
 _log = logging.getLogger(__name__)
 
@@ -263,6 +267,27 @@ class ErpNextClient:
         if not isinstance(zone, str) or not zone:
             raise _unexpected(request)
         return zone
+
+    def has_permission(self, doctype: str, name: str, perm_type: str) -> bool:
+        """Whether the connector's user has `perm_type` on the document."""
+        request = self._build(
+            "GET",
+            f"/api/method/{_HAS_PERMISSION}",
+            params={"doctype": doctype, "docname": name, "perm_type": perm_type},
+        )
+        message = self._send(request, idempotent=True).get("message")
+        granted = message.get("has_permission") if isinstance(message, dict) else None
+        if not isinstance(granted, bool):
+            raise _unexpected(request)
+        return granted
+
+    def current_user_roles(self) -> list[str]:
+        """The roles of the connector's user."""
+        request = self._build("GET", f"/api/method/{_GET_CURRENT_USER_ROLES}")
+        roles = self._send(request, idempotent=True).get("message")
+        if not isinstance(roles, list) or not all(isinstance(r, str) for r in roles):
+            raise _unexpected(request)
+        return roles
 
     def find_by_key(self, doctype: str, key: str) -> Document | None:
         """The live (draft or submitted) document carrying `key`, if any.
