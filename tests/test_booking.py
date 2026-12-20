@@ -421,6 +421,31 @@ def test_sales_invoice_links_each_line_to_its_sales_order_line() -> None:
     assert body["update_stock"] == 0
 
 
+# A free line next to a priced one, 15.94 and 4.06 VAT.
+FREE_AND_PRICED = [product_sale(1, 1, "0.00"), taxed_sale(2, 1, "20.00", "4.06")]
+# The price ERPNext's price list gives an item.
+PRICE_LIST_RATE = 135.19
+
+
+def rates_of(body: Document) -> list[tuple[object, object]]:
+    """Each row's rate and price list rate, None where it has none."""
+    return [(row["rate"], row.get("price_list_rate")) for row in _items(body)]
+
+
+def test_only_a_zero_rate_row_carries_a_zero_price_list_rate() -> None:
+    placement = plan(FREE_AND_PRICED)
+    parties = Parties("Testi Asiakas", None, None, None)
+
+    order = sales_order_body(placement, parties, POSTING_DATE, ORDERS, WAREHOUSE)
+    invoice = sales_invoice_body(
+        placement, parties, POSTING_DATE, ORDERS, "SO-0001", ["SOI-1", "SOI-2"]
+    )
+
+    # Without a zero price list rate ERPNext replaces a zero rate with the
+    # item's price; a priced row is left for ERPNext to fill.
+    assert rates_of(order) == rates_of(invoice) == [(0.0, 0), (15.94, None)]
+
+
 @pytest.mark.parametrize(
     ("field", "value", "matches"),
     [
@@ -483,13 +508,17 @@ class World:
         with store_transaction(self.store):
             set_order_mode(self.store, mode, cutover)
 
-    def bind(self, n: int, *, is_sales_item: int = 1) -> None:
+    def bind(
+        self, n: int, *, is_sales_item: int = 1, price_list_rate: float | None = None
+    ) -> None:
         self.store.execute(
             "INSERT INTO bindings (variant_id, inventory_item_id, item_code,"
             " bound_at) VALUES (?, ?, ?, ?)",
             (variant(n), f"gid://shopify/InventoryItem/{n}", item(n), "x"),
         )
-        self.erpnext.add_item(item(n), is_sales_item=is_sales_item)
+        self.erpnext.add_item(
+            item(n), is_sales_item=is_sales_item, price_list_rate=price_list_rate
+        )
 
     def place(
         self,
@@ -758,6 +787,52 @@ def test_a_zero_total_order_is_booked_without_payment_or_vat_flag(
     assert len(world.erpnext.submitted("Sales Invoice")) == 1
     assert world.erpnext.of("Payment Entry") == []
     assert world.open_of(ProblemKind.ORDER_VAT_ID) == []
+
+
+def test_a_free_line_of_a_priced_item_is_booked_and_delivered_at_zero(
+    world: World,
+) -> None:
+    world.bind(1, price_list_rate=PRICE_LIST_RATE)
+    world.place(
+        1001,
+        [product_sale(1, 1, "0.00")],
+        transactions=[sale_event(1, amount="0.00")],
+        fulfillments=[shipped(1, [(1, 1)])],
+    )
+
+    result = world.run()
+
+    assert result == BookingPass(progressed=(ORDER_ID,))
+    (order,) = world.erpnext.submitted("Sales Order")
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert order["grand_total"] == invoice["grand_total"] == 0.0
+    assert rates_of(order) == rates_of(invoice) == rates_of(note) == [(0.0, 0)]
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+
+
+def test_a_free_line_beside_a_priced_one_keeps_both_rates(world: World) -> None:
+    world.bind(1, price_list_rate=PRICE_LIST_RATE)
+    world.bind(2, price_list_rate=PRICE_LIST_RATE)
+    world.place(
+        1001,
+        FREE_AND_PRICED,
+        transactions=[sale_event(1, amount="20.00")],
+        fulfillments=[shipped(1, [(1, 1), (2, 1)])],
+    )
+
+    world.run()
+
+    (order,) = world.erpnext.submitted("Sales Order")
+    (invoice,) = world.erpnext.submitted("Sales Invoice")
+    (note,) = world.erpnext.submitted("Delivery Note")
+    assert order["grand_total"] == invoice["grand_total"] == 20.0
+    # The priced row's price list rate is the one ERPNext filled in.
+    expected = [(0.0, 0), (15.94, PRICE_LIST_RATE)]
+    assert rates_of(order) == rates_of(invoice) == rates_of(note) == expected
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
 
 
 def test_an_eu_b2b_vat_id_reaches_customer_sales_order_and_invoice(
@@ -2529,14 +2604,25 @@ def refund_event(
 
 
 class Refunds:
-    """Order 1001 placed with `DOMESTIC`, paid in full unless not `paid`,
-    with refund booking on; refunds, edits and cancellations are added to
-    it, and each change is read at the time it names."""
+    """Order 1001 placed with `sales`, paid in full unless not `paid`, with
+    refund booking on; refunds, edits and cancellations are added to it, and
+    each change is read at the time it names. Its items take
+    `price_list_rate` in ERPNext."""
 
-    def __init__(self, world: World, *, paid: bool = True) -> None:
+    def __init__(
+        self,
+        world: World,
+        *,
+        paid: bool = True,
+        sales: list[Node] = DOMESTIC,
+        price_list_rate: float | None = None,
+    ) -> None:
         self.world = world
-        self.agreements: list[Node] = [agreement(1001, "ORDER", CREATED, DOMESTIC)]
-        self.transactions: list[Node] = [sale_event(1)] if paid else []
+        self.agreements: list[Node] = [agreement(1001, "ORDER", CREATED, sales)]
+        total = sum((_shop_amount(sale["totalAmount"]) for sale in sales), Decimal(0))
+        self.transactions: list[Node] = (
+            [sale_event(1, amount=str(total))] if paid else []
+        )
         self.refunds: list[Node] = []
         self.fulfillments: list[Node] = []
         self.line_items: list[Node] | None = None
@@ -2544,8 +2630,8 @@ class Refunds:
         self.country = "FI"
         with store_transaction(world.store):
             set_refund_booking(world.store, CUTOVER)
-        world.bind(1)
-        world.bind(2)
+        world.bind(1, price_list_rate=price_list_rate)
+        world.bind(2, price_list_rate=price_list_rate)
         self.read(CREATED)
 
     def read(self, at: datetime) -> None:
@@ -2703,6 +2789,50 @@ def test_a_credit_note_takes_the_vat_account_of_the_invoice(world: World) -> Non
     assert taxes_of(credit_note) == [("VAT FI - EX", -3.65)]
     assert set(world.statuses().values()) == {EventStatus.APPLIED}
     assert_balanced(world)
+
+
+def test_a_returned_free_line_is_credited_at_zero(world: World) -> None:
+    order = Refunds(world, sales=FREE_AND_PRICED, price_list_rate=PRICE_LIST_RATE)
+    world.run()
+    back = [
+        returned(product_sale(1, -1, "0.00")),
+        returned(taxed_sale(2, -1, "-20.00", "-4.06")),
+    ]
+    order.add_refund(9, REFUNDED, [back], [refund_event(8, amount="20.00")])
+
+    world.run(REFUNDED + MINUTE)
+
+    invoice, credit_note = world.erpnext.submitted("Sales Invoice")
+    rows = _items(credit_note)
+    assert [(row["item_code"], row["qty"]) for row in rows] == [
+        (item(1), -1),
+        (item(2), -1),
+    ]
+    assert [row["sales_invoice_item"] for row in rows] == [
+        row["name"] for row in _items(invoice)
+    ]
+    assert rates_of(credit_note) == [(0.0, 0), (15.94, PRICE_LIST_RATE)]
+    assert credit_note["grand_total"] == -20.0
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
+    assert_balanced(world)
+
+
+def test_a_return_of_only_a_free_line_credits_it_at_zero(world: World) -> None:
+    order = Refunds(world, sales=FREE_AND_PRICED, price_list_rate=PRICE_LIST_RATE)
+    world.run()
+    back = [returned(product_sale(1, -1, "0.00"))]
+    order.add_refund(9, REFUNDED, [back], [])
+
+    world.run(REFUNDED + MINUTE)
+
+    _, credit_note = world.erpnext.submitted("Sales Invoice")
+    (row,) = _items(credit_note)
+    assert (row["item_code"], row["qty"]) == (item(1), -1)
+    assert rates_of(credit_note) == [(0.0, 0)]
+    assert credit_note["grand_total"] == 0.0
+    assert set(world.statuses().values()) == {EventStatus.APPLIED}
+    assert open_problems(world.store) == []
 
 
 def pair(lines: list[Node], cash: str) -> list[list[Node]]:
@@ -3998,7 +4128,7 @@ def test_an_edit_on_a_sales_order_closed_by_hand_is_left_manual(world: World) ->
 
 
 def test_a_free_line_gets_a_sales_order_row_and_a_zero_invoice(world: World) -> None:
-    order = Refunds(world)
+    order = Refunds(world, price_list_rate=PRICE_LIST_RATE)
     world.run()
     add_edit(order, [product_sale(2, 1, "0.00")])
 
@@ -4010,6 +4140,7 @@ def test_a_free_line_gets_a_sales_order_row_and_a_zero_invoice(world: World) -> 
     assert extra["taxes"] == []
     (row,) = _items(extra)
     assert (row["item_code"], row["qty"], row["rate"]) == (item(2), 1, 0.0)
+    assert row["price_list_rate"] == 0
     assert set(world.statuses().values()) == {EventStatus.APPLIED}
     assert open_problems(world.store) == []
 
