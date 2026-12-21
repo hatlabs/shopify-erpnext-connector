@@ -8,10 +8,12 @@ shortfall goes to the lines of Shopify orders, newest Sales Order first, so
 finished stock covers the oldest orders. A line takes at most its need: its
 share of its order's demand less the remaining output of its own open Work
 Orders, and of hand-made ones that name its Sales Order but no line,
-allocated in line order. It also takes at most what ERPNext's per-order cap
-leaves: the order's quantity of the item less its submitted Work Orders,
-Closed ones at what they produced, assuming an overproduction allowance of
-0, since the connector cannot read Manufacturing Settings. Shortfall no line
+allocated in line order; a line of an order cancelled in Shopify needs
+nothing, since its Sales Order is about to close. It also takes at most what
+ERPNext's per-order cap leaves: the order's quantity of the item less its
+submitted Work Orders, Closed ones at what they produced, assuming an
+overproduction allowance of 0, since the connector cannot read
+Manufacturing Settings. Shortfall no line
 can take, from hand-made orders or lines at the cap, is not built.
 
 A line's Work Orders are keyed by the line and an index one above the
@@ -38,7 +40,7 @@ import logging
 import sqlite3
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
@@ -51,7 +53,10 @@ from shopify_erpnext_connector.availability import (
     quantity,
 )
 from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
-from shopify_erpnext_connector.closing import FINISHED_WORK_ORDER_STATUSES
+from shopify_erpnext_connector.closing import (
+    FINISHED_WORK_ORDER_STATUSES,
+    cancelled_in_shopify,
+)
 from shopify_erpnext_connector.demand import OpenLine, fetch_open_lines
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
@@ -88,6 +93,7 @@ REMOVED_OR_REFUNDED = "removed or refunded units"
 COVERED_BY_WORK_ORDER = "covered by an open Work Order"
 COVERED_BY_STOCK = "covered by stock"
 AT_CAP = "at ERPNext's cap"
+CANCELLED_IN_SHOPIFY = "cancelled in Shopify"
 
 # The order record entries of a Work Order made, and of one a dry run would make.
 CREATED_RECORD_ACTION = "work order created"
@@ -165,12 +171,18 @@ def plan_work_orders(
     lines: Sequence[OpenLine],
     work_orders: Sequence[WorkOrder],
     bins: Mapping[str, BinQuantities],
+    cancelled: Collection[str] = (),
 ) -> Plan:
     """The Work Orders the open `lines` of the items in `boms` need.
 
     The candidates are the undelivered lines of Shopify orders, newest Sales
-    Order first.
+    Order first. The lines of the Shopify orders in `cancelled` need nothing:
+    their Sales Orders are about to close.
     """
+    lines = [
+        replace(line, demand=Decimal(0)) if line.shopify_order_id in cancelled else line
+        for line in lines
+    ]
     planned: list[LinePlan] = []
     unassigned: dict[str, Decimal] = {}
     for code in sorted(boms):
@@ -194,7 +206,10 @@ def plan_work_orders(
             made = min(left, need, caps[line.sales_order])
             left -= made
             caps[line.sales_order] -= made
-            planned.append(LinePlan(line, made, _reason(line, need, left, made)))
+            reason = _reason(line, need, left, made)
+            if reason == REMOVED_OR_REFUNDED and line.shopify_order_id in cancelled:
+                reason = CANCELLED_IN_SHOPIFY
+            planned.append(LinePlan(line, made, reason))
         if left > 0:
             unassigned[code] = left
     return Plan(tuple(planned), unassigned)
@@ -339,7 +354,13 @@ def plan_from_erpnext(
     work_orders = fetch_work_orders(erpnext, orders, codes, deadline) if orders else []
     check_deadline(deadline)
     bins = fetch_bins(erpnext, codes, warehouse)
-    return plan_work_orders(boms, lines, work_orders, bins), work_orders
+    cancelled = {
+        order
+        for order in {line.shopify_order_id for line in lines}
+        if order is not None and cancelled_in_shopify(connection, order)
+    }
+    plan = plan_work_orders(boms, lines, work_orders, bins, cancelled)
+    return plan, work_orders
 
 
 class AttemptEnd(Enum):

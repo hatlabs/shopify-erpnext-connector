@@ -243,6 +243,11 @@ def _cancelled(events: Sequence[StoredEvent]) -> bool:
     return any(e.source is Source.CANCELLATION for e in events)
 
 
+def cancelled_in_shopify(connection: sqlite3.Connection, order_id: str) -> bool:
+    """Whether the order's ledger records a Shopify cancellation."""
+    return _cancelled(order_events(connection, order_id))
+
+
 def _closed(
     connection: sqlite3.Connection,
     order: StoredOrder,

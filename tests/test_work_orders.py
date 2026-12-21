@@ -12,18 +12,19 @@ import httpx
 import pytest
 from erpnext_documents import FakeDocuments, fake_erpnext
 from helpers import ERPNEXT_URL, WAREHOUSE, make_config
-from order_ledger import NOW
+from order_ledger import NOW, add_event, add_order
 
 from shopify_erpnext_connector.availability import BinQuantities
 from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
 from shopify_erpnext_connector.demand import OpenLine
 from shopify_erpnext_connector.erpnext import Document, ErpNextClient, ErpNextError
-from shopify_erpnext_connector.intake import order_record
+from shopify_erpnext_connector.intake import EventStatus, order_record
 from shopify_erpnext_connector.problems import ProblemKind, get_problem
 from shopify_erpnext_connector.reconcile import ReadDeadlinePassed
-from shopify_erpnext_connector.store import open_store
+from shopify_erpnext_connector.store import open_store, transaction
 from shopify_erpnext_connector.work_orders import (
     AT_CAP,
+    CANCELLED_IN_SHOPIFY,
     COVERED_BY_STOCK,
     COVERED_BY_WORK_ORDER,
     CREATED_RECORD_ACTION,
@@ -37,6 +38,7 @@ from shopify_erpnext_connector.work_orders import (
     WorkOrder,
     fetch_work_orders,
     make_work_orders,
+    plan_from_erpnext,
     plan_work_orders,
 )
 
@@ -437,6 +439,33 @@ def record(store: sqlite3.Connection, order: int = 1) -> list[tuple[str, object]
 
 def submitted(documents: FakeDocuments) -> list[Document]:
     return documents.submitted("Work Order")
+
+
+def test_an_order_cancelled_in_shopify_gets_no_work_order(
+    store: sqlite3.Connection, erpnext: ErpNextClient
+) -> None:
+    # Cancelled without a refund: Shopify keeps its quantities until the
+    # Sales Order is closed.
+    for n in (1, 2):
+        row = {"item_code": X, "qty": 1, "rate": 10.0, "warehouse": WAREHOUSE}
+        body: Document = {"shopify_order_id": f"500000{n:04}", "items": [row]}
+        erpnext.insert_and_submit("Sales Order", f"order {n}", body, lambda _: True)
+    with transaction(store):
+        add_order(store, "5000000002")
+        add_event(
+            store,
+            "gid://shopify/Order/5000000002",
+            order_id="5000000002",
+            state="CANCELLED",
+            source="cancellation",
+            kind="CANCELLATION",
+            status=EventStatus.MANUAL,
+        )
+
+    found, _ = plan_from_erpnext(store, erpnext, BOMS, WAREHOUSE)
+
+    assert made(found) == {"SO-0001-I1": 1}
+    assert reasons(found)["SO-0002-I1"] == CANCELLED_IN_SHOPIFY
 
 
 def test_a_line_gets_a_submitted_work_order_recorded_on_its_order(
