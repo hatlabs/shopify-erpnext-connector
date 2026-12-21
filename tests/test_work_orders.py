@@ -1212,8 +1212,29 @@ def submit_work_order(erpnext: ErpNextClient, sales_order: str, line_: str) -> N
         "qty": 1,
         "sales_order": sales_order,
         "sales_order_item": line_,
+        "fg_warehouse": WAREHOUSE,
     }
     erpnext.insert_and_submit("Work Order", f"{line_}:wo", body, lambda _: True)
+
+
+def stock_work_order(documents: FakeDocuments, fg_warehouse: str) -> None:
+    """A submitted Work Order of one X for no Sales Order, made by hand, which
+    the fake's Sales Order checks would refuse to insert."""
+    documents.docs.setdefault("Work Order", []).append(
+        {
+            "name": "WO-0099",
+            "docstatus": 1,
+            "status": "Not Started",
+            "production_item": X,
+            "bom_no": BOM_X,
+            "qty": 1,
+            "produced_qty": 0,
+            "sales_order": None,
+            "sales_order_item": None,
+            "fg_warehouse": fg_warehouse,
+            "required_items": [],
+        }
+    )
 
 
 def context(
@@ -1244,6 +1265,26 @@ def test_a_work_order_another_order_needs_is_read_with_its_line(
     submit_work_order(erpnext, "SO-0002", other)
 
     assert context(store, erpnext, 1)[UNCOVERED_CONTEXT] == f"{X}: 1"
+
+
+@pytest.mark.parametrize(
+    ("fg_warehouse", "expected"),
+    [
+        (WAREHOUSE, {COVERED_BY_CONTEXT: "WO-0099"}),
+        ("Other Stores - T", {UNCOVERED_CONTEXT: f"{X}: 1"}),
+    ],
+)
+def test_only_a_work_order_into_the_warehouse_covers_it(
+    store: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    documents: FakeDocuments,
+    fg_warehouse: str,
+    expected: dict[str, str],
+) -> None:
+    lines_of(erpnext, 1)
+    stock_work_order(documents, fg_warehouse)
+
+    assert context(store, erpnext, 1) == {SHORT_ITEMS_CONTEXT: f"{X}: 1", **expected}
 
 
 def test_a_delivery_stock_covers_has_no_cover_to_show(

@@ -455,8 +455,8 @@ def shortfall_context(
 ) -> dict[str, str]:
     """The context of the stock shortfall of a Delivery Note against
     `sales_order` delivering `delivered` of each item from `warehouse`: what
-    each item misses beyond its stock, and whether open Work Orders cover it
-    (`cover_shortfall`). A cover ERPNext could not be read is not proven, so
+    each item misses beyond its stock, and whether open Work Orders into
+    `warehouse` cover it (`cover_shortfall`). A cover ERPNext could not be read is not proven, so
     it counts as uncovered."""
     try:
         cover = _read_cover(connection, erpnext, sales_order, delivered, warehouse)
@@ -488,6 +488,7 @@ def _read_cover(
         fields=_FIELDS,
         filters=[
             ("production_item", "in", codes),
+            ("fg_warehouse", "=", warehouse),
             ("docstatus", "=", _SUBMITTED),
             ("status", "not in", FINISHED_WORK_ORDER_STATUSES),
         ],
