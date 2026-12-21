@@ -223,7 +223,9 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "those of other Items marked Build to order use each other as "
             "parts, which ERPNext's BOM check forbids. Until it can, the "
             "Item's Shopify quantity counts its finished stock only, as for an "
-            "Item not marked Build to order."
+            "Item not marked Build to order; when another Item marked Build to "
+            "order with a usable parts list uses it as a part, it sells what is "
+            "left of its pool, as a part does."
         ),
         how_it_resolves=(
             "The problem closes once the Item has a submitted, active default "
