@@ -23,7 +23,10 @@ draft is submitted when its
 quantity fits what the line is assigned, and deleted otherwise; deleting a
 draft is not cancelling, which the connector never does. ERPNext refusing a
 line is a problem of its Sales Order, and the other lines go on; an outage
-ends the attempt, left to the next.
+ends the attempt, left to the next. A key ERPNext does not store, or one two
+live Work Orders share, halts the attempt: retrying could make a Work Order
+nothing finds again, so the caller makes no more until it is restarted or
+Work Orders are switched off and on.
 """
 
 import logging
@@ -33,6 +36,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from enum import Enum
 from http import HTTPStatus
 
 from shopify_erpnext_connector.availability import (
@@ -95,12 +99,9 @@ _FIELDS = (
     "bom_no",
     CONNECTOR_KEY_FIELD,
 )
-# Errors of a keyed write that leave nothing to retry by itself.
-_KEY_ERRORS = (
-    ErpNextKeyNotStoredError,
-    ErpNextKeyCancelledError,
-    ErpNextDuplicateKeyError,
-)
+# Errors of a keyed write after which a retry could make a Work Order that
+# no lookup finds, or a second one.
+_HALTS = (ErpNextKeyNotStoredError, ErpNextDuplicateKeyError)
 
 _log = logging.getLogger(__name__)
 
@@ -335,6 +336,25 @@ def plan_from_erpnext(
     return plan_work_orders(boms, lines, work_orders, bins), work_orders
 
 
+class AttemptEnd(Enum):
+    # Every planned line was settled or refused.
+    SETTLED = "settled"
+    # An outage or a write of unknown outcome ended it.
+    UNSETTLED = "unsettled"
+    # A key error: no more attempts until a restart or Work Orders are
+    # switched off and on.
+    HALTED = "halted"
+
+
+@dataclass(frozen=True)
+class Attempt:
+    end: AttemptEnd
+
+    @property
+    def settled(self) -> bool:
+        return self.end is AttemptEnd.SETTLED
+
+
 def make_work_orders(
     connection: sqlite3.Connection,
     erpnext: ErpNextClient,
@@ -346,9 +366,9 @@ def make_work_orders(
     warehouse: str,
     now: datetime,
     dry_run: bool,
-) -> bool:
-    """Carry out `plan`; False if an outage or a write of unknown outcome
-    ended it, leaving the rest to a later attempt.
+) -> Attempt:
+    """Carry out `plan`, leaving what an outage or a write of unknown outcome
+    stops to a later attempt.
 
     In a dry run nothing is written to ERPNext and the order record gets a
     `WOULD_CREATE_RECORD_ACTION` entry, unless its last one for the line
@@ -368,13 +388,22 @@ def make_work_orders(
                 f"its next connector key names {collision.name}, an earlier Work Order",
             )
             continue
+        except _HALTS as error:
+            maker.refused(
+                planned.line,
+                f"{error}; automatic Work Orders stopped until the connector"
+                " restarts or they are switched off and on",
+            )
+            _log.error("automatic Work Orders stopped: %s", error)
+            record_found(connection, list(maker.problems.values()), now)
+            return Attempt(AttemptEnd.HALTED)
         except ErpNextError as error:
-            if isinstance(error, _KEY_ERRORS) or _refused(error):
+            if isinstance(error, ErpNextKeyCancelledError) or _refused(error):
                 maker.refused(planned.line, _refusal(error))
                 continue
             _log.warning("Work Orders end for this pass: %s", error)
             record_found(connection, list(maker.problems.values()), now)
-            return False
+            return Attempt(AttemptEnd.UNSETTLED)
     if not dry_run:
         record_check(
             connection,
@@ -382,7 +411,7 @@ def make_work_orders(
             list(maker.problems.values()),
             now,
         )
-    return True
+    return Attempt(AttemptEnd.SETTLED)
 
 
 def _refused(error: ErpNextError) -> bool:

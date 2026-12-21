@@ -470,7 +470,11 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "Item marked Build to order, needs a Work Order that finished stock "
             "and open Work Orders do not cover. ERPNext refused the Work Order "
             "the connector made for it; each line detail gives the Item and "
-            "ERPNext's error type. Until a Work Order covers the line, ERPNext "
+            "ERPNext's error type. A detail can instead say that ERPNext stored "
+            "the Work Order without its connector_key, or that two live Work "
+            "Orders share the key: the connector then stops making Work Orders, "
+            "since a retry could make one that nothing finds again. Until a "
+            "Work Order covers the line, ERPNext "
             "does not reserve its parts, while the Item's Shopify quantity "
             "already counts the order."
         ),
@@ -488,7 +492,10 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "the Sales Order covers its lines whoever made it. The connector "
             "never cancels a Work Order. work-orders preview lists what the "
             "connector would make for each open line and why it makes none for "
-            "the others."
+            "the others. After a detail saying the connector stopped, it makes "
+            "no Work Orders until it restarts or work-orders off and work-orders "
+            "on switch them off and on; fix the Work Order connector_key field "
+            "first."
         ),
     ),
     ProblemKind.ORDER_VAT_ID: KindText(

@@ -64,11 +64,13 @@ ERPNext's time zone, in which documents are dated, is read before the first
 booking. A full pass also purges raw order payloads past their retention.
 
 With orders on and automatic Work Orders switched on, a pass whose Bin poll
-found a build-to-order Item changed, a full pass, and a pass after one whose
-Work Orders an outage ended, then makes the Work Orders those Items' open
+found a build-to-order Item changed, a full pass, the first pass after they
+are switched on, and a pass after one whose Work Orders an outage ended, then
+makes the Work Orders those Items' open
 Shopify order lines need, before inventory sync, which so sees their Bin
 effects. In dry-run it records the Work Orders it would make instead. A
-failure is logged and does not end the inventory part of the pass.
+failure is logged and does not end the inventory part of the pass. A key
+error halts them until a restart or until they are switched off and on.
 
 Between passes the loop backs up the store once a day; a failed backup is
 retried after `BACKUP_RETRY_INTERVAL`, not on every iteration. The last
@@ -168,7 +170,11 @@ from shopify_erpnext_connector.store import (
     purge_order_payloads,
     purge_push_history,
 )
-from shopify_erpnext_connector.work_orders import make_work_orders, plan_from_erpnext
+from shopify_erpnext_connector.work_orders import (
+    AttemptEnd,
+    make_work_orders,
+    plan_from_erpnext,
+)
 
 FULL_PASS_INTERVAL = timedelta(hours=1)
 # The longest wait before a failed item or full pass is retried.
@@ -346,6 +352,11 @@ class Worker:
         self._orders_read_at: datetime | None = None
         # Whether an outage ended the last attempt to make Work Orders.
         self._work_orders_unsettled = False
+        # When the Work Orders a key error halted were switched on; switching
+        # them off and on again resumes them.
+        self._work_orders_halted: datetime | None = None
+        # When the Work Orders the last attempt saw were switched on.
+        self._work_orders_seen: datetime | None = None
         self._backup_directory = backup_directory(config.store_path)
         self._last_backup_at = last_backup_at(self._backup_directory)
         self._backup_failed_at: datetime | None = None
@@ -690,15 +701,21 @@ class Worker:
         settings = order_settings(self._connection)
         if settings.mode is not OrderMode.ON or settings.work_orders_since is None:
             return
-        changed = not set(self._parts_lists).isdisjoint(dirty_items(self._connection))
-        if not (full or changed or self._work_orders_unsettled):
+        since = settings.work_orders_since
+        if self._work_orders_halted == since:
             return
+        self._work_orders_halted = None
+        switched = since != self._work_orders_seen
+        changed = not set(self._parts_lists).isdisjoint(dirty_items(self._connection))
+        if not (full or switched or changed or self._work_orders_unsettled):
+            return
+        self._work_orders_seen = since
         boms = self.work_order_boms
         try:
             plan, found = plan_from_erpnext(
                 self._connection, self._erpnext, boms, self._config.warehouse
             )
-            settled = make_work_orders(
+            attempt = make_work_orders(
                 self._connection,
                 self._erpnext,
                 plan,
@@ -713,7 +730,9 @@ class Worker:
             _log.warning("Work Orders wait for a later pass: %s", error)
             self._work_orders_unsettled = True
             return
-        self._work_orders_unsettled = not settled
+        if attempt.end is AttemptEnd.HALTED:
+            self._work_orders_halted = since
+        self._work_orders_unsettled = attempt.end is AttemptEnd.UNSETTLED
         for code, units in plan.unassigned.items():
             _log.info(
                 "%s: no Shopify order line can take %s units of demand;"

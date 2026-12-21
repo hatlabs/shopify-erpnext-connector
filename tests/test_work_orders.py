@@ -29,6 +29,8 @@ from shopify_erpnext_connector.work_orders import (
     REMOVED_OR_REFUNDED,
     WORK_ORDER_CHUNK_SIZE,
     WOULD_CREATE_RECORD_ACTION,
+    Attempt,
+    AttemptEnd,
     LinePlan,
     Plan,
     WorkOrder,
@@ -408,7 +410,7 @@ def run(
     bin_quantities: dict[str, BinQuantities] | None = None,
     *,
     dry_run: bool = False,
-) -> bool:
+) -> Attempt:
     work_orders = read(documents)
     planned = plan(lines, work_orders, bin_quantities)
     return make_work_orders(
@@ -439,7 +441,7 @@ def test_a_line_gets_a_submitted_work_order_recorded_on_its_order(
 ) -> None:
     orders(erpnext, [1])
 
-    assert run(store, documents, [line(1)])
+    assert run(store, documents, [line(1)]).settled
 
     (made_,) = submitted(documents)
     assert {k: made_[k] for k in (*BODY_FIELDS, "connector_key")} == {
@@ -475,7 +477,7 @@ def test_a_refused_line_opens_a_problem_and_the_next_line_still_gets_one(
     orders(erpnext, [1], [1])
     documents.refused_keys.add("SO-0002-I1:work-order:0")
 
-    assert run(store, documents, [line(1), line(2)])
+    assert run(store, documents, [line(1), line(2)]).settled
 
     assert [w["sales_order"] for w in submitted(documents)] == ["SO-0001"]
     problem = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0002")
@@ -521,8 +523,8 @@ def test_a_draft_left_by_a_failed_submit_is_submitted_under_its_key(
     orders(erpnext, [1])
     documents.lost_submits["Work Order"] = 1
 
-    assert not run(store, documents, [line(1)])
-    assert run(store, documents, [line(1)])
+    assert not run(store, documents, [line(1)]).settled
+    assert run(store, documents, [line(1)]).settled
 
     (made_,) = documents.of("Work Order")
     assert made_["docstatus"] == 1
@@ -550,7 +552,7 @@ def test_a_draft_no_longer_needed_is_deleted(
     documents.lost_submits["Work Order"] = 1
     run(store, documents, [line(1)])
 
-    assert run(store, documents, [line(1)], bins(actual=1))
+    assert run(store, documents, [line(1)], bins(actual=1)).settled
 
     assert documents.of("Work Order") == []
     assert record(store) == []
@@ -603,7 +605,11 @@ def test_a_deleted_cancelled_work_orders_key_is_never_reused(
         ("WO-0002", 1, "SO-0001-I1:work-order:1"),
         ("WO-0003", 2, "SO-0001-I1:work-order:2"),
     ]
-    made_ = [d["work order"] for a, d in record(store) if a == CREATED_RECORD_ACTION]
+    made_ = [
+        e.detail["work order"]
+        for e in order_record(store, "5000000001")
+        if e.action == CREATED_RECORD_ACTION
+    ]
     assert made_ == ["WO-0001", "WO-0002", "WO-0003"]
 
 
@@ -625,7 +631,7 @@ def test_a_key_naming_a_known_work_order_is_a_problem_not_a_new_one(
         warehouse=WAREHOUSE,
         now=NOW,
         dry_run=False,
-    )
+    ).settled
 
     assert len(documents.of("Work Order")) == 1
     assert [a for a, _ in record(store)] == [CREATED_RECORD_ACTION]
@@ -636,13 +642,54 @@ def test_a_key_naming_a_known_work_order_is_a_problem_not_a_new_one(
     )
 
 
+@pytest.mark.parametrize(
+    ("drops_key", "cause"),
+    [
+        (True, "Work Order insert did not store connector_key"),
+        (False, "2 live Work Order documents share a key"),
+    ],
+)
+def test_a_key_error_halts_work_orders_with_the_problem_open(
+    store: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    documents: FakeDocuments,
+    drops_key: bool,
+    cause: str,
+) -> None:
+    orders(erpnext, [1], [1])
+    if drops_key:
+        documents.drops_key.add("Work Order")
+    else:
+        for name in ("A", "B"):
+            documents.docs.setdefault("Work Order", []).append(
+                {
+                    "name": name,
+                    "docstatus": 0,
+                    "connector_key": "SO-0002-I1:work-order:0",
+                }
+            )
+
+    attempt = run(store, documents, [line(1), line(2)])
+
+    assert attempt.end is AttemptEnd.HALTED
+    assert len(
+        [w for w in documents.of("Work Order") if str(w["name"]).startswith("WO")]
+    ) == (1 if drops_key else 0)
+    problem = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0002")
+    assert problem is not None and problem.resolved_at is None
+    assert problem.details["Line SO-0002-I1"] == (
+        f"{X}: {cause}; automatic Work Orders stopped until the connector"
+        " restarts or they are switched off and on"
+    )
+
+
 def test_a_draft_refused_at_submit_is_a_problem_of_its_order(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:
     orders(erpnext, [1])
     documents.submit_refusals["Work Order"] = 1
 
-    assert run(store, documents, [line(1)])
+    assert run(store, documents, [line(1)]).settled
 
     assert get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0001") is not None
     assert [w["docstatus"] for w in documents.of("Work Order")] == [0]
@@ -656,7 +703,7 @@ def test_an_outage_ends_the_attempt_and_keeps_problems_open(
     run(store, documents, [line(1), line(2)], bins(actual=1))
     documents.lost["Work Order"] = 5
 
-    assert not run(store, documents, [line(1), line(2)])
+    assert not run(store, documents, [line(1), line(2)]).settled
 
     problem = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0002")
     assert problem is not None and problem.resolved_at is None

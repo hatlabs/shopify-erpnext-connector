@@ -4279,6 +4279,31 @@ def test_an_erpnext_outage_for_work_orders_leaves_the_sync_running(
     world.store.close()
 
 
+def test_a_key_erpnext_does_not_store_stops_work_orders_until_off_and_on(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.erpnext.documents.drops_key.add("Work Order")
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    world.worker.run_pass(NOW + SETTLE + 2 * POLL)
+
+    assert [w["docstatus"] for w in work_orders(world)] == [0]
+    assert ProblemKind.WORK_ORDER_FAILED in open_kinds(world)
+    world.erpnext.documents.drops_key.clear()
+    with transaction(world.store):
+        set_work_orders(world.store, None)
+        set_work_orders(world.store, NOW + SETTLE + 2 * POLL)
+    world.worker.run_pass(NOW + SETTLE + 3 * POLL)
+    assert [w.get("connector_key") is not None for w in work_orders(world)] == [
+        False,
+        True,
+    ]
+    world.store.close()
+
+
 def test_a_pass_without_changes_reads_no_work_orders(tmp_path: Path) -> None:
     world = work_orders_world(tmp_path)
     world.worker.run_pass(NOW)
