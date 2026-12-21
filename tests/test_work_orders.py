@@ -534,6 +534,31 @@ def test_a_draft_left_by_a_failed_submit_is_submitted_under_its_key(
     assert made_["connector_key"] == "SO-0001-I1:work-order:0"
 
 
+def test_a_submit_found_done_later_is_recorded_once(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    orders(erpnext, [1])
+    documents.lost_submits["Work Order"] = 1
+    assert not run(store, documents, [line(1)]).settled
+    documents.commit_late()
+
+    assert run(store, documents, [line(1)]).settled
+    assert run(store, documents, [line(1)]).settled
+
+    assert record(store) == [
+        (
+            CREATED_RECORD_ACTION,
+            {
+                "work order": "WO-0001",
+                "sales order": "SO-0001",
+                "line": "SO-0001-I1",
+                "item": X,
+                "qty": 1,
+            },
+        )
+    ]
+
+
 def test_a_draft_larger_than_the_line_now_needs_is_replaced(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:

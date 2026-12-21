@@ -488,7 +488,9 @@ class _Maker:
         self.problems: dict[str, Problem] = {}
 
     def settle(self, planned: LinePlan) -> None:
-        """Submit or delete the line's drafts, then make what is still due."""
+        """Record the line's submitted Work Orders its order's record does
+        not name, as after a submit of unknown outcome, submit or delete its
+        drafts, then make what is still due."""
         line = planned.line
         bom = self._boms[line.item_code]
         mine = {
@@ -496,6 +498,7 @@ class _Maker:
             for w in self._work_orders
             if (index := _key_index(line.line, w.key)) is not None
         }
+        self._record_unrecorded(line, [w for w in mine if w.docstatus == _SUBMITTED])
         after = max(
             (i for w, i in mine.items() if w.docstatus in (_SUBMITTED, _CANCELLED)),
             default=-1,
@@ -519,6 +522,23 @@ class _Maker:
                 )
         if due > 0:
             self._submit(line, _key(line.line, after + 1), due)
+
+    def _record_unrecorded(
+        self, line: OpenLine, submitted: Sequence[WorkOrder]
+    ) -> None:
+        assert line.shopify_order_id is not None
+        recorded = {
+            entry.detail.get("work order")
+            for entry in order_record(self._connection, line.shopify_order_id)
+            if entry.action == CREATED_RECORD_ACTION
+        }
+        for w in submitted:
+            if w.name not in recorded:
+                self._record(
+                    line,
+                    CREATED_RECORD_ACTION,
+                    {"work order": w.name, **_detail(line, w.qty)},
+                )
 
     def _submit(self, line: OpenLine, key: str, qty: Decimal) -> bool:
         """Insert and submit the line's Work Order for `qty` under `key`;
