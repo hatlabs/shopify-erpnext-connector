@@ -705,6 +705,21 @@ def test_a_refused_stray_draft_delete_is_logged_and_the_lines_go_on(
     assert f"Work Order draft {draft['name']} not deleted" in caplog.text
 
 
+def test_a_dry_run_deletes_no_stray_draft(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    orders(erpnext, [1], [1])
+    documents.lost_submits["Work Order"] = 1
+    run(store, documents, [line(1)])
+
+    run(store, documents, [line(2)], dry_run=True)
+
+    assert [(w["sales_order"], w["docstatus"]) for w in documents.of("Work Order")] == [
+        ("SO-0001", 0)
+    ]
+    assert ("delete", "Work Order") not in documents.writes
+
+
 def test_a_draft_of_part_of_the_need_is_submitted_and_the_rest_made(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:
