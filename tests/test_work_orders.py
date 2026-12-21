@@ -1152,6 +1152,19 @@ def test_only_what_a_work_order_has_left_to_produce_covers_it() -> None:
     assert found.uncovered == {X: Decimal(1)}
 
 
+@pytest.mark.parametrize(("short", "uncovered"), [(2, {}), (3, {X: Decimal(1)})])
+def test_the_own_and_a_stock_work_order_cover_together(
+    short: float, uncovered: dict[str, Decimal]
+) -> None:
+    own = work_order(1, 2, produced=1)
+    stock = replace(work_order(2, name="WO-0002"), sales_order=None, line=None)
+
+    found = cover({X: short}, [own, stock], [line(1, 2)])
+
+    assert found.uncovered == uncovered
+    assert found.covering == ("WO-0001", "WO-0002")
+
+
 @pytest.mark.parametrize(
     "finished",
     [
