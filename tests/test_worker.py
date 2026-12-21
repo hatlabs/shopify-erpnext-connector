@@ -1559,6 +1559,25 @@ def test_a_ticked_sub_assemblys_orders_take_its_part_sold_alone(
     assert world.problem(ProblemKind.OVERSELL, variant_id(2)) is None
 
 
+def test_a_ticked_sub_assemblys_orders_take_the_part_its_sibling_shares(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2, reserved=3)
+    world.bind(3, available=3)
+    world.part(PART, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(2): 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(3), {PART: 1})
+    world.erpnext.add_sales_order_line(2, item_code(2), 3)
+
+    world.worker.run_pass(NOW)
+
+    assert world.open_of(ProblemKind.BUILD_TO_ORDER_UNUSABLE) == []
+    assert world.shopify.available(3) == 0
+    assert world.problem(ProblemKind.OVERSELL, variant_id(2)) is None
+
+
 def test_items_whose_lists_hold_each_other_sell_finished_stock(
     world: World,
 ) -> None:
