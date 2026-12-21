@@ -15,8 +15,9 @@ its quantity is spread over the Sales Order's rows of that item, in row
 order, against what each has left to deliver. A Delivery Note already
 submitted by hand for the fulfillment stands in for the connector's. A
 Delivery Note refused for too little stock keeps its draft and is retried
-with the order's backoff, as a stock shortfall whose email waits; it holds
-back the order's later fulfillments, never its payments, and never a
+with the order's backoff, as a stock shortfall whose email waits unless the
+caller's check, run at each retry, finds open Work Orders do not cover it; it
+holds back the order's later fulfillments, never its payments, and never a
 cancellation, which makes no Delivery Note. A fulfillment cancelled after its
 Delivery Note has the connector's Delivery Note cancelled, which returns its
 quantities to the Sales Order, before the order's other fulfillments are
@@ -1683,12 +1684,23 @@ class _Done:
     earlier: tuple[Mapping[str, object], ...] = ()
 
 
+# The context a stock shortfall shows, from the Sales Order the Delivery Note
+# is against and what it delivers of each item.
+ShortfallContext = Callable[[str, Mapping[str, Decimal]], Mapping[str, str]]
+
+
 class _Shortfall(BookingBlocked):
     """ERPNext refused to submit a Delivery Note for too little stock."""
 
-    def __init__(self, reasons: Sequence[str], detail: FrappeErrorDetail) -> None:
+    def __init__(
+        self,
+        reasons: Sequence[str],
+        detail: FrappeErrorDetail,
+        context: Mapping[str, str],
+    ) -> None:
         super().__init__(reasons)
         self.detail = detail
+        self.context = context
 
 
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
@@ -1844,9 +1856,13 @@ def book_orders(
     zone: tzinfo,
     due: Callable[[str], bool],
     unanswered: Callable[[str], int],
+    shortfall_context: ShortfallContext | None = None,
 ) -> BookingPass:
     """Apply the pending events of connector-owned orders: accounting
     events first, then fulfillments once the placement is booked.
+
+    `shortfall_context`, if given, adds to a stock shortfall's problem,
+    evaluated at each retry.
 
     `due` says whether an order may be tried now; the caller backs off the
     orders that failed or got no answer. `unanswered` says for how many
@@ -1868,6 +1884,7 @@ def book_orders(
         now,
         zone,
         unanswered,
+        shortfall_context,
         dry=settings.mode is OrderMode.DRY_RUN,
     )
     failed: list[str] = []
@@ -1899,10 +1916,12 @@ class _Booking:
         now: datetime,
         zone: tzinfo,
         unanswered: Callable[[str], int],
+        shortfall_context: ShortfallContext | None,
         *,
         dry: bool,
     ) -> None:
         self._connection = connection
+        self._shortfall_context = shortfall_context
         self._erpnext = erpnext
         self._orders = orders
         self._warehouse = warehouse
@@ -2832,7 +2851,13 @@ class _Booking:
                 f"ERPNext has too little stock to submit the Delivery Note {name}"
                 f" ({_NEGATIVE_STOCK})"
             )
-            raise _Shortfall([reason], error.detail) from None
+            context: Mapping[str, str] = {}
+            if self._shortfall_context is not None:
+                delivered: dict[str, Decimal] = {}
+                for code, qty in lines:
+                    delivered[code] = delivered.get(code, Decimal(0)) + qty
+                context = self._shortfall_context(sales_order.name, delivered)
+            raise _Shortfall([reason], error.detail, context) from None
         return _Done("delivered", detail | {"delivery note": name})
 
     def _reopen(self, order: StoredOrder, event: StoredEvent, sales_order: str) -> None:
@@ -3093,7 +3118,14 @@ class _Booking:
         try:
             done = action(order, event)
         except _Shortfall as short:
-            self._fail(order, event, short.reasons, detail=short.detail, short=True)
+            self._fail(
+                order,
+                event,
+                short.reasons,
+                detail=short.detail,
+                short=True,
+                context=short.context,
+            )
             return _Outcome.FAILED
         except BookingBlocked as blocked:
             self._fail(order, event, blocked.reasons)
@@ -3580,11 +3612,12 @@ class _Booking:
         short: bool = False,
         detail: FrappeErrorDetail | None = None,
         halted_on: str = "",
+        context: Mapping[str, str] | None = None,
     ) -> None:
         """Fail the event. A halt replaces every failure the order had, which
         said the connector would retry; another failure replaces its stream's
         failure of the other kind. `halted_on` names the documents a halt is
-        about."""
+        about; `context` is added to its problem's."""
         action = "would block" if self._dry else "failed"
         entry: dict[str, object] = {
             "event": event.key,
@@ -3615,6 +3648,7 @@ class _Booking:
             identifiers = self._identifiers(order, event)
             if halted_on:
                 identifiers[HALTED_ON_CONTEXT] = halted_on
+            identifiers |= context or {}
             problem = _problem(
                 order,
                 event,
