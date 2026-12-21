@@ -1685,7 +1685,8 @@ class _Done:
 
 
 # The context a stock shortfall shows, from the Sales Order the Delivery Note
-# is against and what it delivers of each item.
+# is against and what it delivers of each item. An ERPNext error it raises is
+# handled as one from the Delivery Note's own requests.
 ShortfallContext = Callable[[str, Mapping[str, Decimal]], Mapping[str, str]]
 
 
@@ -2856,6 +2857,7 @@ class _Booking:
                 delivered: dict[str, Decimal] = {}
                 for code, qty in lines:
                     delivered[code] = delivered.get(code, Decimal(0)) + qty
+                self._doing = "Work Order cover"
                 context = self._shortfall_context(sales_order.name, delivered)
             raise _Shortfall([reason], error.detail, context) from None
         return _Done("delivered", detail | {"delivery note": name})

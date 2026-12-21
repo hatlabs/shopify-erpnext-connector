@@ -3444,6 +3444,54 @@ def test_a_covered_shortfall_is_emailed_at_the_retry_after_its_cover_goes(
     world.store.close()
 
 
+def fail_cover_reads(documents: FakeDocuments, outage: str) -> None:
+    lists = {
+        "5xx": documents.failing_lists,
+        "transport": documents.unreachable_lists,
+        "4xx": documents.refused_lists,
+    }
+    lists[outage].add("Work Order")
+
+
+@pytest.mark.parametrize("outage", ["5xx", "transport"])
+def test_an_outage_reading_a_shortfalls_cover_leaves_it_waiting(
+    tmp_path: Path, outage: str
+) -> None:
+    world = shipped_before_manufacture(tmp_path)
+    (made,) = work_orders(world)
+    documents = world.erpnext.documents
+    asked = len(documents.requests)
+
+    fail_cover_reads(documents, outage)
+    world.worker.run_pass(SHIPPED_TRY + MAX_RETRY_BACKOFF)
+
+    assert ("GET", "Work Order") in documents.requests[asked:]
+    stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
+    assert stored is not None
+    assert stored.details[COVERED_BY_CONTEXT] == made["name"]
+    assert UNCOVERED_CONTEXT not in stored.details
+    assert documents.submitted("Delivery Note") == []
+    assert shortfall_emails(world) == 0
+    world.store.close()
+
+
+def test_a_refused_read_of_a_shortfalls_cover_is_emailed_at_once(
+    tmp_path: Path,
+) -> None:
+    world = shipped_before_manufacture(tmp_path)
+
+    fail_cover_reads(world.erpnext.documents, "4xx")
+    world.worker.run_pass(SHIPPED_TRY + MAX_RETRY_BACKOFF)
+
+    stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
+    assert stored is not None
+    assert stored.details[UNCOVERED_CONTEXT] == (
+        "unknown: ERPNext could not be read (ErpNextPermissionError)"
+    )
+    assert shortfall_emails(world) == 1
+    world.store.close()
+
+
 def shortfall_emails(world: World) -> int:
     """The shortfall's send attempts; the order also gets a VAT ID notice."""
     stored = get_problem(world.store, ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))

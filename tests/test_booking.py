@@ -65,6 +65,9 @@ from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
     Document,
     ErpNextClient,
+    ErpNextError,
+    ErpNextHTTPError,
+    ErpNextTransportError,
 )
 from shopify_erpnext_connector.intake import (
     EventStatus,
@@ -1796,6 +1799,51 @@ def test_a_shortfall_shows_the_cover_found_at_each_retry(world: World) -> None:
     assert_emailed(uncovered, {UNCOVERED_CONTEXT: f"{item(1)}: 1"})
     assert COVERED_BY_CONTEXT not in uncovered.details
     assert uncovered.fingerprint == covered.fingerprint
+
+
+@pytest.mark.parametrize(
+    "outage",
+    [
+        ErpNextTransportError("connection refused"),
+        ErpNextHTTPError("bad gateway", 502, None),
+    ],
+)
+def test_an_outage_checking_a_shortfalls_cover_ends_the_pass(
+    world: World, outage: ErpNextError
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+
+    def cover(_sales_order: str, _delivered: Mapping[str, Decimal]) -> dict[str, str]:
+        raise outage
+
+    result = world.run(shortfall_cover=cover)
+
+    assert result.unsettled == (ORDER_ID,)
+    assert result.ended
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+    assert sorted(world.statuses().values()) == sorted(
+        [EventStatus.APPLIED, EventStatus.PENDING]
+    )
+
+
+def test_a_cover_check_unanswered_too_often_is_reported(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+
+    def cover(_sales_order: str, _delivered: Mapping[str, Decimal]) -> dict[str, str]:
+        raise ErpNextTransportError("connection refused")
+
+    world.run(unanswered=UNANSWERED_ALERT_AFTER - 1, shortfall_cover=cover)
+
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    assert problem.details["Reason"].startswith(
+        "ERPNext gave no answer for the Work Order cover"
+    )
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
 
 
 def test_without_a_cover_a_shortfall_shows_none(world: World) -> None:

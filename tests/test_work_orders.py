@@ -17,7 +17,13 @@ from order_ledger import NOW, add_event, add_order
 from shopify_erpnext_connector.availability import BinQuantities
 from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
 from shopify_erpnext_connector.demand import OpenLine
-from shopify_erpnext_connector.erpnext import Document, ErpNextClient, ErpNextError
+from shopify_erpnext_connector.erpnext import (
+    Document,
+    ErpNextClient,
+    ErpNextError,
+    ErpNextHTTPError,
+    ErpNextTransportError,
+)
 from shopify_erpnext_connector.intake import EventStatus, order_record
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
@@ -1317,19 +1323,59 @@ def test_a_delivery_stock_covers_has_no_cover_to_show(
     assert context(store, erpnext, 1) == {}
 
 
-@pytest.mark.parametrize("failing", ["Bin", "Work Order", "Sales Order"])
-def test_a_cover_erpnext_cannot_read_is_uncovered(
+COVER_READS = ["Bin", "Work Order", "Sales Order"]
+
+
+@pytest.mark.parametrize("refused", COVER_READS)
+def test_a_cover_erpnext_refuses_to_read_is_uncovered(
     store: sqlite3.Connection,
     erpnext: ErpNextClient,
     documents: FakeDocuments,
-    failing: str,
+    refused: str,
 ) -> None:
     _, other = lines_of(erpnext, 1, 1)
     submit_work_order(erpnext, "SO-0002", other)
-    documents.failing_lists.add(failing)
+    documents.refused_lists.add(refused)
 
     found = context(store, erpnext, 1)
 
     assert found == {
-        UNCOVERED_CONTEXT: "unknown: ERPNext could not be read (ErpNextHTTPError)"
+        UNCOVERED_CONTEXT: "unknown: ERPNext could not be read (ErpNextPermissionError)"
     }
+
+
+def test_a_cover_erpnext_answers_unexpectedly_is_uncovered(
+    store: sqlite3.Connection,
+) -> None:
+    unexpected = client(Recorder(rows({"name": "WO-0001"})))
+
+    found = context(store, unexpected, 1)
+
+    assert found == {
+        UNCOVERED_CONTEXT: "unknown: ERPNext could not be read (ErpNextError)"
+    }
+
+
+@pytest.mark.parametrize("failing", COVER_READS)
+@pytest.mark.parametrize(
+    ("outage", "raised"),
+    [("failing_lists", ErpNextHTTPError), ("unreachable_lists", ErpNextTransportError)],
+)
+def test_an_outage_reading_the_cover_is_raised(
+    store: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    documents: FakeDocuments,
+    failing: str,
+    outage: str,
+    raised: type[ErpNextError],
+) -> None:
+    _, other = lines_of(erpnext, 1, 1)
+    submit_work_order(erpnext, "SO-0002", other)
+    lists = {
+        "failing_lists": documents.failing_lists,
+        "unreachable_lists": documents.unreachable_lists,
+    }
+    lists[outage].add(failing)
+
+    with pytest.raises(raised):
+        context(store, erpnext, 1)

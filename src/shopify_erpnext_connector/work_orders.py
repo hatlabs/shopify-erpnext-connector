@@ -70,6 +70,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextHTTPError,
     ErpNextKeyCancelledError,
     ErpNextKeyNotStoredError,
+    ErpNextTransportError,
     HeldDraft,
 )
 from shopify_erpnext_connector.intake import append_record, order_record
@@ -456,11 +457,19 @@ def shortfall_context(
     """The context of the stock shortfall of a Delivery Note against
     `sales_order` delivering `delivered` of each item from `warehouse`: what
     each item misses beyond its stock, and whether open Work Orders into
-    `warehouse` cover it (`cover_shortfall`). A cover ERPNext could not be read is not proven, so
-    it counts as uncovered."""
+    `warehouse` cover it (`cover_shortfall`).
+
+    A transport error or a 5xx propagates, so booking leaves the shortfall
+    as it stood and tries again, as for any outage. A cover ERPNext refused
+    to read or answered unexpectedly is not proven, so it counts as
+    uncovered."""
     try:
         cover = _read_cover(connection, erpnext, sales_order, delivered, warehouse)
     except ErpNextError as error:
+        if isinstance(error, ErpNextTransportError) or (
+            isinstance(error, ErpNextHTTPError) and not _refused(error)
+        ):
+            raise
         _log.warning("Work Order cover of %s not read: %s", sales_order, error)
         reason = f"unknown: ERPNext could not be read ({type(error).__name__})"
         return {UNCOVERED_CONTEXT: reason}

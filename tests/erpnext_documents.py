@@ -125,9 +125,10 @@ class FakeDocuments:
     name; `set_work_order` sets a Work Order's status or produced quantity as
     a person's Manufacture entry, stop or close would, without moving Bins.
     With `down` every request answers 503, and lists of the doctypes in
-    `failing_lists` do. `requests` lists each request's
-    method and doctype. `hold`, if set, runs once a request is listed and
-    before it is answered, as a slow ERPNext would."""
+    `failing_lists` do; lists of those in `refused_lists` answer 403, and
+    those in `unreachable_lists` fail to connect. `requests` lists each
+    request's method and doctype. `hold`, if set, runs once a request is
+    listed and before it is answered, as a slow ERPNext would."""
 
     docs: dict[str, list[Document]] = field(default_factory=dict)
     items: dict[str, Document] = field(default_factory=dict)
@@ -172,6 +173,8 @@ class FakeDocuments:
     bins: dict[str, float] = field(default_factory=dict)
     down: bool = False
     failing_lists: set[str] = field(default_factory=set)
+    refused_lists: set[str] = field(default_factory=set)
+    unreachable_lists: set[str] = field(default_factory=set)
     requests: list[tuple[str, str]] = field(default_factory=list)
     hold: Callable[[], None] | None = None
     # Inserts per doctype, so a name is never reused after a delete.
@@ -248,6 +251,10 @@ class FakeDocuments:
         if request.method == "GET" and name is None:
             if doctype in self.failing_lists:
                 return httpx.Response(503, json={})
+            if doctype in self.refused_lists:
+                return httpx.Response(403, json={"exc_type": "PermissionError"})
+            if doctype in self.unreachable_lists:
+                raise httpx.ConnectError("connection refused", request=request)
             return _ok("data", self._list(doctype, request))
         if request.method == "GET":
             return _ok("data", self.doc(doctype, name))
