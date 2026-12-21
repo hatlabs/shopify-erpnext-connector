@@ -14,9 +14,12 @@ Closed ones at what they produced, assuming an overproduction allowance of
 0, since the connector cannot read Manufacturing Settings. Shortfall no line
 can take, from hand-made orders or lines at the cap, is not built.
 
-A line's Work Orders are keyed by the line and the count of its connector
-Work Orders that are submitted or cancelled, so a draft left by a failed
-submit carries the key the next attempt uses. A draft is submitted when its
+A line's Work Orders are keyed by the line and an index one above the
+highest of its connector Work Orders that are submitted or cancelled, so a
+draft left by a failed submit carries the key the next attempt uses, and a
+deleted one's index is never used again. A key that names a submitted Work
+Order already read is a problem of the line, never a Work Order made. A
+draft is submitted when its
 quantity fits what the line is assigned, and deleted otherwise; deleting a
 draft is not cancelling, which the connector never does. ERPNext refusing a
 line is a problem of its Sales Order, and the other lines go on; an outage
@@ -359,9 +362,15 @@ def make_work_orders(
             continue
         try:
             maker.settle(planned)
+        except _KeyCollision as collision:
+            maker.refused(
+                planned.line,
+                f"its next connector key names {collision.name}, an earlier Work Order",
+            )
+            continue
         except ErpNextError as error:
             if isinstance(error, _KEY_ERRORS) or _refused(error):
-                maker.refused(planned.line, error)
+                maker.refused(planned.line, _refusal(error))
                 continue
             _log.warning("Work Orders end for this pass: %s", error)
             record_found(connection, list(maker.problems.values()), now)
@@ -383,6 +392,22 @@ def _refused(error: ErpNextError) -> bool:
     )
 
 
+def _refusal(error: ErpNextError) -> str:
+    if isinstance(error, ErpNextHTTPError):
+        refusal = error.detail.exc_type if error.detail is not None else None
+        what = " ".join(str(part) for part in (error.status, refusal) if part)
+        return f"ERPNext refused the Work Order ({what})"
+    return f"The Work Order's connector key is unusable ({type(error).__name__})"
+
+
+class _KeyCollision(Exception):
+    """The key of a Work Order to make names one already submitted."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.name = name
+
+
 class _Maker:
     def __init__(
         self,
@@ -401,23 +426,31 @@ class _Maker:
         self._company = company
         self._warehouse = warehouse
         self._now = now
+        self._submitted = {w.name for w in work_orders if w.docstatus == _SUBMITTED}
         self.problems: dict[str, Problem] = {}
 
     def settle(self, planned: LinePlan) -> None:
         """Submit or delete the line's drafts, then make what is still due."""
         line = planned.line
         bom = self._boms[line.item_code]
-        mine = [
-            w for w in self._work_orders if w.line == line.line and w.key is not None
-        ]
-        count = sum(w.docstatus in (_SUBMITTED, _CANCELLED) for w in mine)
+        mine = {
+            w: index
+            for w in self._work_orders
+            if (index := _key_index(line.line, w.key)) is not None
+        }
+        after = max(
+            (i for w, i in mine.items() if w.docstatus in (_SUBMITTED, _CANCELLED)),
+            default=-1,
+        )
         due = planned.quantity
-        for draft in (w for w in mine if w.docstatus == _DRAFT):
+        for draft, index in mine.items():
+            if draft.docstatus != _DRAFT:
+                continue
             assert draft.key is not None
             if 0 < draft.qty <= due and draft.bom == bom:
                 if self._submit(line, draft.key, draft.qty):
                     due -= draft.qty
-                    count += 1
+                    after = max(after, index)
             else:
                 self._erpnext.delete(WORK_ORDER, draft.name)
                 _log.info(
@@ -427,7 +460,7 @@ class _Maker:
                     due,
                 )
         if due > 0:
-            self._submit(line, _key(line.line, count), due)
+            self._submit(line, _key(line.line, after + 1), due)
 
     def _submit(self, line: OpenLine, key: str, qty: Decimal) -> bool:
         """Insert and submit the line's Work Order for `qty` under `key`;
@@ -449,6 +482,9 @@ class _Maker:
             )
             return False
         doc = outcome.document
+        name = doc.get("name")
+        if name in self._submitted:
+            raise _KeyCollision(str(name))
         made = doc.get("qty")
         self._record(
             line,
@@ -501,16 +537,8 @@ class _Maker:
                 self._connection, line.shopify_order_id, self._now, action, detail
             )
 
-    def refused(self, line: OpenLine, error: ErpNextError) -> None:
+    def refused(self, line: OpenLine, reason: str) -> None:
         """Add the refused line to its Sales Order's problem."""
-        if isinstance(error, ErpNextHTTPError):
-            refusal = error.detail.exc_type if error.detail is not None else None
-            what = " ".join(str(part) for part in (error.status, refusal) if part)
-            reason = f"ERPNext refused the Work Order ({what})"
-        else:
-            reason = (
-                f"The Work Order's connector key is unusable ({type(error).__name__})"
-            )
         _log.warning(
             "Work Order for line %s of %s refused: %s",
             line.line,
@@ -532,8 +560,18 @@ class _Maker:
         )
 
 
-def _key(line: str, count: int) -> str:
-    return f"{line}:work-order:{count}"
+def _key(line: str, index: int) -> str:
+    return f"{line}:work-order:{index}"
+
+
+def _key_index(line: str, key: str | None) -> int | None:
+    """The index in `key` if it is one of `line`'s keys."""
+    if key is None:
+        return None
+    head, _, index = key.rpartition(":")
+    if head != f"{line}:work-order" or not index.isdigit():
+        return None
+    return int(index)
 
 
 def _detail(line: OpenLine, qty: Decimal) -> dict[str, object]:

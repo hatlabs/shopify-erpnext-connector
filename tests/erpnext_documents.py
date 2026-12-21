@@ -169,6 +169,8 @@ class FakeDocuments:
     failing_lists: set[str] = field(default_factory=set)
     requests: list[tuple[str, str]] = field(default_factory=list)
     hold: Callable[[], None] | None = None
+    # Inserts per doctype, so a name is never reused after a delete.
+    inserted: dict[str, int] = field(default_factory=dict)
 
     def add_item(
         self,
@@ -326,7 +328,8 @@ class FakeDocuments:
         key = body.get(CONNECTOR_KEY_FIELD)
         if any(d.get(CONNECTOR_KEY_FIELD) == key for d in docs):
             return httpx.Response(417, json={"exc_type": "UniqueValidationError"})
-        doc = {**body, "name": f"{_PREFIXES[doctype]}-{len(docs) + 1:04d}"}
+        self.inserted[doctype] = self.inserted.get(doctype, 0) + 1
+        doc = {**body, "name": f"{_PREFIXES[doctype]}-{self.inserted[doctype]:04d}"}
         # Later inserts are newer, as ERPNext's creation times are.
         doc["creation"] = f"2026-11-12 09:00:00.{len(self.requests):06}"
         if doctype in self.drops_key:

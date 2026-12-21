@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -582,6 +583,57 @@ def test_a_key_counts_the_lines_cancelled_connector_work_orders(
     assert [w["connector_key"] for w in submitted(documents)] == [
         "SO-0001-I1:work-order:1"
     ]
+
+
+def test_a_deleted_cancelled_work_orders_key_is_never_reused(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    orders(erpnext, [2])
+    run(store, documents, [line(1, 2)], bins(actual=1))
+    documents.cancel("Work Order", "WO-0001")
+    run(store, documents, [line(1, 2)], bins(actual=1))
+    documents.docs["Work Order"].remove(documents.doc("Work Order", "WO-0001"))
+    documents.set_work_order("WO-0002", status="Closed")
+
+    run(store, documents, [line(1, 2)])
+
+    assert [
+        (w["name"], w["qty"], w["connector_key"]) for w in submitted(documents)
+    ] == [
+        ("WO-0002", 1, "SO-0001-I1:work-order:1"),
+        ("WO-0003", 2, "SO-0001-I1:work-order:2"),
+    ]
+    made_ = [d["work order"] for a, d in record(store) if a == CREATED_RECORD_ACTION]
+    assert made_ == ["WO-0001", "WO-0002", "WO-0003"]
+
+
+def test_a_key_naming_a_known_work_order_is_a_problem_not_a_new_one(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    # The list answers no keys, as when the key field is not readable.
+    orders(erpnext, [2])
+    run(store, documents, [line(1, 2)], bins(actual=1))
+    work_orders = [replace(w, key=None) for w in read(documents)]
+
+    assert make_work_orders(
+        store,
+        erpnext,
+        plan([line(1, 2)], work_orders, bins(planned=1)),
+        work_orders,
+        BOMS,
+        company=COMPANY,
+        warehouse=WAREHOUSE,
+        now=NOW,
+        dry_run=False,
+    )
+
+    assert len(documents.of("Work Order")) == 1
+    assert [a for a, _ in record(store)] == [CREATED_RECORD_ACTION]
+    problem = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0001")
+    assert problem is not None
+    assert problem.details["Line SO-0001-I1"] == (
+        f"{X}: its next connector key names WO-0001, an earlier Work Order"
+    )
 
 
 def test_a_draft_refused_at_submit_is_a_problem_of_its_order(
