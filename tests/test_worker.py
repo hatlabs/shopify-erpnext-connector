@@ -13,7 +13,7 @@ from urllib.parse import unquote
 
 import httpx
 import pytest
-from erpnext_documents import FakeDocuments
+from erpnext_documents import FakeDocuments, fake_erpnext
 from helpers import (
     ERPNEXT_URL,
     LOCATION_ID,
@@ -4253,13 +4253,20 @@ def test_global_dry_run_records_the_work_order_it_would_make(
     world.store.close()
 
 
-def test_order_dry_run_makes_no_work_order(tmp_path: Path) -> None:
+def test_order_dry_run_reads_and_writes_no_work_order(tmp_path: Path) -> None:
+    """A Sales Order of a Shopify order that order mode on would give a Work
+    Order: booked before the cutover, by the integration it replaces."""
     world = work_orders_world(tmp_path, mode=OrderMode.DRY_RUN)
-    world.erpnext.add_sales_order_line(1, item_code(1), 1)
+    row = {"item_code": item_code(1), "qty": 1, "rate": 10.0, "warehouse": WAREHOUSE}
+    body: dict[str, object] = {"shopify_order_id": order_id(7), "items": [row]}
+    erpnext = fake_erpnext(world.config, world.erpnext.documents)
+    erpnext.insert_and_submit("Sales Order", "earlier", body, lambda _: True)
 
     world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
 
-    assert work_orders(world) == []
+    requests = world.erpnext.documents.requests
+    assert [r for r in requests if r[1] == "Work Order"] == []
     world.store.close()
 
 
