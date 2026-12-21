@@ -30,6 +30,12 @@ from shopify_erpnext_connector.store import (
 CLI_NAME = "shopify-erpnext-connector"
 # The detail naming the event an order problem is about, by its ledger key.
 EVENT_KEY_DETAIL = "Event key"
+# The context of a stock shortfall while Work Orders are on: what each short
+# item misses, and either the open Work Orders covering it or what they leave
+# uncovered, which makes its email due at once.
+SHORT_ITEMS_CONTEXT = "Short items"
+COVERED_BY_CONTEXT = "Covered by Work Orders"
+UNCOVERED_CONTEXT = "Not covered by open Work Orders"
 
 
 class ProblemKind(StrEnum):
@@ -54,7 +60,8 @@ class ProblemKind(StrEnum):
     # fulfillments wait, its payments are still booked.
     ORDER_DELIVERY_FAILED = "order_delivery_failed"
     # A Delivery Note ERPNext refused for too little stock; emailed only once
-    # it has been open for the configured delay.
+    # it has been open for the configured delay, unless Work Orders are on
+    # and they do not cover it.
     ORDER_STOCK_SHORTFALL = "order_stock_shortfall"
     # An order whose documents in ERPNext no longer match what the connector
     # booked, found by reconciliation.
@@ -289,8 +296,13 @@ def email_due_at(
     """When the problem's email becomes due, or None if it is due at once: a
     stock shortfall is emailed only once it has been open for
     `shortfall_email_delay`, counted from when it opened, so a change in it
-    does not restart the wait."""
-    if problem.kind is not ProblemKind.ORDER_STOCK_SHORTFALL or orders is None:
+    does not restart the wait. One that open Work Orders were found not to
+    cover is due at once."""
+    if (
+        problem.kind is not ProblemKind.ORDER_STOCK_SHORTFALL
+        or orders is None
+        or UNCOVERED_CONTEXT in problem.details
+    ):
         return None
     return parse_utc_timestamp(problem.opened_at) + orders.shortfall_email_delay
 

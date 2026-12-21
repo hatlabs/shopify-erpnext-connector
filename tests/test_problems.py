@@ -8,11 +8,15 @@ from helpers import make_orders_config
 
 from shopify_erpnext_connector.config import Environment
 from shopify_erpnext_connector.problems import (
+    COVERED_BY_CONTEXT,
     NOTICE_KINDS,
+    UNCOVERED_CONTEXT,
     Problem,
     ProblemKind,
+    StoredProblem,
     count_open_problems,
     count_unsent_emails,
+    email_due_at,
     get_problem,
     open_problems,
     order_command,
@@ -473,3 +477,44 @@ def test_unsent_count_leaves_out_a_shortfall_within_its_email_delay(
 
     assert count_unsent_emails(store, ORDERS, due - timedelta(seconds=1)) == 0
     assert count_unsent_emails(store, ORDERS, due) == 1
+
+
+def stored_shortfall(
+    store: sqlite3.Connection, context: dict[str, str]
+) -> StoredProblem:
+    shortfall = Problem(
+        ProblemKind.ORDER_STOCK_SHORTFALL, "1001", {"Order": "#1001"}, context
+    )
+    record_check(store, ProblemKind.ORDER_STOCK_SHORTFALL, [shortfall], NOW)
+    stored = get_problem(store, ProblemKind.ORDER_STOCK_SHORTFALL, "1001")
+    assert stored is not None
+    return stored
+
+
+def test_a_shortfall_no_work_order_covers_is_due_at_once(
+    store: sqlite3.Connection,
+) -> None:
+    stored = stored_shortfall(store, {UNCOVERED_CONTEXT: "TEST-SKU-001: 1"})
+
+    assert email_due_at(stored, ORDERS) is None
+    assert count_unsent_emails(store, ORDERS, NOW) == 1
+
+
+def test_a_shortfall_work_orders_cover_waits_its_delay(
+    store: sqlite3.Connection,
+) -> None:
+    stored = stored_shortfall(store, {COVERED_BY_CONTEXT: "WO-00001"})
+
+    assert email_due_at(stored, ORDERS) == NOW + ORDERS.shortfall_email_delay
+
+
+def test_a_shortfall_losing_its_cover_is_due_at_once_with_one_email(
+    store: sqlite3.Connection,
+) -> None:
+    covered = stored_shortfall(store, {COVERED_BY_CONTEXT: "WO-00001"})
+
+    uncovered = stored_shortfall(store, {UNCOVERED_CONTEXT: "TEST-SKU-001: 1"})
+
+    assert uncovered.fingerprint == covered.fingerprint
+    assert uncovered.opened_at == covered.opened_at
+    assert email_due_at(uncovered, ORDERS) is None
