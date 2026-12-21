@@ -4287,6 +4287,23 @@ def test_an_erpnext_outage_for_work_orders_leaves_the_sync_running(
     world.store.close()
 
 
+def test_a_work_order_read_outage_leaves_the_sync_running(tmp_path: Path) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.failing_lists.add("Work Order")
+
+    ticket = world.worker.request_pass()
+    world.worker.run_pass(NOW + SETTLE)
+
+    assert world.worker.wait_for_pass(ticket, 0) is PassResult.COMPLETED
+    assert availability(world) == (4, 4, 4)
+    assert work_orders(world) == []
+    world.erpnext.documents.failing_lists.clear()
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    assert [w["docstatus"] for w in work_orders(world)] == [1]
+    world.store.close()
+
+
 def test_a_work_order_erpnext_never_answers_backs_off_then_alerts(
     tmp_path: Path,
 ) -> None:

@@ -224,6 +224,14 @@ def test_a_hand_made_work_order_without_a_line_covers_its_order() -> None:
     assert reasons(found)["SO-0002-I1"] == COVERED_BY_WORK_ORDER
 
 
+def test_a_work_order_naming_only_its_order_covers_its_lines_in_order() -> None:
+    lines = [line(1, position=1), line(1, position=2)]
+    found = plan(lines, [work_order(1, position=None)], bins(planned=1))
+
+    assert made(found) == {"SO-0001-I2": 1}
+    assert reasons(found)["SO-0001-I1"] == COVERED_BY_WORK_ORDER
+
+
 def test_a_lines_own_open_work_order_covers_it() -> None:
     found = plan([line(1, 2)], [work_order(1)], bins(planned=1))
 
@@ -857,4 +865,19 @@ def test_a_dry_run_records_what_it_would_make_once(
             WOULD_CREATE_RECORD_ACTION,
             {"sales order": "SO-0001", "line": "SO-0001-I1", "item": X, "qty": 1},
         )
+    ]
+
+
+def test_a_dry_run_records_again_when_the_quantity_changes(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    orders(erpnext, [2])
+
+    run(store, documents, [line(1, 2)], bins(actual=1), dry_run=True)
+    run(store, documents, [line(1, 2)], dry_run=True)
+    run(store, documents, [line(1, 2)], dry_run=True)
+
+    assert [(e.action, e.detail["qty"]) for e in order_record(store, "5000000001")] == [
+        (WOULD_CREATE_RECORD_ACTION, 1),
+        (WOULD_CREATE_RECORD_ACTION, 2),
     ]
