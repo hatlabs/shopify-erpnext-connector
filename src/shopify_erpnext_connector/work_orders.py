@@ -19,11 +19,11 @@ can take, from hand-made orders or lines at the cap, is not built.
 A line's Work Orders are keyed by the line and an index one above the
 highest of its connector Work Orders that are submitted or cancelled, so a
 draft left by a failed submit carries the key the next attempt uses, and a
-deleted one's index is never used again. A key that names a submitted Work
-Order already read is a problem of the line, never a Work Order made. A
-draft is submitted when its
-quantity fits what the line is assigned, and deleted otherwise; deleting a
-draft is not cancelling, which the connector never does. Each attempt also
+new key never names a submitted or cancelled Work Order still in ERPNext. A
+key that names a submitted Work Order already read is a problem of the line,
+never a Work Order made. A draft is submitted when its quantity fits what
+the line is assigned, and deleted otherwise; deleting a draft is not
+cancelling, which the connector never does. Each attempt also
 deletes the connector's drafts on lines it no longer plans, as of a
 delivered, closed or on-hold order, so a draft is never submitted by hand
 for units nobody ordered. ERPNext refusing a
