@@ -171,7 +171,7 @@ The `[orders]` section enables order booking. Without it the connector syncs inv
 | `orders.erpnext_first_tag_prefix` | `erpnext:` | the tag prefix that marks an order created in ERPNext first, see [ERPNext-first orders](go-live.md#erpnext-first-orders) |
 | `orders.poll_interval_seconds` | unset | how often Shopify's changed orders are read, in seconds; unset, on every pass |
 | `orders.settle_seconds` | `120` | how long a new order waits before its first write, so a tag added just after it was created is seen |
-| `orders.shortfall_email_delay_hours` | `24` | how long a Delivery Note's stock shortfall lasts before it is emailed |
+| `orders.shortfall_email_delay_hours` | `24` | how long a Delivery Note's stock shortfall lasts before it is emailed; while Work Orders are on, only one that open Work Orders cover waits (see [Stock shortfalls and Work Orders](operations.md#stock-shortfalls-and-work-orders)) |
 | `orders.naming_series.sales_order` | required | the naming series of Sales Orders |
 | `orders.naming_series.sales_invoice` | required | the naming series of Sales Invoices |
 | `orders.naming_series.delivery_note` | required | the naming series of Delivery Notes |

@@ -11,7 +11,8 @@ Expired, is retried on a later pass. A failed `make` can have committed its
 Communication before answering, so a retry may duplicate the email; that is
 accepted. Attempts are bounded per problem version and spaced apart, so a
 broken mail account does not repeat the email every pass. A stock shortfall
-is not emailed until its delay is over (`email_waits`).
+is not emailed until its delay is over, unless open Work Orders were found
+not to cover it (`email_waits`).
 
 An email is read by someone who may not know the connector, such as a support
 service, so it says what the connector is and states how the problem resolves
