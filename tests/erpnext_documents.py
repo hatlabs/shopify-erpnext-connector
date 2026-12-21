@@ -108,6 +108,8 @@ class FakeDocuments:
     `submit_refusals` answers the next submits of a doctype with a plain 417
     ValidationError; `lost_submits` answers them 500 and holds them until
     `commit_late`, as a submit ERPNext commits after the client gave up.
+    `delete_answers` answers the next deletes of a draft with its statuses,
+    in order, without deleting.
     A cancel is refused for a document that is not submitted and for a
     Delivery Note against a Closed Sales Order; `lost_cancels` commits the
     next cancels of a doctype and answers them 500. A Delivery Note against a
@@ -150,6 +152,7 @@ class FakeDocuments:
     submit_refusals: dict[str, int] = field(default_factory=dict)
     lost_submits: dict[str, int] = field(default_factory=dict)
     lost_cancels: dict[str, int] = field(default_factory=dict)
+    delete_answers: list[int] = field(default_factory=list)
     status_refusals: int = 0
     status_refusal_type: str = "ValidationError"
     lost_statuses: int = 0
@@ -509,6 +512,10 @@ class FakeDocuments:
         doc = self.doc(doctype, name)
         if doc["docstatus"] != 0:
             return httpx.Response(417, json=_VALIDATION_BODY)
+        if self.delete_answers:
+            status = self.delete_answers.pop(0)
+            body = _VALIDATION_BODY if status < 500 else {}
+            return httpx.Response(status, json=body)
         self.docs[doctype].remove(doc)
         return httpx.Response(202, json={"message": "ok"})
 

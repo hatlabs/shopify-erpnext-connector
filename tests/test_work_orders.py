@@ -641,6 +641,70 @@ def test_a_draft_of_a_line_no_longer_planned_is_deleted(
     ]
 
 
+def test_an_outage_reading_drafts_ends_the_attempt_before_any_line(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    orders(erpnext, [1])
+    work_orders = read(documents)
+    planned = plan([line(1)], work_orders)
+    documents.failing_lists.add("Work Order")
+
+    attempt = make_work_orders(
+        store,
+        fake_erpnext(make_config(), documents),
+        planned,
+        work_orders,
+        BOMS,
+        company=COMPANY,
+        warehouse=WAREHOUSE,
+        now=NOW,
+        dry_run=False,
+        unanswered={},
+    )
+
+    assert attempt.end is AttemptEnd.UNSETTLED
+    assert (attempt.answered, attempt.unanswered) == (set(), set())
+    assert documents.of("Work Order") == []
+
+
+def test_an_outage_deleting_a_stray_draft_ends_the_attempt_before_any_line(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    orders(erpnext, [1], [1])
+    documents.lost_submits["Work Order"] = 1
+    run(store, documents, [line(1)])
+    documents.delete_answers.append(500)
+
+    attempt = run(store, documents, [line(2)])
+
+    assert attempt.end is AttemptEnd.UNSETTLED
+    assert (attempt.answered, attempt.unanswered) == (set(), set())
+    assert [(w["sales_order"], w["docstatus"]) for w in documents.of("Work Order")] == [
+        ("SO-0001", 0)
+    ]
+
+
+def test_a_refused_stray_draft_delete_is_logged_and_the_lines_go_on(
+    store: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    documents: FakeDocuments,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    orders(erpnext, [1], [1])
+    documents.lost_submits["Work Order"] = 1
+    run(store, documents, [line(1)])
+    (draft,) = documents.of("Work Order")
+    documents.delete_answers.append(417)
+
+    assert run(store, documents, [line(2)]).settled
+
+    assert [(w["sales_order"], w["docstatus"]) for w in documents.of("Work Order")] == [
+        ("SO-0001", 0),
+        ("SO-0002", 1),
+    ]
+    assert f"Work Order draft {draft['name']} not deleted" in caplog.text
+
+
 def test_a_draft_of_part_of_the_need_is_submitted_and_the_rest_made(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:
