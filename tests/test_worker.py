@@ -65,6 +65,7 @@ from shopify_erpnext_connector.orders import UNMIRRORED_GRACE
 from shopify_erpnext_connector.poller import dirty_items
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
+    SHORT_ITEMS_CONTEXT,
     UNCOVERED_CONTEXT,
     ProblemKind,
     StoredProblem,
@@ -3369,6 +3370,24 @@ def test_a_shortfall_lasting_past_its_delay_is_emailed_once(tmp_path: Path) -> N
     stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
     assert stored is not None
     assert not stored.email_pending
+    world.store.close()
+
+
+def test_with_work_orders_off_a_shortfall_short_of_stock_waits_its_delay(
+    tmp_path: Path,
+) -> None:
+    world = short_world(tmp_path, email_enabled=True, actual=0)
+
+    world.worker.run_pass(FIRST_TRY + MAX_RETRY_BACKOFF)
+    assert shortfall_emails(world) == 0
+    stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
+    assert stored is not None
+    assert {SHORT_ITEMS_CONTEXT, COVERED_BY_CONTEXT, UNCOVERED_CONTEXT}.isdisjoint(
+        stored.details
+    )
+
+    world.worker.run_pass(FIRST_TRY + SHORTFALL_DELAY)
+    assert shortfall_emails(world) == 1
     world.store.close()
 
 
