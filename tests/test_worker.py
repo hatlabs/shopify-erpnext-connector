@@ -4336,6 +4336,35 @@ def test_a_requested_full_pass_makes_work_orders_during_their_backoff(
     world.store.close()
 
 
+def test_an_answer_restarts_a_lines_count_of_unanswered_work_orders(
+    tmp_path: Path,
+) -> None:
+    """ERPNext refusing the line's Work Order is an answer, and the line is
+    written again in the next full pass."""
+    world = work_orders_world(tmp_path)
+    documents = world.erpnext.documents
+    world.worker.run_pass(NOW)
+    documents.lost["Work Order"] = UNANSWERED_ALERT_AFTER - 1
+
+    for k in range(UNANSWERED_ALERT_AFTER + 1):
+        if k == UNANSWERED_ALERT_AFTER - 1:
+            documents.refusals["Work Order"] = 1
+        if k == UNANSWERED_ALERT_AFTER:
+            documents.lost["Work Order"] = 1
+        world.worker.request_pass(full=True)
+        world.worker.run_pass(NOW + SETTLE + k * POLL)
+
+    inserts = documents.writes.count(("insert", "Work Order"))
+    assert inserts == UNANSWERED_ALERT_AFTER + 1
+    assert work_orders(world) == []
+    (sales_order,) = documents.submitted("Sales Order")
+    kind = ProblemKind.WORK_ORDER_FAILED
+    problem = get_problem(world.store, kind, str(sales_order["name"]))
+    assert problem is not None
+    assert [v for v in problem.details.values() if "gave no answer" in str(v)] == []
+    world.store.close()
+
+
 def earlier_sales_order(world: World, n: int, item: int) -> str:
     """A Sales Order of Shopify order `n` for one unit of item `item`, as an
     integration before the connector booked it."""
