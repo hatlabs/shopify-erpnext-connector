@@ -16,7 +16,7 @@ Give the user these roles:
 
 | Role | Needed for |
 |---|---|
-| Stock User | reading the warehouse, Bins, Items and Sales Orders for inventory sync, and the BOMs of Items marked build-to-order with their explosion rows |
+| Stock User | reading the warehouse, Bins, Items and Sales Orders for inventory sync, the BOMs of Items marked build-to-order with their explosion rows, and Work Orders, which closing a Sales Order and `work-orders preview` read |
 | Inbox User | sending problem emails, which are not filed against any document |
 | Sales User | with `[orders]`: creating Customers, Addresses and Sales Orders, reading every Address, closing and reopening Sales Orders, which its submit permission on Sales Order allows, and, with refund booking, adding an edit's units to a submitted Sales Order, which needs write and, for a new row, create permission on it (read from code) |
 | Accounts User | with `[orders]`: creating Sales Invoices and Payment Entries |

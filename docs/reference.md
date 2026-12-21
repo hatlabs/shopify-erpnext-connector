@@ -42,7 +42,7 @@ Reads are `GET` with their parameters in the query string. Mutations are `POST` 
 | `/order/accept` | POST | `{"order": ...}` | `order-accept` |
 | `/order-mode` | POST | `{"mode": "off" \| "dry-run" \| "on"}`, optionally `"cutover"`: ISO 8601 with a UTC offset | `order-mode` |
 | `/refund-booking` | POST | `{"on": true \| false}` | `refund-booking` |
-| `/work-orders` | POST | `{"on": true \| false}` | `work-orders` |
+| `/work-orders` | POST | `{"on": true \| false}` | `work-orders on`, `work-orders off` |
 
 [Operations](operations.md#operator-cli) describes what each does.
 
@@ -80,6 +80,7 @@ The connector checks a request in this order and answers with the first status t
 | 400 | a request lacks a parameter or field it needs or holds a wrong value |
 | 404 | the problem, variant, order or event named does not exist |
 | 409 | the request conflicts with the connector's state, such as an order the connector does not own, an event that has not failed, or a SKU that changed since `bindings` showed it |
+| 503 | `/work-orders/preview` before a full pass has succeeded since start |
 | 502 | `/order/accept`, `/refund-booking`, `/work-orders` or `/work-orders/preview` could not read ERPNext |
 | 503 | `/order/accept`, `/refund-booking`, `/work-orders` or `/work-orders/preview` passed its read deadline |
 | 500 | anything unexpected; the connector's log has the details, the answer does not |

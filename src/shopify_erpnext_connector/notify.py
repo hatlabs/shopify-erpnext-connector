@@ -226,7 +226,8 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "Item's Shopify quantity counts its finished stock only, as for an "
             "Item not marked Build to order; when another Item marked Build to "
             "order with a usable parts list uses it as a part, it sells what is "
-            "left of its pool, as a part does."
+            "left of its pool, as a part does. With automatic Work Orders on, it "
+            "gets none, and work-orders preview leaves its lines out."
         ),
         how_it_resolves=(
             "The problem closes once the Item has a submitted, active default "
