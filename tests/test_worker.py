@@ -35,6 +35,7 @@ from order_fixtures import (
 from order_fixtures import transaction as order_transaction
 from order_ledger import add_order
 
+from shopify_erpnext_connector import work_orders as work_orders_module
 from shopify_erpnext_connector import worker as worker_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
 from shopify_erpnext_connector.backup import KEEP_BACKUPS, backup_directory
@@ -4334,6 +4335,30 @@ def test_a_refused_line_waits_for_a_bin_change_while_its_item_cannot_push(
 
     assert world.erpnext.documents.writes.count(("insert", "Work Order")) == 1
     assert ProblemKind.WORK_ORDER_FAILED in open_kinds(world)
+    world.store.close()
+
+
+def test_work_orders_past_the_cap_are_made_by_the_next_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(work_orders_module, "MAX_WORK_ORDERS_PER_PASS", 1)
+    world = work_orders_world(tmp_path)
+    world.shopify.order_shop.add(placed_order(2))
+    touch = world.erpnext._touch_submitted
+
+    def touch_all_but_work_orders(request: httpx.Request) -> None:
+        if "Work Order" not in unquote(request.url.path):
+            touch(request)
+
+    # No Bin change of a Work Order's submit starts the next attempt.
+    monkeypatch.setattr(world.erpnext, "_touch_submitted", touch_all_but_work_orders)
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    assert len(work_orders(world)) == 1
+
+    world.worker.run_pass(NOW + SETTLE + POLL)
+
+    assert len(work_orders(world)) == 2
     world.store.close()
 
 

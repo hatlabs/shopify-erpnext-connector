@@ -33,7 +33,8 @@ ends the attempt, left to the next. A line ERPNext gives no answer for
 attempts after it go on past it to the other lines. A key ERPNext does not
 store, or one two live Work Orders share, halts the attempt: retrying could
 make a Work Order nothing finds again, so the caller makes no more until it
-is restarted or Work Orders are switched off and on.
+is restarted or Work Orders are switched off and on. An attempt makes at
+most `MAX_WORK_ORDERS_PER_PASS`, leaving the rest to the next.
 """
 
 import logging
@@ -81,6 +82,10 @@ from shopify_erpnext_connector.reconcile import check_deadline
 from shopify_erpnext_connector.store import transaction
 
 WORK_ORDER = "Work Order"
+# Work Orders made per pass, each a lookup, an insert and a submit under the
+# writer lock: near the operator commands' 90 s lock wait at normal ERPNext
+# latency. The rest wait for the next pass.
+MAX_WORK_ORDERS_PER_PASS = 25
 # Sales Order names per Work Order request, keeping the `in` filter's URL short.
 WORK_ORDER_CHUNK_SIZE = 100
 _CLOSED = "Closed"
@@ -371,6 +376,8 @@ class AttemptEnd(Enum):
     # A key error: no more attempts until a restart or Work Orders are
     # switched off and on.
     HALTED = "halted"
+    # `MAX_WORK_ORDERS_PER_PASS` were made; the next pass goes on.
+    CAPPED = "capped"
 
 
 @dataclass(frozen=True)
@@ -431,6 +438,10 @@ def make_work_orders(
         answered.add(name)
         try:
             maker.settle(planned)
+        except _Capped:
+            answered.discard(name)
+            record_found(connection, list(maker.problems.values()), now)
+            return attempt(AttemptEnd.CAPPED)
         except _KeyCollision as collision:
             maker.refused(
                 planned.line,
@@ -488,6 +499,10 @@ def _refusal(error: ErpNextError) -> str:
     return f"The Work Order's connector key is unusable ({type(error).__name__})"
 
 
+class _Capped(Exception):
+    """The pass has made `MAX_WORK_ORDERS_PER_PASS` Work Orders."""
+
+
 class _KeyCollision(Exception):
     """The key of a Work Order to make names one already submitted."""
 
@@ -515,6 +530,7 @@ class _Maker:
         self._warehouse = warehouse
         self._now = now
         self._submitted = {w.name for w in work_orders if w.docstatus == _SUBMITTED}
+        self._made = 0
         self.problems: dict[str, Problem] = {}
 
     def settle(self, planned: LinePlan) -> None:
@@ -596,6 +612,8 @@ class _Maker:
     def _submit(self, line: OpenLine, key: str, qty: Decimal) -> bool:
         """Insert and submit the line's Work Order for `qty` under `key`;
         False if ERPNext changed what it would make."""
+        if self._made >= MAX_WORK_ORDERS_PER_PASS:
+            raise _Capped
         bom = self._boms[line.item_code]
 
         def matches(doc: Document) -> bool:
@@ -625,6 +643,7 @@ class _Maker:
                 **_detail(line, quantity(made) if is_number(made) else qty),
             },
         )
+        self._made += 1
         return True
 
     def _body(self, line: OpenLine, qty: Decimal) -> Document:

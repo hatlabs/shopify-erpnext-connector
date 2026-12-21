@@ -70,7 +70,8 @@ lines need, before inventory sync, which so sees their Bin effects. In
 dry-run it records the Work Orders it would make instead. A failure is
 logged and does not end the inventory part of the pass. After an attempt an
 outage ended, only the retry, at the backoff of a failed item, tries again.
-A key error halts them until a restart or until they are switched off and on.
+One that stopped at the per-pass cap goes on in the next pass. A key error
+halts them until a restart or until they are switched off and on.
 
 Between passes the loop backs up the store once a day; a failed backup is
 retried after `BACKUP_RETRY_INTERVAL`, not on every iteration. The last
@@ -352,6 +353,8 @@ class Worker:
         self._orders_read_at: datetime | None = None
         # When Work Orders are tried again after an attempt an outage ended.
         self._work_orders_backoff: _Backoff | None = None
+        # Whether the last attempt stopped at the per-pass cap.
+        self._work_orders_capped = False
         # Each Sales Order line's attempts in a row without an ERPNext answer.
         self._work_orders_unanswered: dict[str, int] = {}
         # When the Work Orders a key error halted were switched on; switching
@@ -700,8 +703,8 @@ class Worker:
         self, now: datetime, changed: Collection[str], *, full: bool, dry: bool
     ) -> None:
         """Make Work Orders after a Bin change of a build-to-order Item in
-        `changed`, in a full pass, after the switch went on, or when a retry
-        is due."""
+        `changed`, in a full pass, after the switch went on, after an attempt
+        that stopped at the per-pass cap, or when a retry is due."""
         orders = self._config.orders
         if orders is None or not self._parts_lists:
             return
@@ -717,7 +720,12 @@ class Worker:
         if backoff is not None:
             due = switched or backoff.retry_at <= now
         else:
-            due = full or switched or not set(self._parts_lists).isdisjoint(changed)
+            due = (
+                full
+                or switched
+                or self._work_orders_capped
+                or not set(self._parts_lists).isdisjoint(changed)
+            )
         if not due:
             return
         self._work_orders_seen = since
@@ -744,6 +752,7 @@ class Worker:
             return
         if attempt.end is AttemptEnd.HALTED:
             self._work_orders_halted = since
+        self._work_orders_capped = attempt.end is AttemptEnd.CAPPED
         planned = {p.line.line for p in plan.lines} - attempt.answered
         unanswered = {
             line: count

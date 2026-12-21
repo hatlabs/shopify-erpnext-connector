@@ -28,6 +28,7 @@ from shopify_erpnext_connector.work_orders import (
     COVERED_BY_STOCK,
     COVERED_BY_WORK_ORDER,
     CREATED_RECORD_ACTION,
+    MAX_WORK_ORDERS_PER_PASS,
     REMOVED_OR_REFUNDED,
     WORK_ORDER_CHUNK_SIZE,
     WOULD_CREATE_RECORD_ACTION,
@@ -824,6 +825,22 @@ def test_a_line_unanswered_too_often_is_refused_and_the_rest_go_on(
         f"{X}: ERPNext gave no answer for its Work Order"
         f" {UNANSWERED_ALERT_AFTER} times in a row; the connector keeps trying"
     )
+
+
+def test_a_pass_makes_at_most_its_cap_and_the_next_goes_on(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    count = MAX_WORK_ORDERS_PER_PASS + 1
+    orders(erpnext, *[[1]] * count)
+    lines = [line(n) for n in range(1, count + 1)]
+
+    first = run(store, documents, lines)
+    second = run(store, documents, lines)
+
+    assert first.end is AttemptEnd.CAPPED
+    assert len(first.answered) == MAX_WORK_ORDERS_PER_PASS
+    assert second.settled
+    assert len(submitted(documents)) == count
 
 
 def test_a_dry_run_records_what_it_would_make_once(
