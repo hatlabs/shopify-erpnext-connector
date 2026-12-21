@@ -64,6 +64,8 @@ from shopify_erpnext_connector.notify import MAKE_METHOD
 from shopify_erpnext_connector.orders import UNMIRRORED_GRACE
 from shopify_erpnext_connector.poller import dirty_items
 from shopify_erpnext_connector.problems import (
+    COVERED_BY_CONTEXT,
+    UNCOVERED_CONTEXT,
     ProblemKind,
     StoredProblem,
     get_problem,
@@ -3301,10 +3303,19 @@ SHORTFALL_DELAY = make_orders_config().shortfall_email_delay
 FIRST_TRY = NOW + SETTLE
 
 
-def short_world(tmp_path: Path, *, email_enabled: bool = False) -> World:
+def short_world(
+    tmp_path: Path,
+    *,
+    email_enabled: bool = False,
+    work_orders: bool = False,
+    actual: float = 3,
+) -> World:
     """Order 1001, fulfilled and booked, its Delivery Note short of stock."""
     world = orders_world(tmp_path, email_enabled=email_enabled)
-    world.bind(1, actual=3)
+    if work_orders:
+        with transaction(world.store):
+            set_work_orders(world.store, NOW - HOUR)
+    world.bind(1, actual=actual)
     node = placed_order(1)
     node["fulfillments"] = [fulfillment(1, "SUCCESS", NOW - SECOND)]
     world.shopify.order_shop.add(node)
@@ -3358,6 +3369,78 @@ def test_a_shortfall_lasting_past_its_delay_is_emailed_once(tmp_path: Path) -> N
     stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
     assert stored is not None
     assert not stored.email_pending
+    world.store.close()
+
+
+def test_with_work_orders_on_a_shortfall_none_covers_is_emailed_at_once(
+    tmp_path: Path,
+) -> None:
+    world = short_world(tmp_path, email_enabled=True, work_orders=True, actual=0)
+
+    assert shortfall_emails(world) == 1
+    stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
+    assert stored is not None
+    assert stored.details[UNCOVERED_CONTEXT] == f"{item_code(1)}: 1"
+    world.store.close()
+
+
+# The pass that reads order 1001's fulfillment, after it was booked with its
+# Work Order, and the pass that first tries its Delivery Note.
+SHIPPED = NOW + SETTLE + POLL
+SHIPPED_TRY = SHIPPED + SETTLE
+
+
+def shipped_before_manufacture(tmp_path: Path) -> World:
+    """Order 1001 of build-to-order item 1, booked with its Work Order and
+    shipped before the Work Order's Manufacture entry is booked."""
+    world = work_orders_world(tmp_path, email_enabled=True)
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    assert len(work_orders(world)) == 1
+    world.erpnext.documents.shortages.add(item_code(1))
+    world.shopify.order_shop.update(
+        int(order_id(1)),
+        SHIPPED - SECOND,
+        fulfillments=[fulfillment(1, "SUCCESS", SHIPPED - SECOND)],
+    )
+    world.worker.run_pass(SHIPPED)
+    world.worker.run_pass(SHIPPED_TRY)
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == [order_id(1)]
+    return world
+
+
+def test_a_shortfall_its_own_work_order_covers_waits_and_clears_unemailed(
+    tmp_path: Path,
+) -> None:
+    world = shipped_before_manufacture(tmp_path)
+    (made,) = work_orders(world)
+    stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
+    assert stored is not None
+    assert stored.details[COVERED_BY_CONTEXT] == made["name"]
+    assert shortfall_emails(world) == 0
+
+    world.erpnext.documents.set_work_order(made["name"], status="Completed", produced=1)
+    world.erpnext.set_bin(item_code(1), actual=1)
+    world.erpnext.documents.shortages.clear()
+    world.worker.run_pass(SHIPPED_TRY + HOUR)
+
+    assert len(world.erpnext.documents.submitted("Delivery Note")) == 1
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    world.worker.run_pass(SHIPPED_TRY + 2 * SHORTFALL_DELAY)
+    assert shortfall_emails(world) == 0
+    world.store.close()
+
+
+def test_a_covered_shortfall_is_emailed_at_the_retry_after_its_cover_goes(
+    tmp_path: Path,
+) -> None:
+    world = shipped_before_manufacture(tmp_path)
+    (made,) = work_orders(world)
+
+    world.erpnext.documents.cancel("Work Order", made["name"])
+    world.worker.run_pass(SHIPPED_TRY + MAX_RETRY_BACKOFF)
+
+    assert shortfall_emails(world) == 1
     world.store.close()
 
 
@@ -4120,11 +4203,15 @@ def test_with_refund_booking_an_unpaid_cancellation_is_credited_and_closed(
 
 
 def work_orders_world(
-    tmp_path: Path, *, on: bool = True, mode: OrderMode = OrderMode.ON
+    tmp_path: Path,
+    *,
+    on: bool = True,
+    mode: OrderMode = OrderMode.ON,
+    email_enabled: bool = False,
 ) -> World:
     """Item 1 built to order from PART, of which 5 are in stock, with item 2
     sharing the part and the part sold on its own as variant 3."""
-    world = orders_world(tmp_path, mode)
+    world = orders_world(tmp_path, mode, email_enabled=email_enabled)
     world.bind(1)
     world.bind(2)
     world.shopify.add_variant(3, PART, 0, "DENY")

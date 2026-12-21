@@ -1220,7 +1220,7 @@ def context(
     store: sqlite3.Connection, erpnext: ErpNextClient, delivered: float
 ) -> dict[str, str]:
     return shortfall_context(
-        store, erpnext, OWN, {X: Decimal(str(delivered))}, WAREHOUSE
+        store, erpnext, WAREHOUSE, OWN, {X: Decimal(str(delivered))}
     )
 
 

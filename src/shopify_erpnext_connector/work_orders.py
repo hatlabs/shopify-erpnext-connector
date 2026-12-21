@@ -449,9 +449,9 @@ def cover_shortfall(
 def shortfall_context(
     connection: sqlite3.Connection,
     erpnext: ErpNextClient,
+    warehouse: str,
     sales_order: str,
     delivered: Mapping[str, Decimal],
-    warehouse: str,
 ) -> dict[str, str]:
     """The context of the stock shortfall of a Delivery Note against
     `sales_order` delivering `delivered` of each item from `warehouse`: what
