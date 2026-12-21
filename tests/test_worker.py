@@ -4336,6 +4336,49 @@ def test_a_requested_full_pass_makes_work_orders_during_their_backoff(
     world.store.close()
 
 
+def earlier_sales_order(world: World, n: int, item: int) -> str:
+    """A Sales Order of Shopify order `n` for one unit of item `item`, as an
+    integration before the connector booked it."""
+    row = {"item_code": item_code(item), "qty": 1, "rate": 10.0, "warehouse": WAREHOUSE}
+    body: dict[str, object] = {"shopify_order_id": order_id(n), "items": [row]}
+    erpnext = fake_erpnext(world.config, world.erpnext.documents)
+    erpnext.insert_and_submit("Sales Order", f"earlier {n}", body, lambda _: True)
+    return str(world.erpnext.documents.of("Sales Order")[-1]["name"])
+
+
+def test_an_item_erpnext_never_answers_holds_back_no_other_items_work_orders(
+    tmp_path: Path,
+) -> None:
+    """Item 1's two lines come before item 2's in plan order, and ERPNext
+    never answers a Work Order write for item 1."""
+    world = orders_world(tmp_path, OrderMode.ON)
+    world.bind(1)
+    world.bind(2)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    with transaction(world.store):
+        set_work_orders(world.store, NOW - HOUR)
+    silent = [earlier_sales_order(world, n, 1) for n in (7, 8)]
+    earlier_sales_order(world, 9, 2)
+    world.erpnext.documents.lost_items.add(item_code(1))
+
+    attempts = 2 * UNANSWERED_ALERT_AFTER
+    for k in range(attempts):
+        world.worker.run_pass(NOW + k * HOUR)
+        if k == 1:
+            made = world.erpnext.documents.submitted("Work Order")
+            assert [w["production_item"] for w in made] == [item_code(2)]
+
+    inserts = world.erpnext.documents.writes.count(("insert", "Work Order"))
+    assert inserts == attempts + 1
+    for sales_order in silent:
+        problem = get_problem(world.store, ProblemKind.WORK_ORDER_FAILED, sales_order)
+        assert problem is not None and problem.resolved_at is None
+        assert any("gave no answer" in str(v) for v in problem.details.values())
+    world.store.close()
+
+
 def test_a_key_erpnext_does_not_store_stops_work_orders_until_off_and_on(
     tmp_path: Path,
 ) -> None:

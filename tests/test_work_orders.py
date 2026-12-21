@@ -811,9 +811,10 @@ def test_a_line_erpnext_gives_no_answer_ends_the_attempt(
     assert submitted(documents) == []
 
 
-def test_a_line_unanswered_too_often_is_refused_and_the_rest_go_on(
+def test_a_line_unanswered_too_often_is_reported_and_ends_the_attempt(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:
+    # Finished stock covers SO-0001, so SO-0002 alone gets a Work Order.
     orders(erpnext, [1], [1])
     documents.lost["Work Order"] = 1
 
@@ -821,18 +822,34 @@ def test_a_line_unanswered_too_often_is_refused_and_the_rest_go_on(
         store,
         documents,
         [line(1), line(2)],
+        bins(actual=1),
         unanswered={"SO-0002-I1": UNANSWERED_ALERT_AFTER - 1},
     )
 
-    assert attempt.settled
+    assert attempt.end is AttemptEnd.UNSETTLED
     assert (attempt.answered, attempt.unanswered) == ({"SO-0001-I1"}, {"SO-0002-I1"})
-    assert [w["sales_order"] for w in submitted(documents)] == ["SO-0001"]
     problem = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0002")
-    assert problem is not None
+    assert problem is not None and problem.resolved_at is None
     assert problem.details["Line SO-0002-I1"] == (
         f"{X}: ERPNext gave no answer for its Work Order"
         f" {UNANSWERED_ALERT_AFTER} times in a row; the connector keeps trying"
     )
+
+
+def test_lines_with_fewer_unanswered_writes_go_first(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    orders(erpnext, [1], [1], [1])
+
+    run(
+        store,
+        documents,
+        [line(1), line(2), line(3)],
+        unanswered={"SO-0003-I1": 1, "SO-0001-I1": 2},
+    )
+
+    made = [w["sales_order"] for w in documents.of("Work Order")]
+    assert made == ["SO-0002", "SO-0003", "SO-0001"]
 
 
 def test_a_pass_makes_at_most_its_cap_and_the_next_goes_on(

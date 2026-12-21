@@ -28,9 +28,11 @@ deletes the connector's drafts on lines it no longer plans, as of a
 delivered, closed or on-hold order, so a draft is never submitted by hand
 for units nobody ordered. ERPNext refusing a
 line is a problem of its Sales Order, and the other lines go on; an outage
-ends the attempt, left to the next. A line ERPNext gives no answer for
-`UNANSWERED_ALERT_AFTER` attempts in a row counts as refused, so the
-attempts after it go on past it to the other lines. A key ERPNext does not
+ends the attempt, left to the next, and so does a write ERPNext gives no
+answer for. An attempt tries the lines of items with no such write first,
+so an item ERPNext does not answer holds back no other, and its own lines
+take turns; a line ERPNext gives no answer for `UNANSWERED_ALERT_AFTER`
+attempts in a row is reported as refused. A key ERPNext does not
 store, or one two live Work Orders share, halts the attempt: retrying could
 make a Work Order nothing finds again, so the caller makes no more until it
 is restarted or Work Orders are switched off and on. An attempt makes at
@@ -410,7 +412,10 @@ def make_work_orders(
 
     `unanswered` gives each line's attempts in a row that ERPNext gave no
     answer for; the one that reaches `UNANSWERED_ALERT_AFTER` and those after
-    count the line as refused.
+    also report the line as refused. The lines of items with no such line go
+    first, in plan order, then the others, fewest unanswered first, so a
+    line ERPNext does not answer holds back neither other items nor, for
+    long, the other lines of its own.
 
     In a dry run nothing is written to ERPNext and the order record gets a
     `WOULD_CREATE_RECORD_ACTION` entry, unless its last one for the line
@@ -429,7 +434,7 @@ def make_work_orders(
         except ErpNextError as error:
             _log.warning("Work Orders end for this pass: %s", error)
             return attempt(AttemptEnd.UNSETTLED)
-    for planned in plan.lines:
+    for planned in _in_turn(plan.lines, unanswered):
         if dry_run:
             if planned.quantity > 0:
                 maker.would_make(planned)
@@ -471,7 +476,6 @@ def make_work_orders(
                     f" {UNANSWERED_ALERT_AFTER} times in a row; the connector"
                     " keeps trying",
                 )
-                continue
             _log.warning("Work Orders end for this pass: %s", error)
             record_found(connection, list(maker.problems.values()), now)
             return attempt(AttemptEnd.UNSETTLED)
@@ -483,6 +487,19 @@ def make_work_orders(
             now,
         )
     return attempt(AttemptEnd.SETTLED)
+
+
+def _in_turn(
+    lines: Sequence[LinePlan], unanswered: Mapping[str, int]
+) -> list[LinePlan]:
+    silent = {p.line.item_code for p in lines if unanswered.get(p.line.line, 0)}
+    return sorted(
+        lines,
+        key=lambda p: (
+            p.line.item_code in silent,
+            unanswered.get(p.line.line, 0),
+        ),
+    )
 
 
 def _refused(error: ErpNextError) -> bool:

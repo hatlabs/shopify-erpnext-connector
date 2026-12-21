@@ -98,7 +98,8 @@ def fake_erpnext(config: Config, documents: "FakeDocuments") -> ErpNextClient:
 @dataclass
 class FakeDocuments:
     """`refusals` answers the next inserts of a doctype with 417, `lost`
-    answers them 500 without committing, `nameless` answers them without
+    answers them 500 without committing, as `lost_items` does with every
+    Work Order insert for an Item it holds, `nameless` answers them without
     the stored document's name, and `drops_key` stores them without the key.
     `drift` is added to computed grand totals; `shift` moves an amount from
     computed taxes to the net total. A Delivery Note holding an item in
@@ -140,6 +141,7 @@ class FakeDocuments:
     # Connector keys whose next insert is refused.
     refused_keys: set[str] = field(default_factory=set)
     lost: dict[str, int] = field(default_factory=dict)
+    lost_items: set[str] = field(default_factory=set)
     nameless: dict[str, int] = field(default_factory=dict)
     drops_key: set[str] = field(default_factory=set)
     drift: Decimal = Decimal(0)
@@ -313,6 +315,8 @@ class FakeDocuments:
             return httpx.Response(417, json=_VALIDATION_BODY)
         if self.lost.get(doctype):
             self.lost[doctype] -= 1
+            return httpx.Response(500, json={})
+        if doctype == "Work Order" and body.get("production_item") in self.lost_items:
             return httpx.Response(500, json={})
         if doctype == "Delivery Note" and any(
             self.doc("Sales Order", row["against_sales_order"])["status"] == _CLOSED
