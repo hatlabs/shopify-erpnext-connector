@@ -474,15 +474,10 @@ def _read_cover(
     delivered: Mapping[str, Decimal],
     warehouse: str,
 ) -> ShortfallCover:
-    bins = fetch_bins(erpnext, sorted(delivered), warehouse)
-    short = {
-        code: missing
-        for code, qty in delivered.items()
-        if (missing := qty - max(Decimal(0), quantity(bins[code].actual))) > 0
-    }
-    if not short:
-        return ShortfallCover({}, (), {})
-    codes = sorted(short)
+    # Work Orders and lines are read before Bins, as `plan_from_erpnext`
+    # does: a Manufacture entry booked in between then shows as stock, not
+    # as a short item with no open Work Order.
+    codes = sorted(delivered)
     rows = erpnext.get_list(
         WORK_ORDER,
         fields=_FIELDS,
@@ -499,6 +494,14 @@ def _read_cover(
         lines = fetch_open_lines(connection, erpnext, codes, warehouse)
     else:
         lines = []
+    bins = fetch_bins(erpnext, codes, warehouse)
+    short = {
+        code: missing
+        for code, qty in delivered.items()
+        if (missing := qty - max(Decimal(0), quantity(bins[code].actual))) > 0
+    }
+    if not short:
+        return ShortfallCover({}, (), {})
     cancelled = {
         order
         for order in {line.shopify_order_id for line in lines}

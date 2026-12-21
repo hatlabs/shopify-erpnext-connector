@@ -1287,6 +1287,27 @@ def test_only_a_work_order_into_the_warehouse_covers_it(
     assert context(store, erpnext, 1) == {SHORT_ITEMS_CONTEXT: f"{X}: 1", **expected}
 
 
+def test_a_build_booked_between_the_cover_reads_is_not_uncovered(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    (own,) = lines_of(erpnext, 1)
+    submit_work_order(erpnext, OWN, own)
+    reads: list[str] = []
+
+    def book_the_build() -> None:
+        method, doctype = documents.requests[-1]
+        if method == "GET" and doctype in ("Bin", "Work Order"):
+            reads.append(doctype)
+        # The Manufacture entry lands after the first read is answered.
+        if len(reads) == 2:
+            documents.set_work_order("WO-0001", status="Completed", produced=1)
+            documents.bins[X] = 1
+
+    documents.hold = book_the_build
+
+    assert context(store, erpnext, 1) == {}
+
+
 def test_a_delivery_stock_covers_has_no_cover_to_show(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:
