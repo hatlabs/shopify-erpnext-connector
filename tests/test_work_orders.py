@@ -729,8 +729,8 @@ def test_a_key_naming_a_known_work_order_is_a_problem_not_a_new_one(
 @pytest.mark.parametrize(
     ("drops_key", "cause"),
     [
-        (True, "Work Order insert did not store connector_key"),
-        (False, "2 live Work Order documents share a key"),
+        (True, "Work Order insert did not store connector_key (WO-0001)"),
+        (False, "2 live Work Order documents share a key (A, B)"),
     ],
 )
 def test_a_key_error_halts_work_orders_with_the_problem_open(

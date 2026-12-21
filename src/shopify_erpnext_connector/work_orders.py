@@ -449,10 +449,11 @@ def make_work_orders(
             )
             continue
         except _HALTS as error:
+            names = f" ({', '.join(error.names)})" if error.names else ""
             maker.refused(
                 planned.line,
-                f"{error}; automatic Work Orders stopped until the connector"
-                " restarts or they are switched off and on",
+                f"{error}{names}; automatic Work Orders stopped until the"
+                " connector restarts or they are switched off and on",
             )
             _log.error("automatic Work Orders stopped: %s", error)
             record_found(connection, list(maker.problems.values()), now)
