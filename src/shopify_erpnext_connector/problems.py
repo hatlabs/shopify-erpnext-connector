@@ -228,6 +228,17 @@ def record_found(
         _record_found(connection, problem, timestamp)
 
 
+def resolve_kind(
+    connection: sqlite3.Connection, kind: ProblemKind, now: datetime
+) -> None:
+    """Resolve every open problem of `kind` inside the caller's transaction."""
+    connection.execute(
+        "UPDATE problems SET resolved_at = ?, email_pending = 0"
+        " WHERE kind = ? AND resolved_at IS NULL",
+        (utc_timestamp(now), kind),
+    )
+
+
 def resolve_delivered_notices(connection: sqlite3.Connection, now: datetime) -> None:
     """Resolve the notices whose email has been delivered."""
     for kind in NOTICE_KINDS:

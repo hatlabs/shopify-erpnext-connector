@@ -3360,6 +3360,29 @@ def test_work_orders_off_needs_no_orders_and_no_erpnext(
     assert len(documents.requests) == reads
 
 
+def test_work_orders_off_resolves_their_problems(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    work_order_permissions(documents)
+    orders_on(store)
+    post_work_orders(client, True)
+    kind = ProblemKind.WORK_ORDER_FAILED
+    for subject in ("SO-0001", "SO-0002"):
+        record_check(
+            store,
+            kind,
+            [Problem(kind, subject, {"Sales Order": subject})],
+            NOW,
+            checked=[subject],
+        )
+
+    response = post_work_orders(client, False)
+
+    assert response.status_code == 200
+    assert [p.kind for p in open_problems(store)] == []
+    assert [row[1] for row in audit_rows(store)] == ["work-orders"] * 2
+
+
 # Work Order preview
 
 PREVIEW_ITEM = "TEST-BTO-X"

@@ -497,7 +497,9 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "the others. After a detail saying the connector stopped, it makes "
             "no Work Orders until it restarts or work-orders off and work-orders "
             "on switch them off and on; fix the Work Order connector_key field "
-            "first."
+            "first. work-orders off closes every open problem of this kind. "
+            "While order mode is not on, or under dry-run on, they stay open and "
+            "are not checked again."
         ),
     ),
     ProblemKind.ORDER_VAT_ID: KindText(

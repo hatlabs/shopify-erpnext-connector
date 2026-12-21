@@ -113,6 +113,7 @@ from shopify_erpnext_connector.problems import (
     open_problems,
     parse_problem_key,
     problem_key,
+    resolve_kind,
 )
 from shopify_erpnext_connector.push import recent_pushes, unpushed_since
 from shopify_erpnext_connector.reconcile import (
@@ -1211,6 +1212,8 @@ class ApiServer:
         if was is None:
             return self._work_orders_answer(connection, False)
         set_work_orders(connection, None)
+        # Nothing rechecks them while Work Orders are off.
+        resolve_kind(connection, ProblemKind.WORK_ORDER_FAILED, self._clock())
         self.audit_mutation(
             request, WORK_ORDERS_ACTION, {"old": utc_timestamp(was), "new": None}
         )
