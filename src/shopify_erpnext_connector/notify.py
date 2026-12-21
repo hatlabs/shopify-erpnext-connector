@@ -481,8 +481,9 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "quantity already counts the order."
         ),
         how_it_resolves=(
-            "The connector tries the line again whenever the Bin of the Item "
-            "changes in the connector's warehouse, and on every full pass, hourly "
+            "The connector tries the line again whenever the Bin of the Item, or "
+            "of a part of an Item marked build-to-order, changes in the "
+            "connector's warehouse, and on every full pass, hourly "
             "or when rerun asks for one. The problem closes once the line gets "
             "its Work Order, or once it needs none: when finished stock or an "
             "open Work Order covers it, or when the Sales Order is delivered, "

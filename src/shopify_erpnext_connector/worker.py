@@ -559,7 +559,7 @@ class Worker:
     def _sync(self, now: datetime, *, full: bool, dry: bool) -> None:
         connection = self._connection
         self._computing = []
-        poll_bins(
+        changed = poll_bins(
             connection,
             self._erpnext,
             self._config.warehouse,
@@ -582,7 +582,7 @@ class Worker:
             # stale push either.
             drop_unbound_pending(connection)
             mark_dirty(connection, list(by_item), now)
-        self._work_orders(now, full=full, dry=dry)
+        self._work_orders(now, changed, full=full, dry=dry)
 
         dirty = dirty_items(connection)
         # An unbound variant's Shopify quantity is left alone.
@@ -696,7 +696,12 @@ class Worker:
         for order_id in result.progressed:
             self._order_backoff.pop(order_id, None)
 
-    def _work_orders(self, now: datetime, *, full: bool, dry: bool) -> None:
+    def _work_orders(
+        self, now: datetime, changed: Collection[str], *, full: bool, dry: bool
+    ) -> None:
+        """Make Work Orders after a Bin change of a build-to-order Item in
+        `changed`, in a full pass, after the switch went on, or when a retry
+        is due."""
         orders = self._config.orders
         if orders is None or not self._parts_lists:
             return
@@ -712,10 +717,7 @@ class Worker:
         if backoff is not None:
             due = switched or backoff.retry_at <= now
         else:
-            changed = not set(self._parts_lists).isdisjoint(
-                dirty_items(self._connection)
-            )
-            due = full or switched or changed
+            due = full or switched or not set(self._parts_lists).isdisjoint(changed)
         if not due:
             return
         self._work_orders_seen = since

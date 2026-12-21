@@ -4321,6 +4321,22 @@ def test_a_key_erpnext_does_not_store_stops_work_orders_until_off_and_on(
     world.store.close()
 
 
+def test_a_refused_line_waits_for_a_bin_change_while_its_item_cannot_push(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.erpnext.documents.refusals["Work Order"] = 100
+    world.shopify.rejects[inventory_item_id(1)] = REJECTED_CODE
+    world.worker.run_pass(NOW)
+
+    for k in range(10):
+        world.worker.run_pass(NOW + SETTLE + k * POLL)
+
+    assert world.erpnext.documents.writes.count(("insert", "Work Order")) == 1
+    assert ProblemKind.WORK_ORDER_FAILED in open_kinds(world)
+    world.store.close()
+
+
 def test_a_pass_without_changes_reads_no_work_orders(tmp_path: Path) -> None:
     world = work_orders_world(tmp_path)
     world.worker.run_pass(NOW)
