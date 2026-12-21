@@ -3484,11 +3484,16 @@ def test_the_preview_works_with_orders_off(
 ) -> None:
     preview_orders(documents, worker, 1)
     orders_mode(store, OrderMode.OFF)
+    set_dry_run(store, True)
 
     response = get_preview(client)
 
     assert response.status_code == 200
     assert len(response.json()["lines"]) == 1
+    assert (response.json()["order_mode"], response.json()["dry_run"]) == (
+        "off",
+        True,
+    )
 
 
 @pytest.mark.parametrize("orders_config", [None])
@@ -3517,7 +3522,7 @@ def test_the_preview_waits_for_a_first_full_pass(
     assert documents.requests == []
 
 
-def test_the_preview_waits_for_a_running_pass(
+def test_the_preview_does_not_wait_for_a_running_pass(
     client: httpx.Client, documents: FakeDocuments, worker: FakeWorker
 ) -> None:
     preview_orders(documents, worker, 1)
@@ -3525,8 +3530,8 @@ def test_the_preview_waits_for_a_running_pass(
     with worker.writer_lock:
         response = get_preview(client)
 
-    assert response.status_code == 503
-    assert documents.requests == []
+    assert response.status_code == 200
+    assert len(response.json()["lines"]) == 1
 
 
 def test_the_preview_reports_an_erpnext_outage(

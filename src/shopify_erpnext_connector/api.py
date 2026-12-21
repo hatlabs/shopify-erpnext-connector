@@ -32,8 +32,9 @@ ERPNext the same way before switching refund booking on, in one read, and
 switches nothing when that read ends past the deadline. `work-orders` asks
 ERPNext the same way, starting no read after the deadline, whether the
 connector may create and submit Work Orders before switching them on.
-`work-orders/preview` reads ERPNext the same way, under the writer lock and
-within the deadline, and writes nothing.
+`work-orders/preview` reads ERPNext within the same deadline, without the
+writer lock, and writes nothing: a preview taken while a pass makes Work
+Orders can be a pass behind.
 
 Request logs go through `logging` and never include headers, so a token is
 never logged.
@@ -1231,7 +1232,8 @@ class ApiServer:
     def work_orders_preview(self, request: _Request) -> _Response:
         """The Work Orders a pass would make now, and why each other open
         line of a build-to-order Item gets none, in any order mode and with
-        Work Orders on or off. Reads ERPNext as `change_work_orders` does."""
+        Work Orders on or off, with what decides whether passes make them.
+        Reads ERPNext within the read deadline, without the writer lock."""
         if self._config.orders is None:
             return self._no_orders_section("the Work Order preview needs")
         if self._worker.last_full_pass_at is None:
@@ -1240,9 +1242,6 @@ class ApiServer:
                 "no full pass has read the build-to-order Items' BOMs yet;"
                 " retry the command in a moment",
             )
-        return self._locked(ApiServer._preview, request, transaction=False)
-
-    def _preview(self, request: _Request) -> _Response:
         connection = request.connection
         try:
             plan, _ = plan_from_erpnext(
@@ -1264,12 +1263,13 @@ class ApiServer:
                 f" {self.accept_read_deadline:g} seconds; retry the command in a"
                 " moment",
             )
+        settings = order_settings(connection)
         return self.json(
             HTTPStatus.OK,
             {
-                "work_orders_since": _optional_timestamp(
-                    order_settings(connection).work_orders_since
-                ),
+                "work_orders_since": _optional_timestamp(settings.work_orders_since),
+                "order_mode": settings.mode,
+                "dry_run": dry_run(connection),
                 "lines": [
                     {
                         "sales_order": p.line.sales_order,

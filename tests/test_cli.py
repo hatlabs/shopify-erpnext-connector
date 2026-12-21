@@ -2668,6 +2668,8 @@ def test_status_from_a_connector_that_does_not_report_work_orders(
 PREVIEW: dict[str, object] = {
     "environment": "production",
     "work_orders_since": None,
+    "order_mode": "dry-run",
+    "dry_run": True,
     "lines": [
         {
             "sales_order": "SO-0003",
@@ -2711,6 +2713,7 @@ def test_work_orders_preview_lists_each_line_without_needing_env(
     assert out.splitlines() == [
         "Environment: production",
         "Work Orders: off",
+        "Passes make none: Work Orders are off, order mode is dry-run, dry-run is on",
         "Lines:",
         "  Sales Order  Line        Item        Shopify order  Undelivered  Needed"
         "  Work Order  Why none",
@@ -2721,6 +2724,27 @@ def test_work_orders_preview_lists_each_line_without_needing_env(
         "  TEST-BTO-Y  1.5",
     ]
     assert state.posted == []
+
+
+def test_work_orders_preview_on_says_nothing_of_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    canned: tuple[Canned, str],
+) -> None:
+    state, url = canned
+    on = {"work_orders_since": "2026-12-20T10:00:00.000000Z", "order_mode": "on"}
+    state.answer(200, PREVIEW | on | {"dry_run": False})
+    configure(monkeypatch, tmp_path, url, "production")
+    monkeypatch.setenv("CONNECTOR_ENV", "production")
+
+    code, out, err = run(capsys, "work-orders", "preview")
+
+    assert code == 0, err
+    assert out.splitlines()[1:3] == [
+        "Work Orders: on since 2026-12-20T10:00:00.000000Z",
+        "Lines:",
+    ]
 
 
 def test_work_orders_preview_outwaits_the_connectors_erpnext_read(
@@ -2763,6 +2787,7 @@ def test_work_orders_preview_reads_the_connector(
     assert code == 0, err
     assert out.splitlines()[1:] == [
         "Work Orders: off",
+        "Passes make none: Work Orders are off, order mode is off, dry-run is on",
         "Lines: none",
         "Shortfall no line can take, not built: none",
     ]

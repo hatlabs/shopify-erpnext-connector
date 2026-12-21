@@ -847,10 +847,29 @@ def _render_work_orders_preview(document: JsonObject) -> str:
         [
             _environment_line(document),
             f"Work Orders: {_work_orders_state(document)}",
+            *_passes_make_none(document),
             *_section("Lines", _table(headers, rows) if rows else []),
             *_section("Shortfall no line can take, not built", unassigned),
         ]
     )
+
+
+def _passes_make_none(document: JsonObject) -> list[str]:
+    """Why no pass makes the previewed Work Orders, if none does."""
+    mode = _optional(document, "order_mode", str)
+    why = [
+        reason
+        for reason, applies in (
+            (
+                "Work Orders are off",
+                _optional(document, "work_orders_since", str) is None,
+            ),
+            (f"order mode is {mode}", mode not in (None, "on")),
+            ("dry-run is on", _optional(document, "dry_run", bool) is True),
+        )
+        if applies
+    ]
+    return [f"Passes make none: {', '.join(why)}"] if why else []
 
 
 def _render_refund_booking(document: JsonObject) -> str:

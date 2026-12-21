@@ -61,7 +61,7 @@ A pass holds the worker's writer lock from start to end. Every mutation but `/dr
 - `/order/accept` reads the order's documents from ERPNext under the lock but before its transaction opens, so SQLite's write lock is never held while ERPNext answers. It starts no read after 60 seconds and then answers 503 without accepting anything; a read already started runs to its own timeouts.
 - `/refund-booking` with `on` reads the refund items from ERPNext under the lock and before its transaction opens, in one read. When that read ends after 60 seconds it answers 503 and leaves refund booking off. With refund booking already on it reads nothing and answers 200 with `changed: false`, whatever the order mode.
 - `/work-orders` with `on` asks ERPNext under the lock and before its transaction opens whether the connector's user may create and submit Work Orders. It starts no read after 60 seconds and then answers 503 and leaves Work Orders off. With Work Orders already on it reads nothing and answers 200 with `changed: false`, whatever the order mode. With `off` it closes the open `work_order_failed` problems in the transaction that switches Work Orders off.
-- `/work-orders/preview` is a read that takes the lock as a mutation does, since it reads ERPNext as a pass would, and then reads the open Sales Order lines, Work Orders and Bins of the build-to-order Items. It writes nothing. It starts no read after 60 seconds and then answers 503. Before taking the lock it answers 409 without an `[orders]` section and 503 while no full pass has succeeded since start, since the BOMs it plans with come from one.
+- `/work-orders/preview` does not take the lock, so a running pass does not hold it up: it reads the open Sales Order lines, Work Orders and Bins of the build-to-order Items from ERPNext as a pass would, and while a pass makes Work Orders it can show the state from before them. It writes nothing. It starts no read after 60 seconds and then answers 503. Before reading it answers 409 without an `[orders]` section and 503 while no full pass has succeeded since start, since the BOMs it plans with come from one. Besides the lines and the shortfall no line takes, its answer gives `work_orders_since`, `order_mode` and `dry_run`, which decide whether passes make the Work Orders it lists.
 
 ### Statuses
 
@@ -76,7 +76,7 @@ The connector checks a request in this order and answers with the first status t
 | 401 | no valid token of the kind the route takes |
 | 409 | an operator route without `X-Connector-Environment`, or naming another environment |
 | 400 | a mutation's body is not a JSON object |
-| 503 | a mutation other than `/dry-run`, or `/work-orders/preview`, waited 90 seconds for a running pass to release the writer lock |
+| 503 | a mutation other than `/dry-run` waited 90 seconds for a running pass to release the writer lock |
 | 400 | a request lacks a parameter or field it needs or holds a wrong value |
 | 404 | the problem, variant, order or event named does not exist |
 | 409 | the request conflicts with the connector's state, such as an order the connector does not own, an event that has not failed, or a SKU that changed since `bindings` showed it |
