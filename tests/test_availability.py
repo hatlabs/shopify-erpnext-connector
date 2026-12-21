@@ -508,6 +508,28 @@ def test_demand_at_the_top_of_a_chain_reaches_the_bottom_parts() -> None:
     assert result[Y].explanation()["own_term"] == -2
 
 
+def test_a_sub_assembly_listed_before_its_user_still_takes_its_users_orders() -> None:
+    # The worker passes the lists sorted by item code, and X sorts before Y.
+    lists = {X: one_each(PART), Y: one_each(X)}
+    bins = {X: bin_of(), Y: bin_of(reserved=2), PART: bin_of(actual=5)}
+
+    result = build(lists, bins, demand={Y: 2})
+
+    assert result[X].explanation()["own_term"] == -2
+    assert result[PART].sellable == 3
+
+
+def test_a_user_holding_two_of_a_sub_assembly_draws_two_per_unit() -> None:
+    lists = {X: (Part(Y, Fraction(2)),), Y: one_each(PART)}
+    bins = {X: bin_of(reserved=1), Y: bin_of(), PART: bin_of(actual=5)}
+
+    result = build(lists, bins, demand={X: 1})
+
+    assert result[Y].explanation()["own_term"] == -2
+    assert result[PART].explanation()["pool"] == 3
+    assert result[PART].sellable == 3
+
+
 def test_a_sub_assembly_counted_as_a_part_lists_what_anothers_orders_leave() -> None:
     bins = {X: bin_of(reserved=5), Y: bin_of(actual=5)}
 
