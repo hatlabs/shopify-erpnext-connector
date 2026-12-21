@@ -4321,6 +4321,21 @@ def test_a_work_order_erpnext_never_answers_backs_off_then_alerts(
     world.store.close()
 
 
+def test_a_requested_full_pass_makes_work_orders_during_their_backoff(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.lost["Work Order"] = 1
+    world.worker.run_pass(NOW + SETTLE)
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + POLL / 2)
+
+    assert [w["docstatus"] for w in work_orders(world)] == [1]
+    world.store.close()
+
+
 def test_a_key_erpnext_does_not_store_stops_work_orders_until_off_and_on(
     tmp_path: Path,
 ) -> None:

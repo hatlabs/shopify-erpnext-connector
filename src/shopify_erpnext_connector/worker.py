@@ -406,7 +406,8 @@ class Worker:
     ) -> int:
         """Ask for a pass to start now; return its ticket for `wait_for_pass`.
 
-        Call with `writer_lock` held. `full` makes it a full pass; `items` are
+        Call with `writer_lock` held. `full` makes it a full pass, with Work
+        Orders due even while they wait to be retried; `items` are
         computed in it even while they wait to be retried. Their failure
         counts stay, so a requested attempt that fails waits longer still.
         `orders` are booked in it with their backoff forgotten: an operator
@@ -417,6 +418,10 @@ class Worker:
             if self._full_pass_backoff is not None:
                 self._full_pass_backoff = replace(
                     self._full_pass_backoff, retry_at=_DUE_AT_ANY_TIME
+                )
+            if self._work_orders_backoff is not None:
+                self._work_orders_backoff = replace(
+                    self._work_orders_backoff, retry_at=_DUE_AT_ANY_TIME
                 )
         for code in items:
             backoff = self._backoff.get(code)
