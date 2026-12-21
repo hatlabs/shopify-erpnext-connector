@@ -75,6 +75,9 @@ from shopify_erpnext_connector.erpnext import (
 from shopify_erpnext_connector.intake import append_record, order_record
 from shopify_erpnext_connector.numeric import is_number
 from shopify_erpnext_connector.problems import (
+    COVERED_BY_CONTEXT,
+    SHORT_ITEMS_CONTEXT,
+    UNCOVERED_CONTEXT,
     Problem,
     ProblemKind,
     get_problem,
@@ -186,10 +189,7 @@ def plan_work_orders(
     Order first. The lines of the Shopify orders in `cancelled` need nothing:
     their Sales Orders are about to close.
     """
-    lines = [
-        replace(line, demand=Decimal(0)) if line.shopify_order_id in cancelled else line
-        for line in lines
-    ]
+    lines = _without_cancelled(lines, cancelled)
     planned: list[LinePlan] = []
     unassigned: dict[str, Decimal] = {}
     for code in sorted(boms):
@@ -220,6 +220,15 @@ def plan_work_orders(
         if left > 0:
             unassigned[code] = left
     return Plan(tuple(planned), unassigned)
+
+
+def _without_cancelled(
+    lines: Sequence[OpenLine], cancelled: Collection[str]
+) -> list[OpenLine]:
+    return [
+        replace(line, demand=Decimal(0)) if line.shopify_order_id in cancelled else line
+        for line in lines
+    ]
 
 
 def _caps(
@@ -368,6 +377,163 @@ def plan_from_erpnext(
     }
     plan = plan_work_orders(boms, lines, work_orders, bins, cancelled)
     return plan, work_orders
+
+
+@dataclass(frozen=True)
+class ShortfallCover:
+    """What each short item of a Delivery Note misses, the open Work Orders
+    counted towards it, and what they leave of each item uncovered."""
+
+    short: Mapping[str, Decimal]
+    covering: tuple[str, ...]
+    uncovered: Mapping[str, Decimal]
+
+    def context(self) -> dict[str, str]:
+        """The cover as the shortfall problem's context; none without a
+        short item."""
+        if not self.short:
+            return {}
+        context = {SHORT_ITEMS_CONTEXT: _quantities(self.short)}
+        if self.uncovered:
+            context[UNCOVERED_CONTEXT] = _quantities(self.uncovered)
+        else:
+            context[COVERED_BY_CONTEXT] = ", ".join(self.covering)
+        return context
+
+
+def cover_shortfall(
+    sales_order: str,
+    short: Mapping[str, Decimal],
+    work_orders: Sequence[WorkOrder],
+    lines: Sequence[OpenLine],
+    cancelled: Collection[str] = (),
+) -> ShortfallCover:
+    """Whether the remaining output of open Work Orders covers what a
+    Delivery Note against `sales_order` is `short` of.
+
+    Those on `sales_order` count in full, as a unit built for the order but
+    not yet booked. Those of other orders count only for what the open
+    `lines` of their order do not need, as their line need takes them, and
+    those of no order, or of an order with no open line, in full. A line of
+    a Shopify order in `cancelled` needs nothing.
+    """
+    lines = _without_cancelled(lines, cancelled)
+    covering: set[str] = set()
+    uncovered: dict[str, Decimal] = {}
+    for code in sorted(short):
+        item_orders = [
+            w for w in work_orders if w.open and w.item_code == code and w.remaining > 0
+        ]
+        own = [w for w in item_orders if w.sales_order == sales_order]
+        others = [w for w in item_orders if w.sales_order != sales_order]
+        other_lines = [
+            line
+            for line in lines
+            if line.item_code == code and line.sales_order != sales_order
+        ]
+        left = short[code]
+        for group, available in [
+            (own, _remaining(own)),
+            *_spare(others, other_lines),
+        ]:
+            if left <= 0:
+                break
+            if available > 0:
+                covering.update(w.name for w in group)
+                left -= available
+        if left > 0:
+            uncovered[code] = left
+    return ShortfallCover(dict(short), tuple(sorted(covering)), uncovered)
+
+
+def shortfall_context(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    sales_order: str,
+    delivered: Mapping[str, Decimal],
+    warehouse: str,
+) -> dict[str, str]:
+    """The context of the stock shortfall of a Delivery Note against
+    `sales_order` delivering `delivered` of each item from `warehouse`: what
+    each item misses beyond its stock, and whether open Work Orders cover it
+    (`cover_shortfall`). A cover ERPNext could not be read is not proven, so
+    it counts as uncovered."""
+    try:
+        cover = _read_cover(connection, erpnext, sales_order, delivered, warehouse)
+    except ErpNextError as error:
+        _log.warning("Work Order cover of %s not read: %s", sales_order, error)
+        reason = f"unknown: ERPNext could not be read ({type(error).__name__})"
+        return {UNCOVERED_CONTEXT: reason}
+    return cover.context()
+
+
+def _read_cover(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    sales_order: str,
+    delivered: Mapping[str, Decimal],
+    warehouse: str,
+) -> ShortfallCover:
+    bins = fetch_bins(erpnext, sorted(delivered), warehouse)
+    short = {
+        code: missing
+        for code, qty in delivered.items()
+        if (missing := qty - max(Decimal(0), quantity(bins[code].actual))) > 0
+    }
+    if not short:
+        return ShortfallCover({}, (), {})
+    codes = sorted(short)
+    rows = erpnext.get_list(
+        WORK_ORDER,
+        fields=_FIELDS,
+        filters=[
+            ("production_item", "in", codes),
+            ("docstatus", "=", _SUBMITTED),
+            ("status", "not in", FINISHED_WORK_ORDER_STATUSES),
+        ],
+    )
+    work_orders = [_parse(row) for row in rows]
+    # Only another order's Work Orders depend on what its lines need.
+    if any(w.sales_order not in (None, sales_order) for w in work_orders):
+        lines = fetch_open_lines(connection, erpnext, codes, warehouse)
+    else:
+        lines = []
+    cancelled = {
+        order
+        for order in {line.shopify_order_id for line in lines}
+        if order is not None and cancelled_in_shopify(connection, order)
+    }
+    return cover_shortfall(sales_order, short, work_orders, lines, cancelled)
+
+
+def _spare(
+    work_orders: Sequence[WorkOrder], lines: Sequence[OpenLine]
+) -> list[tuple[list[WorkOrder], Decimal]]:
+    """The open Work Orders of each order with what its lines do not need
+    of their output; those of no order first."""
+    covered = _covered(lines, work_orders)
+    needed: defaultdict[str | None, Decimal] = defaultdict(Decimal)
+    for line in lines:
+        needed[line.sales_order] += min(line.demand, covered[line.line])
+    groups: defaultdict[str | None, list[WorkOrder]] = defaultdict(list)
+    for w in work_orders:
+        groups[w.sales_order].append(w)
+    return [
+        (group, _remaining(group) - needed[order])
+        for order, group in sorted(
+            groups.items(), key=lambda entry: (entry[0] is not None, entry[0] or "")
+        )
+    ]
+
+
+def _remaining(work_orders: Sequence[WorkOrder]) -> Decimal:
+    return sum((w.remaining for w in work_orders), Decimal(0))
+
+
+def _quantities(quantities: Mapping[str, Decimal]) -> str:
+    return ", ".join(
+        f"{code}: {_number(quantities[code])}" for code in sorted(quantities)
+    )
 
 
 class AttemptEnd(Enum):

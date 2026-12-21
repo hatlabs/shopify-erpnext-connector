@@ -20,6 +20,9 @@ from shopify_erpnext_connector.demand import OpenLine
 from shopify_erpnext_connector.erpnext import Document, ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import EventStatus, order_record
 from shopify_erpnext_connector.problems import (
+    COVERED_BY_CONTEXT,
+    SHORT_ITEMS_CONTEXT,
+    UNCOVERED_CONTEXT,
     ProblemKind,
     get_problem,
     record_delivered,
@@ -40,11 +43,14 @@ from shopify_erpnext_connector.work_orders import (
     AttemptEnd,
     LinePlan,
     Plan,
+    ShortfallCover,
     WorkOrder,
+    cover_shortfall,
     fetch_work_orders,
     make_work_orders,
     plan_from_erpnext,
     plan_work_orders,
+    shortfall_context,
 )
 
 X = "TEST-BTO-X"
@@ -1060,3 +1066,208 @@ def test_a_dry_run_records_again_when_the_quantity_changes(
         (WOULD_CREATE_RECORD_ACTION, 1),
         (WOULD_CREATE_RECORD_ACTION, 2),
     ]
+
+
+# Whether open Work Orders cover a Delivery Note's stock shortfall
+
+
+OWN = "SO-0001"
+
+
+def cover(
+    short: dict[str, float],
+    work_orders: list[WorkOrder],
+    lines: list[OpenLine] | None = None,
+    cancelled: tuple[str, ...] = (),
+) -> ShortfallCover:
+    """The cover of a Delivery Note against SO-0001 short of `short`."""
+    missing = {code: Decimal(str(qty)) for code, qty in short.items()}
+    return cover_shortfall(OWN, missing, work_orders, lines or [], cancelled)
+
+
+def test_a_work_order_on_the_delivery_notes_own_line_covers_it() -> None:
+    found = cover({X: 1}, [work_order(1)], [line(1)])
+
+    assert found.uncovered == {}
+    assert found.covering == ("WO-0001",)
+
+
+def test_a_hand_made_work_order_naming_only_the_own_order_covers_it() -> None:
+    found = cover({X: 1}, [work_order(1, position=None)], [line(1)])
+
+    assert found.uncovered == {}
+
+
+def test_a_work_order_another_open_order_needs_does_not_cover_it() -> None:
+    found = cover({X: 1}, [work_order(2)], [line(1), line(2)])
+
+    assert found.uncovered == {X: Decimal(1)}
+    assert found.covering == ()
+
+
+def test_a_work_order_left_on_a_cancelled_order_covers_it() -> None:
+    found = cover(
+        {X: 1}, [work_order(2)], [line(1), line(2)], cancelled=("5000000002",)
+    )
+
+    assert found.uncovered == {}
+    assert found.covering == ("WO-0001",)
+
+
+def test_a_work_order_left_on_a_closed_order_covers_it() -> None:
+    found = cover({X: 1}, [work_order(2)], [line(1)])
+
+    assert found.uncovered == {}
+
+
+def test_a_work_order_naming_no_order_covers_it() -> None:
+    stock = replace(work_order(2), sales_order=None, line=None)
+
+    found = cover({X: 1}, [stock], [line(1)])
+
+    assert found.uncovered == {}
+
+
+def test_what_another_lines_work_order_makes_beyond_its_need_covers_it() -> None:
+    found = cover({X: 1}, [work_order(2, 2)], [line(1), line(2)])
+
+    assert found.uncovered == {}
+
+
+def test_a_shortfall_beyond_the_open_work_orders_is_uncovered() -> None:
+    found = cover({X: 2}, [work_order(1)], [line(1, 2)])
+
+    assert found.uncovered == {X: Decimal(1)}
+
+
+def test_only_what_a_work_order_has_left_to_produce_covers_it() -> None:
+    found = cover({X: 2}, [work_order(1, 2, produced=1)], [line(1, 2)])
+
+    assert found.uncovered == {X: Decimal(1)}
+
+
+@pytest.mark.parametrize(
+    "finished",
+    [
+        work_order(1, status="Stopped"),
+        work_order(1, status="Completed", produced=1),
+        work_order(1, status="Closed"),
+        work_order(1, status="Cancelled", docstatus=2),
+        work_order(1, status="Draft", docstatus=0),
+    ],
+)
+def test_a_work_order_that_is_not_open_covers_nothing(finished: WorkOrder) -> None:
+    found = cover({X: 1}, [finished], [line(1)])
+
+    assert found.uncovered == {X: Decimal(1)}
+
+
+def test_every_short_item_must_be_covered() -> None:
+    found = cover({X: 1, Y: 1}, [work_order(1)], [line(1), line(1, item=Y, position=2)])
+
+    assert found.uncovered == {Y: Decimal(1)}
+
+
+def test_the_cover_is_stored_as_the_problems_context() -> None:
+    covered = cover(
+        {X: 1, Y: 2}, [work_order(1), work_order(1, 2, item=Y, name="WO-0002")]
+    )
+    uncovered = cover({X: 1, Y: 2}, [work_order(1, item=Y)])
+
+    assert covered.context() == {
+        SHORT_ITEMS_CONTEXT: f"{X}: 1, {Y}: 2",
+        COVERED_BY_CONTEXT: "WO-0001, WO-0002",
+    }
+    assert uncovered.context() == {
+        SHORT_ITEMS_CONTEXT: f"{X}: 1, {Y}: 2",
+        UNCOVERED_CONTEXT: f"{X}: 1, {Y}: 1",
+    }
+
+
+def lines_of(erpnext: ErpNextClient, *quantities: int) -> list[str]:
+    """Sales Orders SO-0001 on, each a line of X in the warehouse; their
+    lines' names."""
+    names: list[str] = []
+    for n, qty in enumerate(quantities, start=1):
+        row = {"item_code": X, "qty": qty, "rate": 10.0, "warehouse": WAREHOUSE}
+        body: Document = {"shopify_order_id": f"500000{n:04}", "items": [row]}
+        made_ = erpnext.insert_and_submit(
+            "Sales Order", f"order {n}", body, lambda _: True
+        )
+        (line_,) = rows_of(made_.document)
+        names.append(str(line_["name"]))
+    return names
+
+
+def rows_of(document: Document) -> list[Document]:
+    rows_ = document["items"]
+    assert isinstance(rows_, list)
+    return rows_
+
+
+def submit_work_order(erpnext: ErpNextClient, sales_order: str, line_: str) -> None:
+    body: Document = {
+        "production_item": X,
+        "bom_no": BOM_X,
+        "qty": 1,
+        "sales_order": sales_order,
+        "sales_order_item": line_,
+    }
+    erpnext.insert_and_submit("Work Order", f"{line_}:wo", body, lambda _: True)
+
+
+def context(
+    store: sqlite3.Connection, erpnext: ErpNextClient, delivered: float
+) -> dict[str, str]:
+    return shortfall_context(
+        store, erpnext, OWN, {X: Decimal(str(delivered))}, WAREHOUSE
+    )
+
+
+def test_a_shortfall_is_what_the_delivery_needs_beyond_stock(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    (own,) = lines_of(erpnext, 2)
+    submit_work_order(erpnext, OWN, own)
+    documents.bins[X] = 1
+
+    assert context(store, erpnext, 2) == {
+        SHORT_ITEMS_CONTEXT: f"{X}: 1",
+        COVERED_BY_CONTEXT: "WO-0001",
+    }
+
+
+def test_a_work_order_another_order_needs_is_read_with_its_line(
+    store: sqlite3.Connection, erpnext: ErpNextClient
+) -> None:
+    _, other = lines_of(erpnext, 1, 1)
+    submit_work_order(erpnext, "SO-0002", other)
+
+    assert context(store, erpnext, 1)[UNCOVERED_CONTEXT] == f"{X}: 1"
+
+
+def test_a_delivery_stock_covers_has_no_cover_to_show(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    lines_of(erpnext, 1)
+    documents.bins[X] = 1
+
+    assert context(store, erpnext, 1) == {}
+
+
+@pytest.mark.parametrize("failing", ["Bin", "Work Order", "Sales Order"])
+def test_a_cover_erpnext_cannot_read_is_uncovered(
+    store: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    documents: FakeDocuments,
+    failing: str,
+) -> None:
+    _, other = lines_of(erpnext, 1, 1)
+    submit_work_order(erpnext, "SO-0002", other)
+    documents.failing_lists.add(failing)
+
+    found = context(store, erpnext, 1)
+
+    assert found == {
+        UNCOVERED_CONTEXT: "unknown: ERPNext could not be read (ErpNextHTTPError)"
+    }
