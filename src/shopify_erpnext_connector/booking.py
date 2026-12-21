@@ -2857,7 +2857,9 @@ class _Booking:
                 delivered: dict[str, Decimal] = {}
                 for code, qty in lines:
                     delivered[code] = delivered.get(code, Decimal(0)) + qty
-                self._doing = "Work Order cover"
+                self._doing = (
+                    f"Work Order cover of the stock the Delivery Note {name} lacks"
+                )
                 context = self._shortfall_context(sales_order.name, delivered)
             raise _Shortfall([reason], error.detail, context) from None
         return _Done("delivered", detail | {"delivery note": name})

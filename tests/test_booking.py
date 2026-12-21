@@ -1840,8 +1840,10 @@ def test_a_cover_check_unanswered_too_often_is_reported(world: World) -> None:
     world.run(unanswered=UNANSWERED_ALERT_AFTER - 1, shortfall_cover=cover)
 
     (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    (note,) = world.erpnext.of("Delivery Note")
     assert problem.details["Reason"].startswith(
-        "ERPNext gave no answer for the Work Order cover"
+        "ERPNext gave no answer for the Work Order cover of the stock"
+        f" the Delivery Note {note['name']} lacks"
     )
     assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
 
