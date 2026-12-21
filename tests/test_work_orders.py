@@ -586,6 +586,23 @@ def test_a_draft_no_longer_needed_is_deleted(
     assert record(store) == []
 
 
+def test_a_draft_of_a_line_no_longer_planned_is_deleted(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    # Lines 1 and 2 were delivered, closed or put on hold since.
+    orders(erpnext, [1], [1], [1])
+    run(store, documents, [line(1)])
+    documents.lost_submits["Work Order"] = 1
+    run(store, documents, [line(2)])
+
+    assert run(store, documents, [line(3)]).settled
+
+    assert [(w["sales_order"], w["docstatus"]) for w in documents.of("Work Order")] == [
+        ("SO-0001", 1),
+        ("SO-0003", 1),
+    ]
+
+
 def test_a_draft_of_part_of_the_need_is_submitted_and_the_rest_made(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:
@@ -691,11 +708,16 @@ def test_a_key_error_halts_work_orders_with_the_problem_open(
     else:
         for name in ("A", "B"):
             documents.docs.setdefault("Work Order", []).append(
-                {
-                    "name": name,
-                    "docstatus": 0,
-                    "connector_key": "SO-0002-I1:work-order:0",
-                }
+                wo_row(
+                    name=name,
+                    docstatus=0,
+                    status="Draft",
+                    qty=1,
+                    produced_qty=0,
+                    sales_order="SO-0002",
+                    sales_order_item="SO-0002-I1",
+                    connector_key="SO-0002-I1:work-order:0",
+                )
             )
 
     attempt = run(store, documents, [line(1), line(2)])

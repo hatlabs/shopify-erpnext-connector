@@ -21,7 +21,10 @@ deleted one's index is never used again. A key that names a submitted Work
 Order already read is a problem of the line, never a Work Order made. A
 draft is submitted when its
 quantity fits what the line is assigned, and deleted otherwise; deleting a
-draft is not cancelling, which the connector never does. ERPNext refusing a
+draft is not cancelling, which the connector never does. Each attempt also
+deletes the connector's drafts on lines it no longer plans, as of a
+delivered, closed or on-hold order, so a draft is never submitted by hand
+for units nobody ordered. ERPNext refusing a
 line is a problem of its Sales Order, and the other lines go on; an outage
 ends the attempt, left to the next. A line ERPNext gives no answer for
 `UNANSWERED_ALERT_AFTER` attempts in a row counts as refused, so the
@@ -34,7 +37,7 @@ is restarted or Work Orders are switched off and on.
 import logging
 import sqlite3
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -392,6 +395,12 @@ def make_work_orders(
     def attempt(end: AttemptEnd) -> Attempt:
         return Attempt(end, frozenset(answered), frozenset(silent))
 
+    if not dry_run:
+        try:
+            maker.delete_strays({p.line.line for p in plan.lines})
+        except ErpNextError as error:
+            _log.warning("Work Orders end for this pass: %s", error)
+            return attempt(AttemptEnd.UNSETTLED)
     for planned in plan.lines:
         if dry_run:
             if planned.quantity > 0:
@@ -522,6 +531,29 @@ class _Maker:
                 )
         if due > 0:
             self._submit(line, _key(line.line, after + 1), due)
+
+    def delete_strays(self, planned: Collection[str]) -> None:
+        """Delete the connector's drafts on lines not in `planned`."""
+        rows = self._erpnext.get_list(
+            WORK_ORDER,
+            fields=_FIELDS,
+            filters=[(CONNECTOR_KEY_FIELD, "is", "set"), ("docstatus", "=", _DRAFT)],
+        )
+        for draft in (_parse(row) for row in rows):
+            if draft.line in planned:
+                continue
+            try:
+                self._erpnext.delete(WORK_ORDER, draft.name)
+            except ErpNextError as error:
+                if not _refused(error):
+                    raise
+                _log.warning("Work Order draft %s not deleted: %s", draft.name, error)
+                continue
+            _log.info(
+                "Work Order draft %s deleted: line %s is not planned",
+                draft.name,
+                draft.line,
+            )
 
     def _record_unrecorded(
         self, line: OpenLine, submitted: Sequence[WorkOrder]
