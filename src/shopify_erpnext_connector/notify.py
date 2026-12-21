@@ -24,6 +24,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
 from shopify_erpnext_connector.config import Config, Environment
 from shopify_erpnext_connector.erpnext import (
     ErpNextClient,
@@ -470,13 +471,14 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "Item marked Build to order, needs a Work Order that finished stock "
             "and open Work Orders do not cover. ERPNext refused the Work Order "
             "the connector made for it; each line detail gives the Item and "
-            "ERPNext's error type. A detail can instead say that ERPNext stored "
-            "the Work Order without its connector_key, or that two live Work "
-            "Orders share the key: the connector then stops making Work Orders, "
-            "since a retry could make one that nothing finds again. Until a "
-            "Work Order covers the line, ERPNext "
-            "does not reserve its parts, while the Item's Shopify quantity "
-            "already counts the order."
+            "ERPNext's error type. A detail can instead say that ERPNext gave no "
+            f"answer for the line's Work Order {UNANSWERED_ALERT_AFTER} attempts "
+            "in a row, or that ERPNext stored the Work Order without its "
+            "connector_key, or that two live Work Orders share the key: the "
+            "connector then stops making Work Orders, since a retry could make "
+            "one that nothing finds again. Until a Work Order covers the line, "
+            "ERPNext does not reserve its parts, while the Item's Shopify "
+            "quantity already counts the order."
         ),
         how_it_resolves=(
             "The connector tries the line again whenever the Bin of the Item "

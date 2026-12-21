@@ -4279,6 +4279,23 @@ def test_an_erpnext_outage_for_work_orders_leaves_the_sync_running(
     world.store.close()
 
 
+def test_a_work_order_erpnext_never_answers_backs_off_then_alerts(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.lost["Work Order"] = 2 * UNANSWERED_ALERT_AFTER
+
+    # Tried at 0, 1, 3, 7, ... polls: each wait twice the last.
+    for k in range(2 ** (UNANSWERED_ALERT_AFTER - 1)):
+        world.worker.run_pass(NOW + SETTLE + k * POLL)
+
+    inserts = world.erpnext.documents.writes.count(("insert", "Work Order"))
+    assert inserts == UNANSWERED_ALERT_AFTER
+    assert ProblemKind.WORK_ORDER_FAILED in open_kinds(world)
+    world.store.close()
+
+
 def test_a_key_erpnext_does_not_store_stops_work_orders_until_off_and_on(
     tmp_path: Path,
 ) -> None:

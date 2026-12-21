@@ -64,13 +64,13 @@ ERPNext's time zone, in which documents are dated, is read before the first
 booking. A full pass also purges raw order payloads past their retention.
 
 With orders on and automatic Work Orders switched on, a pass whose Bin poll
-found a build-to-order Item changed, a full pass, the first pass after they
-are switched on, and a pass after one whose Work Orders an outage ended, then
-makes the Work Orders those Items' open
-Shopify order lines need, before inventory sync, which so sees their Bin
-effects. In dry-run it records the Work Orders it would make instead. A
-failure is logged and does not end the inventory part of the pass. A key
-error halts them until a restart or until they are switched off and on.
+found a build-to-order Item changed, a full pass and the first pass after
+they are switched on make the Work Orders those Items' open Shopify order
+lines need, before inventory sync, which so sees their Bin effects. In
+dry-run it records the Work Orders it would make instead. A failure is
+logged and does not end the inventory part of the pass. After an attempt an
+outage ended, only the retry, at the backoff of a failed item, tries again.
+A key error halts them until a restart or until they are switched off and on.
 
 Between passes the loop backs up the store once a day; a failed backup is
 retried after `BACKUP_RETRY_INTERVAL`, not on every iteration. The last
@@ -350,8 +350,10 @@ class Worker:
         # The unmirrored units of the pool's Items when last read.
         self._pool_unmirrored: dict[str, int] | None = None
         self._orders_read_at: datetime | None = None
-        # Whether an outage ended the last attempt to make Work Orders.
-        self._work_orders_unsettled = False
+        # When Work Orders are tried again after an attempt an outage ended.
+        self._work_orders_backoff: _Backoff | None = None
+        # Each Sales Order line's attempts in a row without an ERPNext answer.
+        self._work_orders_unanswered: dict[str, int] = {}
         # When the Work Orders a key error halted were switched on; switching
         # them off and on again resumes them.
         self._work_orders_halted: datetime | None = None
@@ -706,8 +708,15 @@ class Worker:
             return
         self._work_orders_halted = None
         switched = since != self._work_orders_seen
-        changed = not set(self._parts_lists).isdisjoint(dirty_items(self._connection))
-        if not (full or switched or changed or self._work_orders_unsettled):
+        backoff = self._work_orders_backoff
+        if backoff is not None:
+            due = switched or backoff.retry_at <= now
+        else:
+            changed = not set(self._parts_lists).isdisjoint(
+                dirty_items(self._connection)
+            )
+            due = full or switched or changed
+        if not due:
             return
         self._work_orders_seen = since
         boms = self.work_order_boms
@@ -725,14 +734,28 @@ class Worker:
                 warehouse=self._config.warehouse,
                 now=now,
                 dry_run=dry,
+                unanswered=self._work_orders_unanswered,
             )
         except ErpNextError as error:
             _log.warning("Work Orders wait for a later pass: %s", error)
-            self._work_orders_unsettled = True
+            self._work_orders_backoff = self._next_backoff(backoff, now)
             return
         if attempt.end is AttemptEnd.HALTED:
             self._work_orders_halted = since
-        self._work_orders_unsettled = attempt.end is AttemptEnd.UNSETTLED
+        planned = {p.line.line for p in plan.lines} - attempt.answered
+        unanswered = {
+            line: count
+            for line, count in self._work_orders_unanswered.items()
+            if line in planned
+        }
+        for line in attempt.unanswered:
+            unanswered[line] = unanswered.get(line, 0) + 1
+        self._work_orders_unanswered = unanswered
+        self._work_orders_backoff = (
+            self._next_backoff(backoff, now)
+            if attempt.end is AttemptEnd.UNSETTLED
+            else None
+        )
         for code, units in plan.unassigned.items():
             _log.info(
                 "%s: no Shopify order line can take %s units of demand;"

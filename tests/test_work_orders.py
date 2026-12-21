@@ -15,6 +15,7 @@ from helpers import ERPNEXT_URL, WAREHOUSE, make_config
 from order_ledger import NOW
 
 from shopify_erpnext_connector.availability import BinQuantities
+from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
 from shopify_erpnext_connector.demand import OpenLine
 from shopify_erpnext_connector.erpnext import Document, ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import order_record
@@ -410,6 +411,7 @@ def run(
     bin_quantities: dict[str, BinQuantities] | None = None,
     *,
     dry_run: bool = False,
+    unanswered: dict[str, int] | None = None,
 ) -> Attempt:
     work_orders = read(documents)
     planned = plan(lines, work_orders, bin_quantities)
@@ -423,6 +425,7 @@ def run(
         warehouse=WAREHOUSE,
         now=NOW,
         dry_run=dry_run,
+        unanswered=unanswered or {},
     )
 
 
@@ -631,6 +634,7 @@ def test_a_key_naming_a_known_work_order_is_a_problem_not_a_new_one(
         warehouse=WAREHOUSE,
         now=NOW,
         dry_run=False,
+        unanswered={},
     ).settled
 
     assert len(documents.of("Work Order")) == 1
@@ -707,6 +711,43 @@ def test_an_outage_ends_the_attempt_and_keeps_problems_open(
 
     problem = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0002")
     assert problem is not None and problem.resolved_at is None
+
+
+def test_a_line_erpnext_gives_no_answer_ends_the_attempt(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    orders(erpnext, [1], [1])
+    documents.lost["Work Order"] = 1
+
+    attempt = run(store, documents, [line(1), line(2)])
+
+    assert attempt.end is AttemptEnd.UNSETTLED
+    assert attempt.unanswered == {"SO-0002-I1"}
+    assert submitted(documents) == []
+
+
+def test_a_line_unanswered_too_often_is_refused_and_the_rest_go_on(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    orders(erpnext, [1], [1])
+    documents.lost["Work Order"] = 1
+
+    attempt = run(
+        store,
+        documents,
+        [line(1), line(2)],
+        unanswered={"SO-0002-I1": UNANSWERED_ALERT_AFTER - 1},
+    )
+
+    assert attempt.settled
+    assert (attempt.answered, attempt.unanswered) == ({"SO-0001-I1"}, {"SO-0002-I1"})
+    assert [w["sales_order"] for w in submitted(documents)] == ["SO-0001"]
+    problem = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0002")
+    assert problem is not None
+    assert problem.details["Line SO-0002-I1"] == (
+        f"{X}: ERPNext gave no answer for its Work Order"
+        f" {UNANSWERED_ALERT_AFTER} times in a row; the connector keeps trying"
+    )
 
 
 def test_a_dry_run_records_what_it_would_make_once(

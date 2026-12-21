@@ -23,10 +23,12 @@ draft is submitted when its
 quantity fits what the line is assigned, and deleted otherwise; deleting a
 draft is not cancelling, which the connector never does. ERPNext refusing a
 line is a problem of its Sales Order, and the other lines go on; an outage
-ends the attempt, left to the next. A key ERPNext does not store, or one two
-live Work Orders share, halts the attempt: retrying could make a Work Order
-nothing finds again, so the caller makes no more until it is restarted or
-Work Orders are switched off and on.
+ends the attempt, left to the next. A line ERPNext gives no answer for
+`UNANSWERED_ALERT_AFTER` attempts in a row counts as refused, so the
+attempts after it go on past it to the other lines. A key ERPNext does not
+store, or one two live Work Orders share, halts the attempt: retrying could
+make a Work Order nothing finds again, so the caller makes no more until it
+is restarted or Work Orders are switched off and on.
 """
 
 import logging
@@ -45,6 +47,7 @@ from shopify_erpnext_connector.availability import (
     fetch_bins,
     quantity,
 )
+from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
 from shopify_erpnext_connector.closing import FINISHED_WORK_ORDER_STATUSES
 from shopify_erpnext_connector.demand import OpenLine, fetch_open_lines
 from shopify_erpnext_connector.erpnext import (
@@ -349,6 +352,9 @@ class AttemptEnd(Enum):
 @dataclass(frozen=True)
 class Attempt:
     end: AttemptEnd
+    # The lines ERPNext answered, and those it gave no answer for.
+    answered: frozenset[str] = frozenset()
+    unanswered: frozenset[str] = frozenset()
 
     @property
     def settled(self) -> bool:
@@ -366,20 +372,33 @@ def make_work_orders(
     warehouse: str,
     now: datetime,
     dry_run: bool,
+    unanswered: Mapping[str, int],
 ) -> Attempt:
     """Carry out `plan`, leaving what an outage or a write of unknown outcome
     stops to a later attempt.
+
+    `unanswered` gives each line's attempts in a row that ERPNext gave no
+    answer for; the one that reaches `UNANSWERED_ALERT_AFTER` and those after
+    count the line as refused.
 
     In a dry run nothing is written to ERPNext and the order record gets a
     `WOULD_CREATE_RECORD_ACTION` entry, unless its last one for the line
     names the same quantity.
     """
     maker = _Maker(connection, erpnext, work_orders, boms, company, warehouse, now)
+    answered: set[str] = set()
+    silent: set[str] = set()
+
+    def attempt(end: AttemptEnd) -> Attempt:
+        return Attempt(end, frozenset(answered), frozenset(silent))
+
     for planned in plan.lines:
         if dry_run:
             if planned.quantity > 0:
                 maker.would_make(planned)
             continue
+        name = planned.line.line
+        answered.add(name)
         try:
             maker.settle(planned)
         except _KeyCollision as collision:
@@ -396,14 +415,24 @@ def make_work_orders(
             )
             _log.error("automatic Work Orders stopped: %s", error)
             record_found(connection, list(maker.problems.values()), now)
-            return Attempt(AttemptEnd.HALTED)
+            return attempt(AttemptEnd.HALTED)
         except ErpNextError as error:
             if isinstance(error, ErpNextKeyCancelledError) or _refused(error):
                 maker.refused(planned.line, _refusal(error))
                 continue
+            answered.discard(name)
+            silent.add(name)
+            if unanswered.get(name, 0) + 1 >= UNANSWERED_ALERT_AFTER:
+                maker.refused(
+                    planned.line,
+                    "ERPNext gave no answer for its Work Order"
+                    f" {UNANSWERED_ALERT_AFTER} times in a row; the connector"
+                    " keeps trying",
+                )
+                continue
             _log.warning("Work Orders end for this pass: %s", error)
             record_found(connection, list(maker.problems.values()), now)
-            return Attempt(AttemptEnd.UNSETTLED)
+            return attempt(AttemptEnd.UNSETTLED)
     if not dry_run:
         record_check(
             connection,
@@ -411,7 +440,7 @@ def make_work_orders(
             list(maker.problems.values()),
             now,
         )
-    return Attempt(AttemptEnd.SETTLED)
+    return attempt(AttemptEnd.SETTLED)
 
 
 def _refused(error: ErpNextError) -> bool:
