@@ -32,20 +32,23 @@ Problem emails are sent through ERPNext: the connector asks ERPNext to create an
 
 ### Custom fields
 
-The connector marks every document it creates with a `connector_key` and fills four `shopify_*` fields. Inventory sync also needs `shopify_order_id` on Sales Order: it tells which open Shopify orders already have a Sales Order reserving their stock. Order booking needs all of them. Each field is Read Only, at permission level 0:
+The connector marks every document it creates with a `connector_key` and fills four `shopify_*` fields. Inventory sync also needs `shopify_order_id` on Sales Order: it tells which open Shopify orders already have a Sales Order reserving their stock. Start-up needs `build_to_order` on Item, with or without order booking. Order booking needs all of them. Each field is at permission level 0, and each but `build_to_order` is Read Only:
 
 | Field | Doctypes | Type | Also |
 |---|---|---|---|
-| `connector_key` | Sales Order, Sales Invoice, Payment Entry, Delivery Note, Customer, Address | Data | Unique and No Copy |
+| `connector_key` | Sales Order, Sales Invoice, Payment Entry, Delivery Note, Customer, Address, Work Order | Data | Unique and No Copy |
 | `shopify_order_id`, `shopify_order_number` | Sales Order, Sales Invoice, Delivery Note | Small Text | |
 | `shopify_fulfillment_id` | Delivery Note | Small Text | |
 | `shopify_customer_id` | Customer | Data | |
+| `build_to_order` | Item | Check | editable, default 0 |
 
 Why the `connector_key` properties matter:
 
 - **Unique:** the unique index stops a write that ERPNext commits after the connector gave up on it from racing the next pass into a second document with the same key. Frappe stores an empty unique value as NULL, so documents without a key do not collide.
 - **No Copy:** Duplicate copies every other field, so the copy would carry the original's key and collide with it. Amend after Cancel copies No Copy fields too: the amended draft carries the cancelled document's key, and ERPNext refuses to save it as a duplicate key until the key is cleared on the draft. Desk shows the key read-only and its form cannot clear it, so an administrator makes the amendment from `bench console`: copy the cancelled document with `frappe.copy_doc`, set `amended_from`, clear `connector_key` and insert it, as [observed](erpnext-semantics.md). The amended document then has no key, and `order-accept` follows it as the amendment of the cancelled one.
 - **Permission level 0:** ERPNext silently drops a field above the levels the connector's role may write, so an insert would store a document without its key, which no lookup finds.
+
+`build_to_order`, labelled Build to order, marks an Item that is built per order. Operators tick it in the Item form and the connector never writes it. Ticking it changes nothing the connector does: start-up only requires the field to exist. The connector creates no Work Orders, so the `connector_key` on Work Order stays empty, but start-up with `[orders]` requires it like the others.
 
 The four `shopify_*` fields have the names that Frappe's ecommerce-integrations app gives its own. A site that ran that app already has them, with values, and keeps them when the app is uninstalled: Frappe's uninstall deletes only the custom fields assigned to one of the app's modules, and these have none. The connector fills them on what it books and reads the values the old app wrote too. It finds a returning buyer's Customer by `shopify_customer_id` and the Delivery Notes of a fulfillment cancelled in Shopify by `shopify_fulfillment_id`. By `shopify_order_id` inventory sync tells which open Shopify orders already have a Sales Order, and booking refuses to make a second Sales Order for an order that already has one.
 

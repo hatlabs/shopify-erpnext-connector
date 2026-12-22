@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
+from shopify_erpnext_connector.custom_fields import INVENTORY_FIELDS, field_problems
 from shopify_erpnext_connector.erpnext import (
     ErpNextClient,
     ErpNextError,
@@ -156,6 +157,23 @@ def check_warehouse(client: ErpNextClient, warehouse: str) -> None:
     ]
     if reasons:
         raise WarehouseError(f"{what} {' and '.join(reasons)}")
+
+
+class InventoryFieldsError(Exception):
+    """A custom field inventory sync reads is missing or unreadable."""
+
+
+def check_inventory_fields(client: ErpNextClient) -> None:
+    """Raise `InventoryFieldsError` naming every field in `INVENTORY_FIELDS`
+    the connector cannot read; ERPNext errors other than a refused read
+    propagate."""
+    problems = [
+        problem
+        for doctype, fields in INVENTORY_FIELDS.items()
+        for problem in field_problems(client, doctype, fields)[0]
+    ]
+    if problems:
+        raise InventoryFieldsError("; ".join(problems))
 
 
 def fetch_bins(

@@ -9,7 +9,12 @@ from pathlib import Path
 import httpx
 
 from shopify_erpnext_connector.api import ApiServer
-from shopify_erpnext_connector.availability import WarehouseError, check_warehouse
+from shopify_erpnext_connector.availability import (
+    InventoryFieldsError,
+    WarehouseError,
+    check_inventory_fields,
+    check_warehouse,
+)
 from shopify_erpnext_connector.config import ConfigError, load_config
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.order_checks import OrderSetupError, check_order_setup
@@ -105,6 +110,14 @@ def serve(
                 return os.EX_CONFIG
             except ErpNextError as error:
                 print(f"cannot check the warehouse: {error}", file=sys.stderr)
+                return os.EX_UNAVAILABLE
+            try:
+                check_inventory_fields(erpnext)
+            except InventoryFieldsError as error:
+                print(f"configuration error: {error}", file=sys.stderr)
+                return os.EX_CONFIG
+            except ErpNextError as error:
+                print(f"cannot check the inventory fields: {error}", file=sys.stderr)
                 return os.EX_UNAVAILABLE
             if config.orders is not None:
                 try:

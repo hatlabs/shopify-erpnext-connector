@@ -6,20 +6,19 @@ only when the connector itself can see the field or document. Only reads.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from http import HTTPStatus
 
 from shopify_erpnext_connector.config import OrdersConfig
-from shopify_erpnext_connector.custom_fields import BASE_PERMLEVEL, CUSTOM_FIELDS
+from shopify_erpnext_connector.custom_fields import (
+    BASE_PERMLEVEL,
+    ORDER_FIELDS,
+    field_problems,
+)
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
     Document,
     ErpNextClient,
-    ErpNextHTTPError,
     ErpNextPermissionError,
 )
-
-# How Frappe refuses a list naming a field that is missing or unreadable.
-_REFUSED_FIELD_STATUSES = (HTTPStatus.FORBIDDEN, HTTPStatus.EXPECTATION_FAILED)
 
 # The DocField flags `connector_key` needs set.
 _KEY_FLAGS = ("unique", "no_copy")
@@ -50,16 +49,9 @@ def check_order_setup(
     about the setup.
     """
     problems: list[str] = []
-    for doctype, fields in CUSTOM_FIELDS.items():
-        missing = _unreadable_fields(erpnext, doctype, fields)
-        if missing is None:
-            problems.append(f"the connector's ERPNext user cannot read {doctype}")
-            continue
-        problems += [
-            f"ERPNext has no field {field} on {doctype} that the connector can read"
-            for field in fields
-            if field in missing
-        ]
+    for doctype, fields in ORDER_FIELDS.items():
+        unreadable, missing = field_problems(erpnext, doctype, fields)
+        problems += unreadable
         if CONNECTOR_KEY_FIELD in fields and CONNECTOR_KEY_FIELD not in missing:
             problems += _key_field_problems(erpnext, doctype)
     problems += _master_problems(erpnext, orders)
@@ -74,42 +66,6 @@ def check_refund_setup(erpnext: ErpNextClient, orders: OrdersConfig) -> None:
     problems = _refund_item_problems(erpnext, orders, required=True)
     if problems:
         raise OrderSetupError("; ".join(problems))
-
-
-def _unreadable_fields(
-    erpnext: ErpNextClient, doctype: str, fields: Sequence[str]
-) -> set[str] | None:
-    """The fields the connector cannot read, or None if it cannot read the
-    doctype at all."""
-    # Frappe v16 refuses a list naming a field the user cannot read, including
-    # one the doctype lacks, with 403, as it refuses an unreadable doctype
-    # (read from code); other versions may answer 417, or drop the field from
-    # the rows. One list asks for all fields; only a refusal is narrowed down
-    # field by field.
-    missing = _missing_fields(erpnext, doctype, ["name", *fields])
-    if missing is not None:
-        return missing
-    if _missing_fields(erpnext, doctype, ["name"]) is None:
-        return None
-    return {
-        field for field in fields if _missing_fields(erpnext, doctype, [field]) != set()
-    }
-
-
-def _missing_fields(
-    erpnext: ErpNextClient, doctype: str, fields: Sequence[str]
-) -> set[str] | None:
-    """The fields a returned row lacks, or None if the list is refused.
-
-    A doctype without rows lacks nothing: there is no row to tell by.
-    """
-    try:
-        rows = erpnext.get_list(doctype, fields=fields, limit=1)
-    except ErpNextHTTPError as error:
-        if error.status in _REFUSED_FIELD_STATUSES:
-            return None
-        raise
-    return {field for field in fields if rows and field not in rows[0]}
 
 
 def _key_field_problems(erpnext: ErpNextClient, doctype: str) -> list[str]:

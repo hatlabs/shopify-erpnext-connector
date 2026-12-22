@@ -8,6 +8,7 @@ from custom_field_site import ALL_FIELDS, DUPLICATE_BODY, FakeSite, stored_row
 from helpers import ERPNEXT_URL, make_config
 
 from shopify_erpnext_connector.custom_fields import (
+    BUILD_TO_ORDER_FIELD,
     COLUMN_NOTE,
     CUSTOM_FIELDS,
     FIELD_DEFINITIONS,
@@ -68,6 +69,38 @@ def test_a_fresh_site_gets_every_field_with_its_properties() -> None:
         "permlevel": 0,
     }
     assert [(b["dt"], b["fieldname"]) for b in site.inserts] == ALL_FIELDS
+
+
+def test_work_order_key_is_made_like_every_other_key() -> None:
+    site = FakeSite()
+
+    run(site)
+
+    keys = {
+        body["dt"]: {k: v for k, v in body.items() if k != "dt"}
+        for body in site.inserts
+        if body["fieldname"] == CONNECTOR_KEY_FIELD
+    }
+    assert keys["Work Order"] == keys["Sales Order"]
+
+
+def test_build_to_order_is_an_editable_check_defaulting_to_off() -> None:
+    site = FakeSite()
+
+    run(site)
+
+    (body,) = (b for b in site.inserts if b["fieldname"] == BUILD_TO_ORDER_FIELD)
+    assert body == {
+        "dt": "Item",
+        "fieldname": BUILD_TO_ORDER_FIELD,
+        "label": "Build to order",
+        "fieldtype": "Check",
+        "unique": 0,
+        "no_copy": 0,
+        "read_only": 0,
+        "permlevel": 0,
+        "default": "0",
+    }
 
 
 def test_journal_entry_gets_no_field() -> None:
