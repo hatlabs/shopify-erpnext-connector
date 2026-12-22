@@ -20,6 +20,7 @@ Give the user these roles:
 | Inbox User | sending problem emails, which are not filed against any document |
 | Sales User | with `[orders]`: creating Customers, Addresses and Sales Orders, reading every Address, closing and reopening Sales Orders, which its submit permission on Sales Order allows, and, with refund booking, adding an edit's units to a submitted Sales Order, which needs write and, for a new row, create permission on it (read from code) |
 | Accounts User | with `[orders]`: creating Sales Invoices and Payment Entries |
+| Manufacturing User | once Work Orders are switched on with `work-orders on`, which is refused without its create and submit permissions on Work Order. It also grants write, submit, cancel and delete on BOM, so the connector's user can change BOMs. Start-up does not require it |
 | Sales Manager | optional, see below |
 
 With `[orders]` the connector also creates and submits a Delivery Note for each fulfillment, deletes a draft waiting for stock when its fulfillment is cancelled, and cancels a submitted one it made when its fulfillment is cancelled in Shopify; a Delivery Note made by hand stays submitted. Stock User and Sales User each grant submitting and cancelling Delivery Notes, so they need no role of their own.

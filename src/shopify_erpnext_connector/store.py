@@ -311,6 +311,10 @@ MIGRATIONS: tuple[str, ...] = (
     -- on wait for booking instead of being left to the operator.
     ALTER TABLE settings ADD COLUMN refund_booking_since TEXT;
     """,
+    """
+    -- When automatic Work Orders were switched on; NULL while they are off.
+    ALTER TABLE settings ADD COLUMN work_orders_since TEXT;
+    """,
 )
 
 # Every table holding rows of one order, keyed by `order_id`.
@@ -444,6 +448,7 @@ class OrderSettings:
     periods: tuple[OrderPeriod, ...]
     dry_run_started_at: datetime | None
     refund_booking_since: datetime | None
+    work_orders_since: datetime | None
 
     @property
     def cutover_at(self) -> datetime | None:
@@ -462,9 +467,9 @@ class OrderSettings:
 
 
 def order_settings(connection: sqlite3.Connection) -> OrderSettings:
-    mode, started_at, refunds_since = connection.execute(
-        "SELECT order_mode, order_dry_run_started_at, refund_booking_since"
-        " FROM settings"
+    mode, started_at, refunds_since, work_orders_since = connection.execute(
+        "SELECT order_mode, order_dry_run_started_at, refund_booking_since,"
+        " work_orders_since FROM settings"
     ).fetchone()
     rows = connection.execute(
         "SELECT started_at, ended_at FROM order_periods ORDER BY id"
@@ -483,6 +488,11 @@ def order_settings(connection: sqlite3.Connection) -> OrderSettings:
         ),
         refund_booking_since=(
             None if refunds_since is None else parse_utc_timestamp(refunds_since)
+        ),
+        work_orders_since=(
+            None
+            if work_orders_since is None
+            else parse_utc_timestamp(work_orders_since)
         ),
     )
 
@@ -564,6 +574,15 @@ def set_refund_booking(connection: sqlite3.Connection, since: datetime | None) -
     the caller's transaction."""
     connection.execute(
         "UPDATE settings SET refund_booking_since = ?",
+        (None if since is None else utc_timestamp(since),),
+    )
+
+
+def set_work_orders(connection: sqlite3.Connection, since: datetime | None) -> None:
+    """Switch automatic Work Orders on from `since`, or off with None; call
+    inside the caller's transaction."""
+    connection.execute(
+        "UPDATE settings SET work_orders_since = ?",
         (None if since is None else utc_timestamp(since),),
     )
 

@@ -63,7 +63,7 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 MUTATION_TIMEOUT_SECONDS = WRITER_LOCK_TIMEOUT_SECONDS + REQUEST_TIMEOUT_SECONDS
 # `push` and `rerun` then wait for the pass they asked for.
 WAITING_MUTATION_TIMEOUT_SECONDS = MUTATION_TIMEOUT_SECONDS + PASS_WAIT_TIMEOUT_SECONDS
-# `order-accept` and `refund-booking` then read ERPNext until their
+# `order-accept`, `refund-booking` and `work-orders` then read ERPNext until their
 # deadline, and the last read started may take its worst case.
 READING_MUTATION_TIMEOUT_SECONDS = (
     MUTATION_TIMEOUT_SECONDS + ACCEPT_READ_DEADLINE_SECONDS + CALL_WORST_CASE_SECONDS
@@ -316,6 +316,7 @@ def _render_status(document: JsonObject) -> str:
             # A connector older than the CLI does not report it.
             f"Order mode: {_optional(document, 'order_mode', str) or 'unknown'}",
             f"Refund booking: {_refund_booking_state(document)}",
+            f"Work Orders: {_work_orders_state(document)}",
             f"Last pass: {last_pass}",
             f"Last full pass: {last_full_pass}",
             f"Push lag: {_number(document, 'push_lag_seconds'):g} s",
@@ -797,6 +798,22 @@ def _refund_booking_state(document: JsonObject) -> str:
     return _OFF if since is None else f"{_ON} since {since}"
 
 
+def _work_orders_state(document: JsonObject) -> str:
+    # A connector older than the CLI does not report it.
+    if "work_orders_since" not in document:
+        return "unknown"
+    since = _optional(document, "work_orders_since", str)
+    return _OFF if since is None else f"{_ON} since {since}"
+
+
+def _render_work_orders(document: JsonObject) -> str:
+    state = _work_orders_state(document)
+    if not _field(document, "changed", bool):
+        line = f"Work Orders: already {state}; nothing changed"
+        return "\n".join([_environment_line(document), line])
+    return "\n".join([_environment_line(document), f"Work Orders: {state}"])
+
+
 def _render_refund_booking(document: JsonObject) -> str:
     state = _refund_booking_state(document)
     if not _field(document, "changed", bool):
@@ -1079,6 +1096,21 @@ def _parser() -> argparse.ArgumentParser:
         call=_Write(
             "/refund-booking",
             _render_refund_booking,
+            lambda v: {"on": v["state"] == _ON},
+            READING_MUTATION_TIMEOUT_SECONDS,
+        )
+    )
+    work_orders = commands.add_parser(
+        "work-orders",
+        parents=[common],
+        help="switch automatic Work Orders on from now, once ERPNext lets the"
+        " connector create and submit them (on), or off (off)",
+    )
+    work_orders.add_argument("state", choices=[_ON, _OFF])
+    work_orders.set_defaults(
+        call=_Write(
+            "/work-orders",
+            _render_work_orders,
             lambda v: {"on": v["state"] == _ON},
             READING_MUTATION_TIMEOUT_SECONDS,
         )

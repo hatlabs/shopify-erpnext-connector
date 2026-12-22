@@ -29,7 +29,9 @@ writer lock no pass uses it. It reads before opening its transaction, so
 SQLite's write lock is not held while ERPNext answers, and starts no read
 after `accept_read_deadline`. `refund-booking` reads the refund items from
 ERPNext the same way before switching refund booking on, in one read, and
-switches nothing when that read ends past the deadline.
+switches nothing when that read ends past the deadline. `work-orders` asks
+ERPNext the same way, starting no read after the deadline, whether the
+connector may create and submit Work Orders before switching them on.
 
 Request logs go through `logging` and never include headers, so a token is
 never logged.
@@ -89,7 +91,11 @@ from shopify_erpnext_connector.order_actions import (
     skip_event,
     switch_refund_booking_off,
 )
-from shopify_erpnext_connector.order_checks import OrderSetupError, check_refund_setup
+from shopify_erpnext_connector.order_checks import (
+    OrderSetupError,
+    check_refund_setup,
+    check_work_order_setup,
+)
 from shopify_erpnext_connector.order_report import order_report
 from shopify_erpnext_connector.poller import dirty_items, insert_dirty
 from shopify_erpnext_connector.problems import (
@@ -121,6 +127,7 @@ from shopify_erpnext_connector.store import (
     set_dry_run,
     set_order_mode,
     set_refund_booking,
+    set_work_orders,
     utc_timestamp,
 )
 from shopify_erpnext_connector.worker import (
@@ -154,10 +161,10 @@ WRITER_LOCK_TIMEOUT_SECONDS = READ_TIMEOUT_SECONDS + WRITER_LOCK_MARGIN_SECONDS
 # How long `push` and `rerun` wait for the pass they asked for to end. A full
 # pass reads every Item and variant.
 PASS_WAIT_TIMEOUT_SECONDS = 120.0
-# How long `order/accept` and `refund-booking` read ERPNext for, holding the
-# writer lock; past it, they answer 503 and change nothing. An order needs a
-# few reads, each well under a second normally; a read started before the
-# deadline may still take retry's `CALL_WORST_CASE_SECONDS`.
+# How long `order/accept`, `refund-booking` and `work-orders` read ERPNext
+# for, holding the writer lock; past it, they answer 503 and change nothing.
+# An order needs a few reads, each well under a second normally; a read
+# started before the deadline may still take retry's `CALL_WORST_CASE_SECONDS`.
 ACCEPT_READ_DEADLINE_SECONDS = 60.0
 # Request bodies hold a few identifiers; anything larger is refused unread.
 MAX_BODY_BYTES = 64 * 1024
@@ -172,6 +179,10 @@ ORDER_SKIP_ACTION = "order-skip"
 ORDER_ACCEPT_ACTION = "order-accept"
 ORDER_MODE_ACTION = "order-mode"
 REFUND_BOOKING_ACTION = "refund-booking"
+WORK_ORDERS_ACTION = "work-orders"
+# How a refusal names what a switch needs.
+_REFUND_BOOKING = "refund booking needs"
+_WORK_ORDERS = "Work Orders need"
 
 _BEARER_SCHEME = "bearer"
 
@@ -465,6 +476,9 @@ class ApiServer:
                 "order_mode": order_settings(connection).mode,
                 "refund_booking_since": _optional_timestamp(
                     order_settings(connection).refund_booking_since
+                ),
+                "work_orders_since": _optional_timestamp(
+                    order_settings(connection).work_orders_since
                 ),
                 "open_problems": sum(count_open_problems(connection).values()),
                 "unsent_emails": self._unsent_emails(connection),
@@ -1039,10 +1053,10 @@ class ApiServer:
             return self._transact(ApiServer._refund_booking_off, request)
         orders = self._config.orders
         if orders is None:
-            return self._no_orders_section()
+            return self._no_orders_section(_REFUND_BOOKING)
         if order_settings(request.connection).refund_booking_since is not None:
             return self._refund_booking_answer(request.connection, False, [])
-        refusal = self._refund_booking_refusal(request.connection)
+        refusal = self._orders_on_refusal(request.connection, _REFUND_BOOKING)
         if refusal is not None:
             return refusal
         deadline = time.monotonic() + self.accept_read_deadline
@@ -1067,23 +1081,23 @@ class ApiServer:
             )
         return self._transact(ApiServer._refund_booking_on, request)
 
-    def _refund_booking_refusal(
-        self, connection: sqlite3.Connection
+    def _orders_on_refusal(
+        self, connection: sqlite3.Connection, needs: str
     ) -> _Response | None:
         if self._config.orders is None:
-            return self._no_orders_section()
+            return self._no_orders_section(needs)
         mode = order_settings(connection).mode
         if mode is not OrderMode.ON:
             return self.error(
                 HTTPStatus.CONFLICT,
-                f"orders are {mode}; refund booking needs orders on",
+                f"orders are {mode}; {needs} orders on",
             )
         return None
 
-    def _no_orders_section(self) -> _Response:
+    def _no_orders_section(self, needs: str) -> _Response:
         return self.error(
             HTTPStatus.CONFLICT,
-            "the configuration has no [orders] section; refund booking needs it",
+            f"the configuration has no [orders] section; {needs} it",
         )
 
     def _refund_booking_on(self, request: _Request) -> _Response:
@@ -1091,7 +1105,7 @@ class ApiServer:
         # Orders or the switch may have changed while ERPNext was read.
         if order_settings(connection).refund_booking_since is not None:
             return self._refund_booking_answer(connection, False, [])
-        refusal = self._refund_booking_refusal(connection)
+        refusal = self._orders_on_refusal(connection, _REFUND_BOOKING)
         if refusal is not None:
             return refusal
         since = self._clock()
@@ -1129,6 +1143,79 @@ class ApiServer:
                 "changed": changed,
                 "manual": manual,
             },
+        )
+
+    def change_work_orders(self, request: _Request) -> _Response:
+        """Switch automatic Work Orders on or off. Switching on asks ERPNext
+        whether the connector may create and submit them, under the writer
+        lock but before the transaction, as `order_accept` reads, then
+        records the switch in one transaction."""
+        on = request.body.get("on")
+        if not isinstance(on, bool):
+            return self.error(
+                HTTPStatus.BAD_REQUEST, "the body needs 'on' as true or false"
+            )
+        if not on:
+            return self._transact(ApiServer._work_orders_off, request)
+        connection = request.connection
+        if order_settings(connection).work_orders_since is not None:
+            return self._work_orders_answer(connection, False)
+        refusal = self._orders_on_refusal(connection, _WORK_ORDERS)
+        if refusal is not None:
+            return refusal
+        try:
+            check_work_order_setup(
+                self._erpnext, time.monotonic() + self.accept_read_deadline
+            )
+        except OrderSetupError as error:
+            return self.error(HTTPStatus.CONFLICT, f"Work Orders cannot go on: {error}")
+        except ErpNextError as error:
+            return self.error(
+                HTTPStatus.BAD_GATEWAY,
+                f"cannot read the Work Order permissions from ERPNext: {error}",
+            )
+        except ReadDeadlinePassed:
+            return self.error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "ERPNext did not give the Work Order permissions within"
+                f" {self.accept_read_deadline:g} seconds; Work Orders stay off,"
+                " retry the command in a moment",
+            )
+        return self._transact(ApiServer._work_orders_on, request)
+
+    def _work_orders_on(self, request: _Request) -> _Response:
+        connection = request.connection
+        # Orders or the switch may have changed while ERPNext was read.
+        if order_settings(connection).work_orders_since is not None:
+            return self._work_orders_answer(connection, False)
+        refusal = self._orders_on_refusal(connection, _WORK_ORDERS)
+        if refusal is not None:
+            return refusal
+        since = self._clock()
+        set_work_orders(connection, since)
+        self.audit_mutation(
+            request, WORK_ORDERS_ACTION, {"old": None, "new": utc_timestamp(since)}
+        )
+        return self._work_orders_answer(connection, True)
+
+    def _work_orders_off(self, request: _Request) -> _Response:
+        connection = request.connection
+        was = order_settings(connection).work_orders_since
+        if was is None:
+            return self._work_orders_answer(connection, False)
+        set_work_orders(connection, None)
+        self.audit_mutation(
+            request, WORK_ORDERS_ACTION, {"old": utc_timestamp(was), "new": None}
+        )
+        return self._work_orders_answer(connection, True)
+
+    def _work_orders_answer(
+        self, connection: sqlite3.Connection, changed: bool
+    ) -> _Response:
+        since = order_settings(connection).work_orders_since
+        return self.json(
+            HTTPStatus.OK,
+            {"work_orders_since": _optional_timestamp(since), "changed": changed},
         )
 
     def _body_order(self, request: _Request) -> StoredOrder | _Response:
@@ -1298,6 +1385,9 @@ _ROUTES: Mapping[str, _Route | _WaitingRoute] = {
     "/order-mode": _Route("POST", _Access.OPERATOR, ApiServer.change_order_mode),
     "/refund-booking": _Route(
         "POST", _Access.OPERATOR, ApiServer.change_refund_booking, transaction=False
+    ),
+    "/work-orders": _Route(
+        "POST", _Access.OPERATOR, ApiServer.change_work_orders, transaction=False
     ),
 }
 

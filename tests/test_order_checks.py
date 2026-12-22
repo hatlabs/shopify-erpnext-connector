@@ -1,4 +1,5 @@
 import json
+import time
 from dataclasses import replace
 
 import httpx
@@ -17,7 +18,9 @@ from shopify_erpnext_connector.order_checks import (
     OrderSetupError,
     check_order_setup,
     check_refund_setup,
+    check_work_order_setup,
 )
+from shopify_erpnext_connector.reconcile import ReadDeadlinePassed
 
 ORDERS = make_orders_config()
 # Company, Cost Center, Customer Group, Customer, Account and Item.
@@ -491,3 +494,154 @@ def test_server_error_is_not_a_setup_refusal() -> None:
         check_order_setup(client, ORDERS, refund_booking=False)
 
     assert not isinstance(raised.value, OrderSetupError)
+
+
+# Work Orders
+
+
+WORK_ORDER = "MFG-WO-2026-00001"
+MANUFACTURING_USER = "Manufacturing User"
+# Long enough that no test reaches it.
+NO_DEADLINE = 3600.0
+
+
+def work_orders(*, existing: bool = True) -> FakeErpNext:
+    erpnext = FakeErpNext(ORDERS)
+    if existing:
+        erpnext.records["Work Order"] = {WORK_ORDER: {}}
+    return erpnext
+
+
+def check_work_orders(erpnext: FakeErpNext, within: float = NO_DEADLINE) -> None:
+    check_work_order_setup(client_of(erpnext), time.monotonic() + within)
+
+
+def work_order_refusal(erpnext: FakeErpNext) -> str:
+    with pytest.raises(OrderSetupError) as raised:
+        check_work_orders(erpnext)
+    return str(raised.value)
+
+
+def asked(erpnext: FakeErpNext) -> list[tuple[str, str]]:
+    return [
+        (r.url.path.rsplit("/", 1)[-1], r.url.params.get("perm_type", ""))
+        for r in erpnext.requests
+    ]
+
+
+def test_work_orders_pass_when_create_and_submit_are_granted() -> None:
+    erpnext = work_orders()
+    erpnext.granted = {("Work Order", "create"), ("Work Order", "submit")}
+
+    check_work_orders(erpnext)
+
+    assert asked(erpnext) == [
+        ("Work Order", ""),
+        ("frappe.client.has_permission", "create"),
+        ("frappe.client.has_permission", "submit"),
+    ]
+    for request in erpnext.requests[1:]:
+        assert request.url.params["docname"] == WORK_ORDER
+
+
+@pytest.mark.parametrize(
+    ("granted", "missing"),
+    [
+        ({"submit"}, "create"),
+        ({"create"}, "submit"),
+        (set(), "create or submit"),
+    ],
+)
+def test_work_orders_name_each_missing_permission(
+    granted: set[str], missing: str
+) -> None:
+    erpnext = work_orders()
+    erpnext.granted = {("Work Order", perm) for perm in granted}
+
+    message = work_order_refusal(erpnext)
+
+    assert f"may not {missing} Work Orders" in message
+    assert MANUFACTURING_USER in message
+
+
+def test_work_orders_on_a_site_without_one_need_the_manufacturing_role() -> None:
+    erpnext = work_orders(existing=False)
+
+    message = work_order_refusal(erpnext)
+
+    assert f"lacks the {MANUFACTURING_USER} role" in message
+    assert asked(erpnext) == [
+        ("Work Order", ""),
+        ("frappe.core.doctype.user.user.get_current_user_roles", ""),
+    ]
+
+
+def test_work_orders_on_a_site_without_one_pass_with_the_manufacturing_role() -> None:
+    erpnext = work_orders(existing=False)
+    erpnext.roles.append(MANUFACTURING_USER)
+
+    check_work_orders(erpnext)
+
+
+def test_work_orders_unreadable_are_a_setup_refusal() -> None:
+    erpnext = work_orders()
+    erpnext.unreadable.add("Work Order")
+
+    message = work_order_refusal(erpnext)
+
+    assert "cannot read Work Order" in message
+    assert len(erpnext.requests) == 1
+
+
+def test_work_orders_check_starts_no_read_past_its_deadline() -> None:
+    erpnext = work_orders()
+
+    with pytest.raises(ReadDeadlinePassed):
+        check_work_orders(erpnext, within=0)
+
+    assert erpnext.requests == []
+
+
+def test_work_orders_check_starts_no_read_after_a_slow_one_passes_the_deadline() -> (
+    None
+):
+    erpnext = work_orders()
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.05)
+        return erpnext(request)
+
+    http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(slow))
+    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _s: None)
+
+    with pytest.raises(ReadDeadlinePassed):
+        check_work_order_setup(client, time.monotonic() + 0.02)
+
+    assert len(erpnext.requests) == 1
+
+
+def test_work_orders_check_reads_no_roles_after_the_deadline() -> None:
+    erpnext = work_orders(existing=False)
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.05)
+        return erpnext(request)
+
+    http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(slow))
+    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _s: None)
+
+    with pytest.raises(ReadDeadlinePassed):
+        check_work_order_setup(client, time.monotonic() + 0.02)
+
+    assert len(erpnext.requests) == 1
+
+
+def test_work_orders_server_error_is_not_a_setup_refusal() -> None:
+    def failing(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={})
+
+    http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(failing))
+    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _s: None)
+
+    with pytest.raises(ErpNextHTTPError):
+        check_work_order_setup(client, time.monotonic() + NO_DEADLINE)

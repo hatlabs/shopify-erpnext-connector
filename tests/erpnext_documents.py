@@ -66,6 +66,8 @@ _OVER_RETURN_BODY = {"exc_type": "StockOverReturnError", "_server_messages": "[]
 _CANCEL = "frappe.client.cancel"
 _UPDATE_STATUS = "erpnext.selling.doctype.sales_order.sales_order.update_status"
 _UPDATE_ITEMS = "erpnext.controllers.accounts_controller.update_child_qty_rate"
+_HAS_PERMISSION = "frappe.client.has_permission"
+_GET_CURRENT_USER_ROLES = "frappe.core.doctype.user.user.get_current_user_roles"
 _CLOSED = "Closed"
 # The statuses of a Sales Order whose lines reserve no stock.
 _UNRESERVED = (_CLOSED, "On Hold")
@@ -100,6 +102,9 @@ class FakeDocuments:
     commits them and answers 500. `item_refusals` answers the next
     `update_child_qty_rate` calls 417, `lost_item_updates` commits them and
     answers 500; `item_updates` lists each call's Sales Order and rows.
+    `has_permission` answers for an existing document whether `granted`
+    holds its doctype and the permission type, and 404 for any other; the
+    user's roles are `roles`.
     With `down` every request answers 503. `requests` lists each request's
     method and doctype. `hold`, if set, runs once a request is listed and
     before it is answered, as a slow ERPNext would."""
@@ -136,6 +141,10 @@ class FakeDocuments:
     held_submits: list[tuple[str, Document]] = field(default_factory=list)
     set_values: list[Document] = field(default_factory=list)
     writes: list[tuple[str, str]] = field(default_factory=list)
+    granted: set[tuple[str, str]] = field(default_factory=set)
+    roles: list[str] = field(
+        default_factory=lambda: ["Stock User", "Inbox User", "Sales User", "All"]
+    )
     down: bool = False
     requests: list[tuple[str, str]] = field(default_factory=list)
     hold: Callable[[], None] | None = None
@@ -191,6 +200,10 @@ class FakeDocuments:
             return httpx.Response(503, json={})
         if path.endswith("get_time_zone"):
             return _ok("message", {"time_zone": TIME_ZONE})
+        if path.endswith(_HAS_PERMISSION):
+            return self._has_permission(request)
+        if path.endswith(_GET_CURRENT_USER_ROLES):
+            return _ok("message", self.roles)
         if path.endswith("set_value"):
             body = json.loads(request.content)
             self.set_values.append(body)
@@ -214,6 +227,14 @@ class FakeDocuments:
             return self._delete(doctype, name)
         assert request.method == "PUT"
         return self._update(doctype, name, json.loads(request.content))
+
+    def _has_permission(self, request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        doctype = params["doctype"]
+        if not any(d["name"] == params["docname"] for d in self.of(doctype)):
+            return httpx.Response(404, json={"exc_type": "DoesNotExistError"})
+        granted = (doctype, params["perm_type"]) in self.granted
+        return _ok("message", {"has_permission": granted})
 
     def _list(self, doctype: str, request: httpx.Request) -> list[Document]:
         fields: list[str] = json.loads(request.url.params["fields"])
