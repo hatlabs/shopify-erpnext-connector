@@ -666,7 +666,9 @@ def test_unmirrored_order_email_names_what_the_match_needs() -> None:
 def test_inventory_emails_state_when_the_connector_checks_again() -> None:
     oversell = KIND_TEXTS[ProblemKind.OVERSELL].how_it_resolves
     stale = KIND_TEXTS[ProblemKind.STALE_PUSH].how_it_resolves
+    unusable = KIND_TEXTS[ProblemKind.BUILD_TO_ORDER_UNUSABLE].how_it_resolves
 
+    assert "every full pass, hourly" in unusable
     assert "every pass" not in oversell
     assert "Bin in the connector's warehouse changes" in oversell
     assert "every full pass, hourly" in oversell

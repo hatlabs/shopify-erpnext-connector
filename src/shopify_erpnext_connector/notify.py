@@ -175,15 +175,19 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
         title="Orders exceed stock",
         subject_label="Shopify variant",
         what_is_wrong=(
-            "Open orders need more units than are in stock or planned in production."
+            "Open orders need more units than are in stock or planned in "
+            "production, or, for an Item marked Build to order, than its parts "
+            "allow."
         ),
         how_it_resolves=(
             "The problem closes once stock and planned production cover the "
-            "open orders: when stock of the Item is booked in the connector's "
-            "warehouse, a Work Order for it is planned, or open orders are "
-            "fulfilled or cancelled. The connector recomputes the Item when "
-            "its Bin in the connector's warehouse changes in ERPNext, and on "
-            "every full pass, hourly or when rerun asks for one. The connector "
+            "open orders: when stock of the Item, or of its parts for an Item "
+            "marked Build to order, is booked in the connector's warehouse, a "
+            "Work Order for it is planned, or open orders are fulfilled or "
+            "cancelled. The connector recomputes the Item when its Bin in the "
+            "connector's warehouse changes in ERPNext, or the Bin of a part or "
+            "of an Item sharing its parts, and on every full pass, hourly or "
+            "when rerun asks for one. The connector "
             "does not contact customers; the Newest "
             "Shopify orders detail lists orders waiting for the missing units."
         ),
@@ -205,6 +209,30 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "reachable and the connector's Shopify token accepted with the "
             "write_inventory scope. The connector's log names the failing "
             "request, and record shows a variant's push history."
+        ),
+    ),
+    ProblemKind.BUILD_TO_ORDER_UNUSABLE: KindText(
+        title="Build-to-order item without a usable parts list",
+        subject_label="Item",
+        what_is_wrong=(
+            "The Item is marked Build to order, but the connector cannot use "
+            "its parts list: the Reason says whether it has no active default "
+            "BOM, the BOM has no stock parts, the connector's ERPNext user "
+            "cannot read the BOM or its parts' Items, ERPNext answered with an "
+            "error or a row the connector does not expect, or its BOM and "
+            "those of other Items marked Build to order use each other as "
+            "parts, which ERPNext's BOM check forbids. Until it can, the "
+            "Item's Shopify quantity counts its finished stock only, as for an "
+            "Item not marked Build to order; when another Item marked Build to "
+            "order with a usable parts list uses it as a part, it sells what is "
+            "left of its pool, as a part does."
+        ),
+        how_it_resolves=(
+            "The problem closes once the Item has a submitted, active default "
+            "BOM with at least one stock part, readable by the connector's "
+            "ERPNext user, whose parts do not lead back to the Item, or once "
+            "the Item is no longer marked Build to order. "
+            f"{_FULL_PASS}, and from then on counts what the parts allow."
         ),
     ),
     ProblemKind.ORDER_ACCESS: KindText(

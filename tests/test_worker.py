@@ -32,12 +32,17 @@ from order_fixtures import (
     shopify_time,
 )
 from order_fixtures import transaction as order_transaction
+from order_ledger import add_order
 
 from shopify_erpnext_connector import worker as worker_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
 from shopify_erpnext_connector.backup import KEEP_BACKUPS, backup_directory
 from shopify_erpnext_connector.bindings import bound_item_code
-from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
+from shopify_erpnext_connector.booking import (
+    BOOKED_RECORD_ACTION,
+    PLACED_LINE_ITEMS,
+    UNANSWERED_ALERT_AFTER,
+)
 from shopify_erpnext_connector.config import ApiConfig, Config, Secret
 from shopify_erpnext_connector.decisions import (
     Decision,
@@ -48,6 +53,7 @@ from shopify_erpnext_connector.decisions import (
 from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import (
     EventStatus,
+    append_record,
     order_events,
     order_record,
     stored_order,
@@ -85,6 +91,7 @@ from shopify_erpnext_connector.worker import (
     FULL_PASS_INTERVAL,
     HELD_ACTION,
     MAX_RETRY_BACKOFF,
+    POOL_WATCH_INTERVAL,
     SALE_SETTLE_HOLD,
     SKU_DETAIL,
     PassResult,
@@ -293,17 +300,27 @@ class FakeShopify:
 
 
 class FakeErpNext:
-    """Items, Bins of one warehouse, Sales Orders and problem emails.
+    """Items, Bins of one warehouse, Sales Orders, BOMs and problem emails.
 
     `failing` names the reads that answer 500: "Bin poll", "Bin", "Item",
-    "Sales Order", "Booking" for order booking's document reads, or
-    "Time zone".
+    "Sales Order", "Booking" for order booking's document reads, "BOM" or
+    "Time zone". A BOM read of an item in `unreadable_boms` answers 403, of
+    one in `broken_boms` answers a row without a quantity, and every BOM read
+    fails to connect while `boms_unreachable` is set. `bom_reads` lists the
+    item code of each BOM read.
     """
 
     def __init__(self) -> None:
         self.items: list[dict[str, object]] = []
         self.bins: dict[str, dict[str, float | str]] = {}
         self.sales_order_lines: list[dict[str, object]] = []
+        # Each build-to-order item's active default BOM: its quantity and
+        # explosion rows of (item code, stock_qty).
+        self.boms: dict[str, tuple[float, list[tuple[str, float]]]] = {}
+        self.unreadable_boms: set[str] = set()
+        self.broken_boms: set[str] = set()
+        self.boms_unreachable = False
+        self.bom_reads: list[str] = []
         self.communications: dict[str, dict[str, object]] = {}
         self.make_calls = 0
         self.failing: set[str] = set()
@@ -319,6 +336,7 @@ class FakeErpNext:
         disabled: int = 0,
         has_variants: int = 0,
         is_stock_item: int = 1,
+        build_to_order: int = 0,
     ) -> None:
         self.items.append(
             {
@@ -327,8 +345,18 @@ class FakeErpNext:
                 "has_variants": has_variants,
                 "is_stock_item": is_stock_item,
                 "is_sales_item": 1,
+                "build_to_order": build_to_order,
             }
         )
+
+    def mark_build_to_order(
+        self, code: str, parts: dict[str, float], quantity: float = 1
+    ) -> None:
+        """Tick the item and give it a default BOM of `parts` per `quantity`."""
+        for item in self.items:
+            if item["item_code"] == code:
+                item["build_to_order"] = 1
+        self.boms[code] = (quantity, list(parts.items()))
 
     def set_bin(
         self,
@@ -351,11 +379,15 @@ class FakeErpNext:
     def latest_modified(self) -> str:
         return max(str(b["modified"]) for b in self.bins.values())
 
-    def add_sales_order_line(self, order: int, code: str, qty: float) -> None:
+    def add_sales_order_line(
+        self, order: int, code: str, qty: float, *, shopify: bool = True
+    ) -> None:
+        """A line of order `order`'s Sales Order; without `shopify` it was
+        made by hand, with no Shopify order."""
         self.sales_order_lines.append(
             {
                 "name": f"SAL-ORD-TEST-{order:05}",
-                "shopify_order_id": order_id(order),
+                "shopify_order_id": order_id(order) if shopify else None,
                 "item_code": code,
                 "stock_qty": qty,
                 "delivered_qty": 0,
@@ -409,14 +441,59 @@ class FakeErpNext:
                 ],
             )
         if doctype == "Item":
-            return self._answer("Item", self.items)
+            return self._answer("Item", self._items(filters, fields))
         if doctype == "Sales Order":
-            ids = _filter_values(filters, "shopify_order_id")
             lines = self.sales_order_lines + self.documents.sales_order_lines()
+            if any(f[0] == "Sales Order Item" for f in filters):
+                codes = _child_filter_values(filters, "item_code")
+                return self._answer(
+                    "Sales Order", [r for r in lines if r["item_code"] in codes]
+                )
+            ids = _filter_values(filters, "shopify_order_id")
             return self._answer(
                 "Sales Order", [r for r in lines if r["shopify_order_id"] in ids]
             )
+        if doctype == "BOM":
+            return self._bom(request, filters)
         raise AssertionError(f"unexpected request: {path}")
+
+    def _items(
+        self, filters: list[list[object]], fields: list[str]
+    ) -> list[dict[str, object]]:
+        items = self.items
+        for name, _, value in filters:
+            if name == "build_to_order":
+                items = [i for i in items if i["build_to_order"] == value]
+            else:
+                assert name == "item_code"
+                assert isinstance(value, list)
+                items = [i for i in items if i["item_code"] in value]
+        return [{f: i[f] for f in fields} for i in items]
+
+    def _bom(
+        self, request: httpx.Request, filters: list[list[object]]
+    ) -> httpx.Response:
+        (code,) = [f[2] for f in filters if f[0] == "item"]
+        assert isinstance(code, str)
+        self.bom_reads.append(code)
+        if self.boms_unreachable:
+            raise httpx.ConnectError("synthetic outage", request=request)
+        if code in self.unreadable_boms:
+            return httpx.Response(403, json={"exc_type": "PermissionError"})
+        if code not in self.boms:
+            return self._answer("BOM", [])
+        quantity, rows = self.boms[code]
+        if code in self.broken_boms:
+            return self._answer("BOM", [{"name": f"BOM-{code}-001"}])
+        name = f"BOM-{code}-001"
+        explosion = rows or [(None, None)]
+        return self._answer(
+            "BOM",
+            [
+                {"name": name, "quantity": quantity, "item_code": c, "stock_qty": q}
+                for c, q in explosion
+            ],
+        )
 
     def _booking(self, request: httpx.Request) -> bool:
         """Whether the request is order booking's, not phase A's: phase A
@@ -428,7 +505,10 @@ class FakeErpNext:
             return False
         if path == "/api/resource/Sales Order" and request.method == "GET":
             filters = json.loads(request.url.params["filters"])
-            return not any(f[:2] == ["shopify_order_id", "in"] for f in filters)
+            return not any(
+                f[:2] == ["shopify_order_id", "in"] or f[0] == "Sales Order Item"
+                for f in filters
+            )
         return True
 
     def _touch_bins(self, sales_order: str) -> None:
@@ -474,6 +554,15 @@ class FakeErpNext:
         name = f"comm{self.make_calls:04}"
         self.communications[name] = {"name": name, "delivery_status": "Sent"}
         return httpx.Response(200, json={"message": {"name": name}})
+
+
+def _child_filter_values(filters: list[list[object]], field: str) -> list[str]:
+    for condition in filters:
+        if condition[0] == "Sales Order Item" and condition[1] == field:
+            value = condition[3]
+            assert isinstance(value, list)
+            return [str(v) for v in value]
+    raise AssertionError(f"no 'Sales Order Item {field} in' filter")
 
 
 def _filter_values(filters: list[list[object]], field: str) -> list[str]:
@@ -526,6 +615,11 @@ class World:
         self.erpnext.set_bin(
             item_code(n), actual=actual, reserved=reserved, planned=planned
         )
+
+    def part(self, code: str, *, actual: float = 0, reserved: float = 0) -> None:
+        """An unbound stock part in the warehouse."""
+        self.erpnext.add_item(code)
+        self.erpnext.set_bin(code, actual=actual, reserved=reserved)
 
     def problem(self, kind: ProblemKind, subject: str) -> StoredProblem | None:
         stored = get_problem(self.store, kind, subject)
@@ -1096,6 +1190,471 @@ def test_problem_emails_are_handled_at_most_once_per_interval(
 
     assert world.erpnext.make_calls == 1
     world.store.close()
+
+
+# Build-to-order items
+
+PART = "TEST-PART-001"
+OTHER_PART = "TEST-PART-002"
+
+
+def test_a_build_to_order_item_sells_finished_stock_and_what_parts_allow(
+    world: World,
+) -> None:
+    world.bind(1, actual=2)
+    world.part(PART, actual=4)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+
+    world.worker.run_pass(NOW)
+
+    assert world.shopify.available(1) == 6
+    explanation = decision(world, 1).explanation
+    assert explanation["limiting_part"] == PART
+    assert explanation["buildable"] == 4
+
+
+def test_an_unticked_item_with_a_bom_keeps_its_finished_stock(world: World) -> None:
+    world.bind(1, actual=2)
+    world.part(PART, actual=4)
+    world.erpnext.boms[item_code(1)] = (1, [(PART, 1)])
+
+    world.worker.run_pass(NOW)
+
+    assert world.shopify.available(1) == 2
+
+
+def test_an_order_without_a_work_order_lowers_every_sibling(world: World) -> None:
+    world.bind(1)
+    world.bind(2, reserved=1)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    world.erpnext.add_sales_order_line(2, item_code(2), 1, shopify=False)
+
+    world.worker.run_pass(NOW)
+
+    assert (world.shopify.available(1), world.shopify.available(2)) == (4, 4)
+
+
+def test_a_part_sold_on_its_own_shows_what_build_demand_leaves(
+    world: World,
+) -> None:
+    world.bind(1, reserved=1)
+    world.bind(3, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(3): 1})
+    world.erpnext.add_sales_order_line(1, item_code(1), 1)
+
+    world.worker.run_pass(NOW)
+
+    assert world.shopify.available(3) == 2
+    assert decision(world, 3).explanation["pool"] == 2
+    assert world.shopify.available(1) == 2
+
+
+def test_units_an_edit_removed_take_nothing_from_the_pool(world: World) -> None:
+    # Order 1001 for 2 of item 1, one removed by an edit that the Sales Order
+    # keeps reserved, and a Work Order for the one left.
+    world.bind(1, reserved=2, planned=1)
+    world.bind(2)
+    world.bind(3, actual=3)
+    world.erpnext.set_bin(item_code(3), actual=3, reserved_for_production=1)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(3): 1})
+    world.erpnext.mark_build_to_order(item_code(2), {item_code(3): 1})
+    world.erpnext.add_sales_order_line(1, item_code(1), 2)
+    line = "gid://shopify/LineItem/1"
+    with transaction(world.store):
+        add_order(world.store, order_id(1), sales_order="SAL-ORD-TEST-00001")
+        world.store.execute(
+            "UPDATE orders SET line_items = ?",
+            (
+                json.dumps(
+                    [{"id": line, "current_quantity": 1, "unfulfilled_quantity": 1}]
+                ),
+            ),
+        )
+        append_record(
+            world.store,
+            order_id(1),
+            NOW,
+            BOOKED_RECORD_ACTION,
+            {PLACED_LINE_ITEMS: {line: item_code(1)}},
+        )
+
+    world.worker.run_pass(NOW)
+
+    assert decision(world, 1).explanation["demand"] == 1
+    assert [world.shopify.available(n) for n in (1, 2, 3)] == [2, 2, 2]
+
+
+def test_a_part_change_recomputes_every_item_sharing_the_pool(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2)
+    world.bind(3, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(3): 1})
+    world.erpnext.mark_build_to_order(item_code(2), {item_code(3): 2})
+    world.worker.run_pass(NOW)
+    assert [world.shopify.available(n) for n in (1, 2, 3)] == [5, 2, 5]
+
+    world.erpnext.set_bin(item_code(3), actual=4)
+    world.worker.run_pass(NOW + 5 * SECOND)
+
+    assert not world.worker.last_pass_full
+    assert [world.shopify.available(n) for n in (1, 2, 3)] == [4, 2, 4]
+    assert world.shopify.mutations[-1] == [
+        (inventory_item_id(1), 4, 5),
+        (inventory_item_id(3), 4, 5),
+    ]
+    assert dirty_items(world.store) == {}
+
+
+def test_an_unbound_parts_change_recomputes_the_items_using_it(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.worker.run_pass(NOW)
+
+    world.erpnext.set_bin(PART, actual=3)
+    world.worker.run_pass(NOW + 5 * SECOND)
+
+    assert world.shopify.available(1) == 3
+
+
+def test_a_full_pass_rebuilds_the_parts_lists_after_a_bom_change(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.part(PART, actual=5)
+    world.part(OTHER_PART, actual=2)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.worker.run_pass(NOW)
+
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1, OTHER_PART: 1})
+    world.worker.run_pass(NOW + 5 * SECOND)
+    assert world.shopify.available(1) == 5
+
+    world.worker.run_pass(NOW + FULL_PASS_INTERVAL)
+
+    assert world.shopify.available(1) == 2
+
+
+def test_an_unmirrored_order_of_a_pool_item_recomputes_the_pool(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    world.worker.run_pass(NOW)
+    reads = world.shopify.order_reads
+
+    # Shopify lowers the sold variant itself; no Bin changes.
+    world.shopify.add_order(1, [(1, 1)], created_at=NOW)
+    world.shopify.set_available(1, 4)
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL - SECOND)
+
+    assert world.shopify.order_reads == reads
+    assert world.shopify.available(2) == 5
+
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL)
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL + POLL)
+
+    assert world.shopify.order_reads == reads + 2
+    assert world.shopify.available(2) == 4
+
+
+def test_a_pass_that_reads_orders_restarts_the_pool_watch_wait(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(9, actual=1)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.worker.run_pass(NOW)
+    world.erpnext.set_bin(item_code(9), actual=2)
+    world.worker.run_pass(NOW + 30 * SECOND)
+    reads = world.shopify.order_reads
+
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL)
+    assert world.shopify.order_reads == reads
+
+    world.worker.run_pass(NOW + 30 * SECOND + POOL_WATCH_INTERVAL)
+    assert world.shopify.order_reads == reads + 1
+
+
+def test_a_failed_pool_watch_read_ends_the_pass_and_waits_its_interval(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.worker.run_pass(NOW)
+
+    world.shopify.orders_down = True
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL)
+
+    assert world.worker.last_pass_at == NOW
+    reads = world.shopify.order_reads
+
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL + POLL)
+
+    assert world.worker.last_pass_at == NOW + POOL_WATCH_INTERVAL + POLL
+    assert world.shopify.order_reads == reads
+
+
+def test_without_build_to_order_items_no_idle_pass_reads_orders(
+    world: World,
+) -> None:
+    world.bind(1, actual=2)
+    world.worker.run_pass(NOW)
+    reads = world.shopify.order_reads
+
+    world.worker.run_pass(NOW + POOL_WATCH_INTERVAL)
+
+    assert world.shopify.order_reads == reads
+
+
+@pytest.mark.parametrize(
+    ("parts", "reason"),
+    [(None, "no active default BOM"), ({PART: 1}, "no stock parts")],
+)
+def test_an_item_without_a_usable_bom_keeps_its_finished_stock(
+    world: World, parts: dict[str, float] | None, reason: str
+) -> None:
+    world.bind(1, actual=2)
+    world.bind(2)
+    world.part(OTHER_PART, actual=3)
+    world.erpnext.add_item(PART, is_stock_item=0)
+    world.erpnext.mark_build_to_order(item_code(1), parts or {})
+    if parts is None:
+        del world.erpnext.boms[item_code(1)]
+    world.erpnext.mark_build_to_order(item_code(2), {OTHER_PART: 1})
+
+    world.worker.run_pass(NOW)
+
+    problem = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(1))
+    assert problem is not None
+    assert reason in problem.details["Reason"]
+    assert world.shopify.available(1) == 2
+    assert world.shopify.available(2) == 3
+
+
+def test_an_unreadable_bom_is_a_problem_and_a_usable_one_closes_it(
+    world: World,
+) -> None:
+    world.bind(1, actual=2)
+    world.part(PART, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.unreadable_boms.add(item_code(1))
+    world.worker.run_pass(NOW)
+
+    problem = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(1))
+    assert problem is not None
+    assert "cannot read BOM" in problem.details["Reason"]
+    assert world.shopify.available(1) == 2
+
+    world.erpnext.unreadable_boms.clear()
+    world.worker.run_pass(NOW + FULL_PASS_INTERVAL)
+
+    assert world.open_of(ProblemKind.BUILD_TO_ORDER_UNUSABLE) == []
+    assert world.shopify.available(1) == 5
+
+
+def fail_bom_reads(world: World, outage: str) -> None:
+    if outage == "unreachable":
+        world.erpnext.boms_unreachable = True
+    else:
+        world.erpnext.failing.add("BOM")
+
+
+@pytest.mark.parametrize("outage", ["500", "unreachable"])
+def test_a_bom_read_outage_ends_the_full_pass_and_keeps_every_parts_list(
+    world: World, outage: str
+) -> None:
+    world.bind(1)
+    world.bind(2, actual=2)
+    world.part(PART, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {})
+    del world.erpnext.boms[item_code(2)]
+    world.worker.run_pass(NOW)
+    opened = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(2))
+    assert opened is not None
+    world.erpnext.bom_reads.clear()
+
+    fail_bom_reads(world, outage)
+    world.worker.run_pass(NOW + FULL_PASS_INTERVAL)
+
+    assert world.worker.last_full_pass_at == NOW
+    assert set(world.erpnext.bom_reads) == {item_code(1)}
+    kept = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(2))
+    assert kept is not None
+    assert kept.opened_at == opened.opened_at
+
+    # The full pass waits out its backoff; the kept list still counts parts.
+    world.erpnext.set_bin(PART, actual=4)
+    world.worker.run_pass(NOW + FULL_PASS_INTERVAL + SECOND)
+
+    assert not world.worker.last_pass_full
+    assert world.shopify.available(1) == 4
+
+
+@pytest.mark.parametrize("outage", ["500", "unreachable"])
+def test_a_first_full_pass_whose_bom_read_fails_pushes_nothing_until_retried(
+    world: World, outage: str
+) -> None:
+    world.bind(1, available=5)
+    world.part(PART, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    fail_bom_reads(world, outage)
+
+    world.worker.run_pass(NOW)
+
+    assert world.worker.last_full_pass_at is None
+    assert world.shopify.mutations == []
+
+    world.erpnext.failing.clear()
+    world.erpnext.boms_unreachable = False
+    world.worker.run_pass(NOW + POLL)
+
+    assert world.worker.last_full_pass_at == NOW + POLL
+    assert world.shopify.available(1) == 3
+
+
+def test_an_unexpected_bom_row_is_a_problem_and_sells_finished_stock(
+    world: World,
+) -> None:
+    world.bind(1, actual=2)
+    world.part(PART, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.broken_boms.add(item_code(1))
+
+    world.worker.run_pass(NOW)
+
+    assert world.worker.last_full_pass_at == NOW
+    problem = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(1))
+    assert problem is not None
+    assert "BOM list: unexpected row" in problem.details["Reason"]
+    assert world.shopify.available(1) == 2
+
+
+def test_a_ticked_sub_assemblys_orders_take_its_part_sold_alone(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2, reserved=3)
+    world.bind(3, actual=3, available=3)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(2): 1})
+    world.erpnext.mark_build_to_order(item_code(2), {item_code(3): 1})
+    world.erpnext.add_sales_order_line(2, item_code(2), 3)
+
+    world.worker.run_pass(NOW)
+
+    assert world.open_of(ProblemKind.BUILD_TO_ORDER_UNUSABLE) == []
+    assert [world.shopify.available(n) for n in (1, 2, 3)] == [0, 0, 0]
+    assert world.problem(ProblemKind.OVERSELL, variant_id(2)) is None
+
+
+def test_a_ticked_sub_assemblys_orders_take_the_part_its_sibling_shares(
+    world: World,
+) -> None:
+    world.bind(1)
+    world.bind(2, reserved=3)
+    world.bind(3, available=3)
+    world.part(PART, actual=3)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(2): 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(3), {PART: 1})
+    world.erpnext.add_sales_order_line(2, item_code(2), 3)
+
+    world.worker.run_pass(NOW)
+
+    assert world.open_of(ProblemKind.BUILD_TO_ORDER_UNUSABLE) == []
+    assert world.shopify.available(3) == 0
+    assert world.problem(ProblemKind.OVERSELL, variant_id(2)) is None
+
+
+def test_items_whose_lists_hold_each_other_sell_finished_stock(
+    world: World,
+) -> None:
+    world.bind(1, actual=2)
+    world.bind(2, actual=1)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(2): 1, PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {item_code(1): 1})
+
+    world.worker.run_pass(NOW)
+
+    for n in (1, 2):
+        problem = world.problem(ProblemKind.BUILD_TO_ORDER_UNUSABLE, item_code(n))
+        assert problem is not None
+        assert problem.details["Reason"] == (
+            f"The BOMs of {item_code(1)}, {item_code(2)} use each other as parts"
+        )
+    assert (world.shopify.available(1), world.shopify.available(2)) == (2, 1)
+
+
+def test_unticking_an_item_closes_its_problem(world: World) -> None:
+    world.bind(1, actual=2)
+    world.erpnext.mark_build_to_order(item_code(1), {})
+    del world.erpnext.boms[item_code(1)]
+    world.worker.run_pass(NOW)
+    assert world.open_of(ProblemKind.BUILD_TO_ORDER_UNUSABLE) == [item_code(1)]
+
+    world.erpnext.items[0]["build_to_order"] = 0
+    world.worker.run_pass(NOW + FULL_PASS_INTERVAL)
+
+    assert world.open_of(ProblemKind.BUILD_TO_ORDER_UNUSABLE) == []
+
+
+@pytest.mark.parametrize(("policy", "oversold"), [("DENY", True), ("CONTINUE", False)])
+def test_demand_beyond_what_parts_allow_is_an_oversell_of_a_deny_variant(
+    world: World, policy: str, oversold: bool
+) -> None:
+    world.bind(1, reserved=3, policy=policy)
+    world.bind(3, actual=1)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(3): 1})
+    world.erpnext.add_sales_order_line(1, item_code(1), 3)
+
+    world.worker.run_pass(NOW)
+
+    problem = world.problem(ProblemKind.OVERSELL, variant_id(1))
+    assert (problem is not None) == oversold
+    if problem is not None:
+        assert problem.details["Short by"] == "2"
+    assert world.problem(ProblemKind.OVERSELL, variant_id(3)) is None
+
+
+def test_a_dry_run_records_the_build_to_order_explanation(world: World) -> None:
+    set_dry_run(world.store, True)
+    world.bind(1, actual=1)
+    world.part(PART, actual=7)
+    world.part(OTHER_PART, actual=9)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 2, OTHER_PART: 1})
+
+    world.worker.run_pass(NOW)
+
+    recorded = decision(world, 1)
+    assert recorded.action == "dry run"
+    assert recorded.explanation == {
+        "actual_qty": 1,
+        "reserved_qty": 0,
+        "reserved_qty_for_production": 0,
+        "planned_qty": 0,
+        "unmirrored": 0,
+        "demand": 0,
+        "own_term": 1,
+        "limiting_part": PART,
+        "limiting_part_pool": 7,
+        "buildable": 3,
+        "sellable": 4,
+        "shortfall": 0,
+        "old_formula": 1,
+    }
 
 
 # Dry-run

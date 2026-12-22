@@ -72,9 +72,12 @@ def poll(
     seen: SeenBins,
     *responses: httpx.Response,
     now: datetime = NOW,
+    coupled: frozenset[str] = frozenset(),
 ) -> tuple[set[str], Recorder]:
     recorder = Recorder(*responses)
-    changed = poll_bins(store, erpnext_client(recorder), WAREHOUSE, seen, now)
+    changed = poll_bins(
+        store, erpnext_client(recorder), WAREHOUSE, seen, now, coupled=coupled
+    )
     return changed, recorder
 
 
@@ -100,6 +103,37 @@ def test_first_poll_marks_every_bin_and_sets_the_watermark(
     }
     assert watermark(store) == "2026-11-11 17:29:42.431978"
     assert recorder.filters(0) == [["warehouse", "=", WAREHOUSE]]
+
+
+POOL = frozenset({"TEST-BTO-X", "TEST-BTO-Y", "TEST-PART-1"})
+
+
+def test_a_change_of_one_coupled_item_marks_every_coupled_item(
+    store: sqlite3.Connection,
+) -> None:
+    changed, _ = poll(
+        store,
+        SeenBins(),
+        rows(("TEST-PART-1", "2026-11-11 17:29:40.100000")),
+        coupled=POOL,
+    )
+
+    assert changed == POOL
+    assert set(dirty_items(store)) == POOL
+
+
+def test_a_change_outside_the_coupled_items_marks_only_itself(
+    store: sqlite3.Connection,
+) -> None:
+    changed, _ = poll(
+        store,
+        SeenBins(),
+        rows(("TEST-ITEM-001", "2026-11-11 17:29:40.100000")),
+        coupled=POOL,
+    )
+
+    assert changed == {"TEST-ITEM-001"}
+    assert set(dirty_items(store)) == {"TEST-ITEM-001"}
 
 
 def test_poll_requests_item_and_modified_ordered_by_modified(

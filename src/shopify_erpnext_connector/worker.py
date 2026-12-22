@@ -9,6 +9,18 @@ A full pass, at start, hourly and when dry-run is turned off, also refreshes
 the bindings and recomputes every bound variant, so a missed change or an
 edit made in Shopify is corrected within the hour.
 
+A full pass also rebuilds, in memory, the parts list of each bound Item
+marked build-to-order, so a ticked flag or a BOM change takes effect within
+the hour. A parts list that cannot be built or read is a problem and the
+Item gets the finished-stock value, and so do build-to-order Items whose
+lists hold each other, which ERPNext's BOM check forbids. ERPNext failing
+or unreachable during those reads ends the full pass instead, with every
+last list kept. The build-to-order Items and their parts share one pool,
+so a Bin change of any of them marks all of them dirty, and so does a
+change in the unmirrored Shopify units of one of them, noticed whenever a
+pass reads the open orders. While the pool is not empty, a pass with
+nothing to compute reads them if no pass has for `POOL_WATCH_INTERVAL`.
+
 The whole pass holds the writer lock, so a CLI mutation never interleaves
 with a pass's reads and writes. Dry-run is read once at the start of a pass,
 so setting it needs no lock. A failed read ends the pass with the dirty
@@ -60,16 +72,23 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from http import HTTPStatus
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shopify_erpnext_connector.availability import (
+    Part,
+    PartsListUnusable,
     Sellable,
+    compute_build_to_order,
     compute_sellable,
     fetch_bins,
+    fetch_build_to_order_items,
+    fetch_parts_list,
+    in_cycles,
 )
 from shopify_erpnext_connector.backup import (
     backup_directory,
@@ -92,7 +111,13 @@ from shopify_erpnext_connector.decisions import (
     Decision,
     save_decisions,
 )
-from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
+from shopify_erpnext_connector.demand import fetch_open_demand
+from shopify_erpnext_connector.erpnext import (
+    ErpNextClient,
+    ErpNextError,
+    ErpNextHTTPError,
+    ErpNextTransportError,
+)
 from shopify_erpnext_connector.intake import held_order_ids, poll_orders
 from shopify_erpnext_connector.notify import send_pending
 from shopify_erpnext_connector.orders import (
@@ -111,7 +136,11 @@ from shopify_erpnext_connector.poller import (
     poll_bins,
     record_failed_attempt,
 )
-from shopify_erpnext_connector.problems import Problem, ProblemKind, record_check
+from shopify_erpnext_connector.problems import (
+    Problem,
+    ProblemKind,
+    record_check,
+)
 from shopify_erpnext_connector.push import (
     Level,
     PushOutcome,
@@ -143,6 +172,10 @@ SALE_SETTLE_HOLD = timedelta(seconds=60)
 # How often problem emails are sent and their delivery checked: each check
 # reads the status of every undelivered email.
 EMAIL_CHECK_INTERVAL = timedelta(minutes=1)
+# How often a pass with nothing to compute reads the open orders while
+# build-to-order Items are synced: a Shopify order moves no Bin, yet takes
+# parts from every Item in the pool.
+POOL_WATCH_INTERVAL = timedelta(minutes=1)
 BACKUP_INTERVAL = timedelta(days=1)
 # Long enough that a full disk is not retried every iteration, short enough
 # that a fixed one is backed up the same day.
@@ -298,6 +331,11 @@ class Worker:
         self._last_order_poll_at: datetime | None = None
         self._order_backoff: dict[str, _Backoff] = {}
         self._time_zone: ZoneInfo | None = None
+        # Each build-to-order Item's parts, rebuilt by every full pass.
+        self._parts_lists: dict[str, tuple[Part, ...]] = {}
+        # The unmirrored units of the pool's Items when last read.
+        self._pool_unmirrored: dict[str, int] | None = None
+        self._orders_read_at: datetime | None = None
         self._backup_directory = backup_directory(config.store_path)
         self._last_backup_at = last_backup_at(self._backup_directory)
         self._backup_failed_at: datetime | None = None
@@ -492,7 +530,14 @@ class Worker:
     def _sync(self, now: datetime, *, full: bool, dry: bool) -> None:
         connection = self._connection
         self._computing = []
-        poll_bins(connection, self._erpnext, self._config.warehouse, self._seen, now)
+        poll_bins(
+            connection,
+            self._erpnext,
+            self._config.warehouse,
+            self._seen,
+            now,
+            coupled=self._pool_items(),
+        )
         if not full and self._last_full_pass_at is None:
             return
         if full:
@@ -503,6 +548,7 @@ class Worker:
         bindings = load_bindings(connection)
         by_item = {b.item_code: b for b in bindings}
         if full:
+            self._rebuild_parts_lists(by_item, now)
             # An unbound variant's value is never pushed, so it is not a
             # stale push either.
             drop_unbound_pending(connection)
@@ -519,6 +565,7 @@ class Worker:
             if code in by_item and (full or self._due(code, now))
         ]
         if not targets:
+            self._watch_pool(bindings, now)
             return
 
         self._computing = [b.item_code for b in targets]
@@ -619,6 +666,35 @@ class Worker:
         for order_id in result.progressed:
             self._order_backoff.pop(order_id, None)
 
+    def _rebuild_parts_lists(self, bound: Collection[str], now: datetime) -> None:
+        """Read the parts list of each bound Item marked build-to-order."""
+        kind = ProblemKind.BUILD_TO_ORDER_UNUSABLE
+        flagged = sorted(fetch_build_to_order_items(self._erpnext) & set(bound))
+        lists: dict[str, tuple[Part, ...]] = {}
+        found: list[Problem] = []
+        for code in flagged:
+            try:
+                lists[code] = fetch_parts_list(self._erpnext, code)
+            except PartsListUnusable as unusable:
+                found.append(Problem(kind, code, {"Reason": unusable.reason}))
+            except ErpNextError as error:
+                # An outage ends the pass with every last list kept.
+                if _is_outage(error):
+                    raise
+                reason = f"The connector cannot read its parts list: {error}"
+                found.append(Problem(kind, code, {"Reason": reason}))
+        for code, cycle in in_cycles(lists).items():
+            del lists[code]
+            reason = f"The BOMs of {', '.join(cycle)} use each other as parts"
+            found.append(Problem(kind, code, {"Reason": reason}))
+        self._parts_lists = lists
+        record_check(self._connection, kind, found, now)
+
+    def _pool_items(self) -> set[str]:
+        """The build-to-order Items with a parts list and their parts."""
+        parts = {p.item_code for parts in self._parts_lists.values() for p in parts}
+        return set(self._parts_lists) | parts
+
     def _order_due(self, order_id: str, now: datetime) -> bool:
         backoff = self._order_backoff.get(order_id)
         return backoff is None or backoff.retry_at <= now
@@ -662,24 +738,33 @@ class Worker:
             [b.inventory_item_id for b in targets],
             self._config.location_id,
         )
-        orders = fetch_open_orders(self._shopify)
-        so_lines = fetch_sales_order_lines(
-            self._erpnext,
-            [order.order_id for order in orders],
-            self._config.warehouse,
-        )
-        match = match_orders(
-            orders, so_lines, {b.variant_id: b.item_code for b in bindings}
-        )
-        bins = fetch_bins(
-            self._erpnext, [b.item_code for b in targets], self._config.warehouse
-        )
+        match, by_item = self._read_orders(bindings, now)
         unmirrored = match.unmirrored_by_variant
+        codes = [b.item_code for b in targets]
+        pool = self._pool_items()
+        pooled: dict[str, Sellable] = {}
+        if pool.isdisjoint(codes):
+            bins = fetch_bins(self._erpnext, codes, self._config.warehouse)
+        else:
+            # Demand before Bins, as orders before Bins above.
+            demand = fetch_open_demand(
+                self._connection,
+                self._erpnext,
+                list(self._parts_lists),
+                self._config.warehouse,
+            )
+            bins = fetch_bins(
+                self._erpnext,
+                list(dict.fromkeys([*codes, *sorted(pool)])),
+                self._config.warehouse,
+            )
+            pooled = compute_build_to_order(self._parts_lists, bins, demand, by_item)
+        self._watch_pool_unmirrored(pool, by_item, bindings, codes, now)
         last_pushed = last_pushed_values(self._connection)
         computed: list[_Computed] = []
         missing: list[tuple[Binding, Decision]] = []
         for b in targets:
-            sellable = compute_sellable(
+            sellable = pooled.get(b.item_code) or compute_sellable(
                 bins[b.item_code], unmirrored.get(b.variant_id, 0)
             )
             level = levels.get(b.inventory_item_id)
@@ -699,6 +784,59 @@ class Worker:
                 )
         self._skip_missing(missing, now)
         return match, computed
+
+    def _read_orders(
+        self, bindings: Sequence[Binding], now: datetime
+    ) -> tuple[OrderMatch, dict[str, int]]:
+        """Match the open Shopify orders with their Sales Order lines; return
+        the match and the unmirrored units per bound item code."""
+        # Set before reading, so a failing read waits out the pool watch too.
+        self._orders_read_at = now
+        orders = fetch_open_orders(self._shopify)
+        so_lines = fetch_sales_order_lines(
+            self._erpnext,
+            [order.order_id for order in orders],
+            self._config.warehouse,
+        )
+        match = match_orders(
+            orders, so_lines, {b.variant_id: b.item_code for b in bindings}
+        )
+        unmirrored = match.unmirrored_by_variant
+        by_item = {
+            b.item_code: unmirrored[b.variant_id]
+            for b in bindings
+            if b.variant_id in unmirrored
+        }
+        return match, by_item
+
+    def _watch_pool(self, bindings: Sequence[Binding], now: datetime) -> None:
+        """Read the open orders for the pool's sake if no pass has for
+        `POOL_WATCH_INTERVAL`: an unmirrored order moves no Bin."""
+        pool = self._pool_items()
+        last = self._orders_read_at
+        if not pool or (last is not None and now - last < POOL_WATCH_INTERVAL):
+            return
+        _, unmirrored = self._read_orders(bindings, now)
+        self._watch_pool_unmirrored(pool, unmirrored, bindings, (), now)
+
+    def _watch_pool_unmirrored(
+        self,
+        pool: Collection[str],
+        unmirrored: Mapping[str, int],
+        bindings: Sequence[Binding],
+        computing: Collection[str],
+        now: datetime,
+    ) -> None:
+        """Mark the pool's bound Items dirty if the unmirrored units of one
+        of them changed since they were last read: an order lowers only its
+        own variant in Shopify, while it takes from every Item's pool."""
+        current = {code: unmirrored.get(code, 0) for code in pool}
+        previous, self._pool_unmirrored = self._pool_unmirrored, current
+        if previous is None or previous == current:
+            return
+        bound = {b.item_code for b in bindings}
+        waiting = [c for c in sorted(pool) if c in bound and c not in computing]
+        mark_dirty(self._connection, waiting, now)
 
     def _skip_missing(
         self, missing: Sequence[tuple[Binding, Decision]], now: datetime
@@ -817,6 +955,16 @@ class Worker:
             [(c.binding.variant_id, c.decision(action)) for c, action in decisions],
             now,
         )
+
+
+def _is_outage(error: ErpNextError) -> bool:
+    """Whether ERPNext could not answer, rather than refused the request."""
+    if isinstance(error, ErpNextTransportError):
+        return True
+    return (
+        isinstance(error, ErpNextHTTPError)
+        and error.status >= HTTPStatus.INTERNAL_SERVER_ERROR
+    )
 
 
 def _is_oversold(computed: _Computed) -> bool:

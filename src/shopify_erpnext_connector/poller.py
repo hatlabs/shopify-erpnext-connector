@@ -55,12 +55,15 @@ def poll_bins(
     warehouse: str,
     seen: SeenBins,
     now: datetime,
+    *,
+    coupled: Collection[str] = (),
 ) -> set[str]:
     """Mark the items whose Bin in `warehouse` changed; return their codes.
 
-    Without a watermark every Bin of the warehouse is read. The watermark
-    advances to the latest `modified` read, never backwards, in the same
-    transaction that marks the items.
+    A change of one `coupled` item marks every one of them: their values
+    come from one pool. Without a watermark every Bin of the warehouse is
+    read. The watermark advances to the latest `modified` read, never
+    backwards, in the same transaction that marks the items.
     """
     current = _read_watermark(connection)
     filters: list[Filter] = [("warehouse", "=", warehouse)]
@@ -75,6 +78,8 @@ def poll_bins(
     pairs = [_parse_row(row) for row in rows]
 
     changed = {code for code, modified in pairs if not seen.contains(code, modified)}
+    if not changed.isdisjoint(coupled):
+        changed |= set(coupled)
     stamps = [modified for _, modified in pairs]
     if current is not None:
         stamps.append(current)
