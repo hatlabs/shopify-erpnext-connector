@@ -3,7 +3,7 @@
 import json
 import sqlite3
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -19,7 +19,11 @@ from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
 from shopify_erpnext_connector.demand import OpenLine
 from shopify_erpnext_connector.erpnext import Document, ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import EventStatus, order_record
-from shopify_erpnext_connector.problems import ProblemKind, get_problem
+from shopify_erpnext_connector.problems import (
+    ProblemKind,
+    get_problem,
+    record_delivered,
+)
 from shopify_erpnext_connector.reconcile import ReadDeadlinePassed
 from shopify_erpnext_connector.store import open_store, transaction
 from shopify_erpnext_connector.work_orders import (
@@ -46,6 +50,7 @@ from shopify_erpnext_connector.work_orders import (
 X = "TEST-BTO-X"
 Y = "TEST-BTO-Y"
 BOM_X = "BOM-TEST-BTO-X-001"
+BOM_Y = "BOM-TEST-BTO-Y-001"
 BOMS = {X: BOM_X}
 BODY_FIELDS = (
     "production_item",
@@ -144,9 +149,10 @@ def plan(
     lines: list[OpenLine],
     work_orders: list[WorkOrder] | None = None,
     bin_quantities: dict[str, BinQuantities] | None = None,
+    boms: Mapping[str, str] = BOMS,
 ) -> Plan:
     return plan_work_orders(
-        BOMS,
+        boms,
         lines,
         work_orders or [],
         bins() if bin_quantities is None else bin_quantities,
@@ -423,15 +429,16 @@ def run(
     *,
     dry_run: bool = False,
     unanswered: dict[str, int] | None = None,
+    boms: Mapping[str, str] = BOMS,
 ) -> Attempt:
     work_orders = read(documents)
-    planned = plan(lines, work_orders, bin_quantities)
+    planned = plan(lines, work_orders, bin_quantities, boms)
     return make_work_orders(
         store,
         fake_erpnext(make_config(), documents),
         planned,
         work_orders,
-        BOMS,
+        boms,
         company=COMPANY,
         warehouse=WAREHOUSE,
         now=NOW,
@@ -929,6 +936,65 @@ def test_lines_with_fewer_unanswered_writes_go_first(
 
     made = [w["sales_order"] for w in documents.of("Work Order")]
     assert made == ["SO-0002", "SO-0003", "SO-0001"]
+
+
+@pytest.mark.parametrize("after", ["made", "no open line"])
+def test_a_problem_closes_while_another_item_gets_no_answer(
+    store: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    documents: FakeDocuments,
+    after: str,
+) -> None:
+    """SO-0001's line is refused once, then gets its Work Order or leaves
+    the plan, while ERPNext never answers for SO-0002's line of Y."""
+    orders(erpnext, [1])
+    documents.refused_keys.add("SO-0001-I1:work-order:0")
+    documents.lost_items.add(Y)
+    silent = line(2, item=Y)
+    boms = {**BOMS, Y: BOM_Y}
+    unanswered = {silent.line: UNANSWERED_ALERT_AFTER}
+    run(store, documents, [line(1), silent], unanswered=unanswered, boms=boms)
+    lines = [line(1), silent] if after == "made" else [silent]
+
+    attempt = run(store, documents, lines, unanswered=unanswered, boms=boms)
+
+    assert attempt.end is AttemptEnd.UNSETTLED
+    closed = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0001")
+    assert closed is not None and closed.resolved_at is not None
+    still = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0002")
+    assert still is not None and still.resolved_at is None
+
+
+def test_two_silent_lines_of_an_order_keep_one_problem_emailed_once(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    """The lines take turns, each attempt ending at the one it tries."""
+    orders(erpnext, [1, 1])
+    documents.lost_items.add(X)
+    lines = [line(1, position=1), line(1, position=2)]
+    unanswered = {p.line: UNANSWERED_ALERT_AFTER - 1 for p in lines}
+
+    def attempt() -> None:
+        tried = run(store, documents, lines, unanswered=unanswered)
+        for name in tried.unanswered:
+            unanswered[name] += 1
+
+    attempt()
+    attempt()
+    problem = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0001")
+    assert problem is not None
+    assert {k for k in problem.details if k.startswith("Line ")} == {
+        "Line SO-0001-I1",
+        "Line SO-0001-I2",
+    }
+    record_delivered(store, problem)
+    for _ in range(4):
+        attempt()
+
+    after = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0001")
+    assert after is not None and after.resolved_at is None
+    assert after.details == problem.details
+    assert not after.email_pending
 
 
 def test_a_pass_makes_at_most_its_cap_and_the_next_goes_on(

@@ -77,8 +77,8 @@ from shopify_erpnext_connector.numeric import is_number
 from shopify_erpnext_connector.problems import (
     Problem,
     ProblemKind,
+    get_problem,
     record_check,
-    record_found,
 )
 from shopify_erpnext_connector.reconcile import check_deadline
 from shopify_erpnext_connector.store import transaction
@@ -417,15 +417,29 @@ def make_work_orders(
     line ERPNext does not answer holds back neither other items nor, for
     long, the other lines of its own.
 
-    In a dry run nothing is written to ERPNext and the order record gets a
-    `WOULD_CREATE_RECORD_ACTION` entry, unless its last one for the line
-    names the same quantity.
+    However the attempt ends, it then checks every `work_order_failed`
+    problem. A planned line the attempt did not answer, as one after the
+    write that ended it, keeps its stored detail unless the attempt gave it
+    a new one; a Sales Order left with no line's detail has its problem
+    closed, so a silent item keeps no other line's problem open.
+
+    In a dry run nothing is written to ERPNext, no problem is checked and the
+    order record gets a `WOULD_CREATE_RECORD_ACTION` entry, unless its last
+    one for the line names the same quantity.
     """
     maker = _Maker(connection, erpnext, work_orders, boms, company, warehouse, now)
     answered: set[str] = set()
     silent: set[str] = set()
 
     def attempt(end: AttemptEnd) -> Attempt:
+        if not dry_run:
+            maker.keep_unanswered(plan.lines, answered)
+            record_check(
+                connection,
+                ProblemKind.WORK_ORDER_FAILED,
+                list(maker.problems.values()),
+                now,
+            )
         return Attempt(end, frozenset(answered), frozenset(silent))
 
     if not dry_run:
@@ -445,7 +459,6 @@ def make_work_orders(
             maker.settle(planned)
         except _Capped:
             answered.discard(name)
-            record_found(connection, list(maker.problems.values()), now)
             return attempt(AttemptEnd.CAPPED)
         except _KeyCollision as collision:
             maker.refused(
@@ -461,7 +474,6 @@ def make_work_orders(
                 " connector restarts or they are switched off and on",
             )
             _log.error("automatic Work Orders stopped: %s", error)
-            record_found(connection, list(maker.problems.values()), now)
             return attempt(AttemptEnd.HALTED)
         except ErpNextError as error:
             if isinstance(error, ErpNextKeyCancelledError) or _refused(error):
@@ -477,15 +489,7 @@ def make_work_orders(
                     " keeps trying",
                 )
             _log.warning("Work Orders end for this pass: %s", error)
-            record_found(connection, list(maker.problems.values()), now)
             return attempt(AttemptEnd.UNSETTLED)
-    if not dry_run:
-        record_check(
-            connection,
-            ProblemKind.WORK_ORDER_FAILED,
-            list(maker.problems.values()),
-            now,
-        )
     return attempt(AttemptEnd.SETTLED)
 
 
@@ -713,6 +717,28 @@ class _Maker:
             line.sales_order,
             reason,
         )
+        self._add(line, f"{line.item_code}: {reason}")
+
+    def keep_unanswered(
+        self, lines: Sequence[LinePlan], answered: Collection[str]
+    ) -> None:
+        """Add the stored detail of each of `lines` that is not in
+        `answered` and got no detail in this attempt."""
+        for planned in lines:
+            line = planned.line
+            known = self.problems.get(line.sales_order)
+            key = _line_key(line)
+            if line.line in answered or (known is not None and key in known.details):
+                continue
+            stored = get_problem(
+                self._connection, ProblemKind.WORK_ORDER_FAILED, line.sales_order
+            )
+            if stored is not None and stored.resolved_at is None:
+                detail = stored.details.get(key)
+                if detail is not None:
+                    self._add(line, detail)
+
+    def _add(self, line: OpenLine, detail: str) -> None:
         known = self.problems.get(line.sales_order)
         details = (
             dict(known.details)
@@ -722,10 +748,14 @@ class _Maker:
                 "Shopify order": str(line.shopify_order_id),
             }
         )
-        details[f"Line {line.line}"] = f"{line.item_code}: {reason}"
+        details[_line_key(line)] = detail
         self.problems[line.sales_order] = Problem(
             ProblemKind.WORK_ORDER_FAILED, line.sales_order, details
         )
+
+
+def _line_key(line: OpenLine) -> str:
+    return f"Line {line.line}"
 
 
 def _key(line: str, index: int) -> str:

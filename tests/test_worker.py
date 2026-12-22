@@ -4408,6 +4408,41 @@ def test_an_item_erpnext_never_answers_holds_back_no_other_items_work_orders(
     world.store.close()
 
 
+def test_a_refused_lines_problem_closes_while_another_item_gets_no_answer(
+    tmp_path: Path,
+) -> None:
+    """ERPNext never answers a Work Order write for item 1 and refuses item
+    2's line once, in the second attempt, the first that reaches it."""
+    world = orders_world(tmp_path, OrderMode.ON)
+    world.bind(1)
+    world.bind(2)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    with transaction(world.store):
+        set_work_orders(world.store, NOW - HOUR)
+    silent = earlier_sales_order(world, 7, 1)
+    refused = earlier_sales_order(world, 9, 2)
+    world.erpnext.documents.lost_items.add(item_code(1))
+    world.erpnext.documents.refused_keys.add(f"{refused}-I1:work-order:0")
+    kind = ProblemKind.WORK_ORDER_FAILED
+
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + HOUR)
+    problem = get_problem(world.store, kind, refused)
+    assert problem is not None and problem.resolved_at is None
+    for k in range(2, 2 * UNANSWERED_ALERT_AFTER):
+        world.worker.run_pass(NOW + k * HOUR)
+
+    made = world.erpnext.documents.submitted("Work Order")
+    assert [w["sales_order"] for w in made] == [refused]
+    problem = get_problem(world.store, kind, refused)
+    assert problem is not None and problem.resolved_at is not None
+    problem = get_problem(world.store, kind, silent)
+    assert problem is not None and problem.resolved_at is None
+    world.store.close()
+
+
 def test_a_key_erpnext_does_not_store_stops_work_orders_until_off_and_on(
     tmp_path: Path,
 ) -> None:
