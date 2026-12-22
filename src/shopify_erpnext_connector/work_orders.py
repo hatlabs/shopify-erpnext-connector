@@ -523,11 +523,12 @@ def _spare(
     work_orders: Sequence[WorkOrder], lines: Sequence[OpenLine]
 ) -> list[tuple[list[WorkOrder], Decimal]]:
     """The open Work Orders of each order with what its lines do not need
-    of their output; those of no order first."""
-    covered = _covered(lines, work_orders)
+    of their output; those of no order first. Any line of the order may
+    need any of its output: the planner counts it, through the Bin's planned
+    quantity, towards the line that has none of its own."""
     needed: defaultdict[str | None, Decimal] = defaultdict(Decimal)
     for line in lines:
-        needed[line.sales_order] += min(line.demand, covered[line.line])
+        needed[line.sales_order] += line.demand
     groups: defaultdict[str | None, list[WorkOrder]] = defaultdict(list)
     for w in work_orders:
         groups[w.sales_order].append(w)

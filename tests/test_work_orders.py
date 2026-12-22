@@ -1140,6 +1140,19 @@ def test_what_another_lines_work_order_makes_beyond_its_need_covers_it() -> None
     assert found.uncovered == {}
 
 
+def test_a_work_order_a_sibling_line_needs_does_not_cover_it() -> None:
+    # Line 1 of SO-0002 needs nothing more, but its Work Order's output is
+    # what line 2 of the same order is waiting for.
+    found = cover(
+        {X: 1},
+        [work_order(2)],
+        [line(1), line(2, demand=0), line(2, position=2)],
+    )
+
+    assert found.uncovered == {X: Decimal(1)}
+    assert found.covering == ()
+
+
 def test_a_shortfall_beyond_the_open_work_orders_is_uncovered() -> None:
     found = cover({X: 2}, [work_order(1)], [line(1, 2)])
 
