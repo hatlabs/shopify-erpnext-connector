@@ -997,6 +997,23 @@ def test_two_silent_lines_of_an_order_keep_one_problem_emailed_once(
     assert not after.email_pending
 
 
+def test_a_refusal_stays_while_an_attempt_ends_before_its_line(
+    store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
+) -> None:
+    """SO-0002, the newer order, goes first and gets no answer."""
+    orders(erpnext, [1], [1])
+    documents.refused_keys.add("SO-0001-I1:work-order:0")
+    run(store, documents, [line(1)])
+    refused = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0001")
+    documents.lost["Work Order"] = 1
+
+    attempt = run(store, documents, [line(1), line(2)])
+
+    assert attempt.unanswered == {"SO-0002-I1"}
+    problem = get_problem(store, ProblemKind.WORK_ORDER_FAILED, "SO-0001")
+    assert refused is not None and problem == refused
+
+
 def test_a_pass_makes_at_most_its_cap_and_the_next_goes_on(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:
