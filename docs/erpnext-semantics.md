@@ -4,7 +4,7 @@ Observed on 2026-11-11 and 2026-11-12 on a staging ERPNext restored from a produ
 
 ## Bin fields per transaction
 
-Item `CX-M12-CF5A-TERM` (plain stock item, FIFO) in the stock warehouse `Stores - HL`, unless noted. The Manufacture and Work Order rows use the BOM item `CXP-SP13-CF5-PW200` (FG) and its components `CX-SP13-CF5` and `CX-SP13-PM5-PW200`, one of each per unit. That Work Order had `skip_transfer=1` and every warehouse set to `Stores - HL`; with a transfer to a work-in-progress warehouse the components would move at transfer time instead.
+Item `CX-M12-CF5A-TERM` (plain stock item, FIFO) in the stock warehouse `Stores - HL`, unless noted. The Manufacture and Work Order rows use the BOM item `CXP-SP13-CF5-PW200` (FG) and its components `CX-SP13-CF5` and `CX-SP13-PM5-PW200`, one of each per unit. That Work Order had `skip_transfer=1` and every warehouse set to `Stores - HL`; with a transfer to a work-in-progress warehouse the components would move at transfer time instead. The rows from "Work Order insert" down were observed on 2026-12-21 on a HALPI2 item with a multi-level Work Order of qty 1 set up as in [Work Orders](#work-orders); "each part" means each of the three parts whose Bins were read, one per unit each. Their visible times and stamp gaps were not measured.
 
 "Visible" is the time from the start of the write call until a separate API reader, polling about every 10 ms, first saw the new Bin row. "Stamp gap" is how long before that moment Bin `modified` had been stamped. Both are upper bounds by up to one poll interval.
 
@@ -28,10 +28,21 @@ Short names in the table: actual is `actual_qty`, reserved is `reserved_qty`, re
 | Repost Item Valuation of that entry | none | yes | later entries' `qty_after_transaction` rewritten | 1.78 s | 0.25 s |
 | Backdated Material Receipt (+4), posted before a later Material Receipt | actual +4, projected +4 at submit; stock_value not yet updated | yes | +4 | 0.15 s | 0.07 s |
 | Repost Item Valuation of that entry | stock_value and valuation_rate only; quantities unchanged | yes | later entries' `qty_after_transaction` rewritten | 1.60 s | 0.21 s |
+| Work Order insert as draft, `sales_order` set | none | no | not read | — | — |
+| Work Order submit (qty 1, multi-level) | FG: planned +1, projected +1. Each part: reserved_for_production +1, projected −1 | yes, all | not read | — | — |
+| Work Order stop (Not Started) | FG: planned −1, projected −1. Each part: reserved_for_production −1, projected +1 | yes, all | not read | — | — |
+| Work Order resume (Stopped to Not Started) | FG: planned +1, projected +1. Each part: reserved_for_production +1, projected −1 | yes, all | not read | — | — |
+| Work Order close (Not Started) | FG: planned −1, projected −1. Each part: reserved_for_production −1, projected +1 | yes, all | not read | — | — |
+| Work Order cancel (Not Started) | FG: planned −1, projected −1. Each part: reserved_for_production −1, projected +1 | yes, all | not read | — | — |
+| Work Order cancel after close | none | parts yes, FG no | not read | — | — |
+| Manufacture Stock Entry (1 of a multi-level Work Order for 1) | FG: actual +1, planned −1. Each part: actual −1, reserved_for_production −1. projected unchanged | yes, all | not read | — | — |
+| that Manufacture entry cancelled | FG: actual −1, planned +1. Each part: actual +1, reserved_for_production +1 | yes, all | not read | — | — |
+| Sales Order close (1 undelivered) with its Work Order Not Started | FG: reserved −1, projected +1. Parts: none | FG yes, parts no | not read | — | — |
+| that Sales Order reopened | FG: reserved +1, projected −1. Parts: none | FG yes, parts no | not read | — | — |
 
 ¹ Run through `bench execute`, including process start-up and the Shopify fetch.
 
-`Item.modified` did not move in any of these transactions.
+`Item.modified` did not move in any of the transactions above the Work Order insert row; it was not read for that row and those below it.
 
 ### Multi-line transactions
 
@@ -51,7 +62,7 @@ The gap is roughly 17 ms per Bin plus 0.2–0.4 s of work after the last Bin is 
 
 ### What this means for the poller
 
-- Every transaction tested moved Bin `modified`, including those that write no Stock Ledger Entry: Sales Order submit, cancel and close, Delivery Note cancel and Work Order submit. A Repost Item Valuation moves it again even when no quantity changes. Not tested: Material Issue and Material Transfer, Sales Return and its cancel, Sales Invoice with `update_stock`, Sales Order "Update Items", Work Order stop, close and cancel, Stock Reservation Entries made outside a Sales Order, and an item's first transaction in a warehouse, which inserts the Bin row.
+- Every transaction tested that changes a Bin quantity moved that Bin's `modified`, including those that write no Stock Ledger Entry: Sales Order submit, cancel, close and reopen, Delivery Note cancel, and Work Order submit, stop, resume, close and cancel. A Repost Item Valuation moves it again even when no quantity changes, and so does cancelling a Closed Work Order on its parts' Bins. A draft Work Order moves nothing. Not tested: Material Issue and Material Transfer, Sales Return and its cancel, Sales Invoice with `update_stock`, Sales Order "Update Items", Stock Reservation Entries made outside a Sales Order, and an item's first transaction in a warehouse, which inserts the Bin row.
 - Bin `modified` is the wall-clock time at which the Bin row is written inside the transaction (`erpnext/stock/doctype/bin/bin.py:update_bin_columns` sets it from `now()`). It is neither the commit time nor the posting date. A backdated entry posted at 17:31:00 got Bin `modified` 17:32:22, its submit time.
 - Bin `modified` is a naive timestamp in the site's time zone (Europe/Helsinki on the observed site) with microseconds, for example `2026-11-11 17:29:42.431978`. A watermark has to come from returned `modified` values, never from the connector's own clock. When daylight saving time ends, the repeated hour gives later writes a `modified` earlier than ones already seen, so a `modified > last_seen` poll misses them until a full pass.
 - A poll filtered on `modified > last_seen` can miss a row. The single-line Sales Order cancel in the first table stamped `modified` 1.85 s before a reader saw it, so a poller that saw another Bin committed in between would advance past it. The poll window must overlap the previous one by more than the longest stamp gap. That gap grows with the size of the largest Stock Reconciliation an operator submits (3.7 s for 196 Bins), so a fixed one- or two-second overlap is too short.
@@ -139,6 +150,14 @@ Booking orders needs more. Checked on 2026-12-07 on the staging ERPNext (16.52.1
 
 Delivery Notes were checked on 2026-12-14 on the staging ERPNext (Frappe 16.65.0) with `frappe.has_permission` as the connector's user: read, create, submit, cancel and delete on Delivery Note were all granted. In the DocPerms, Stock User and Sales User both have submit, cancel and amend on Delivery Note; Accounts User has neither submit nor cancel.
 
+BOMs and Work Orders were checked on 2026-12-21 on the staging ERPNext (ERPNext 16.63.0, Frappe 16.65.0) with a test user, through `frappe.has_permission` and through the REST API as that user, first with the connector's four roles and then with Manufacturing User added:
+
+- **BOM.** Stock User has read on BOM in the DocPerms, so the connector's roles read BOMs without Manufacturing User. `GET /api/resource/BOM/<name>` returned the BOM with its `items` and `exploded_items`, and a BOM list with `` `tabBOM Explosion Item`.item_code `` and `` `tabBOM Explosion Item`.stock_qty `` in `fields` returned one row per explosion row. Listing `BOM Explosion Item` directly through `/api/resource` was refused (403 `PermissionError`, "Insufficient Permission for BOM Explosion Item"); `frappe.client.get_list` with `doctype` BOM Explosion Item and `parent` BOM returned the rows. Item `is_stock_item` is readable with the same roles.
+- **Work Order.** Stock User has read only. Manufacturing User adds create, write, submit, cancel and delete, and with it the test user inserted and submitted Work Orders, stopped, resumed, closed and cancelled them, and deleted drafts. Without it the insert was refused with 403 `PermissionError`. Manufacturing User added to the connector's roles is therefore enough to create and submit Work Orders.
+- **What Manufacturing User also grants.** Read, write, create, submit, cancel and delete on BOM, so a user with it can change BOMs. Create, submit and cancel on Stock Entry, which Stock User already has in the DocPerms; Manufacture entries were booked only with both roles.
+- **Manufacturing Settings** is unreadable with the connector's roles, with or without Manufacturing User: `/api/resource/Manufacturing Settings/Manufacturing Settings`, `frappe.client.get_single_value` and `frappe.client.get_value` all gave 403 `PermissionError`. The connector cannot read the overproduction allowance.
+- **Checking without writing.** `GET /api/method/frappe.client.has_permission` with `doctype` Work Order, `docname` the name of any existing Work Order and `perm_type` create, and again with submit, answered `{"message": {"has_permission": false}}` with the connector's roles and `true` with Manufacturing User added. `frappe.client.get_doc_permissions` with `doctype` and `docname` answers every permission type for that document in one call. Both need a document the user can read: a name that does not exist gives 404 `DoesNotExistError`. Stock User can list Work Orders, so the connector can find a name, but a site with no Work Order gives none. `frappe.core.doctype.user.user.get_current_user_roles` returns the user's own roles without that limit, and `frappe.core.doctype.user.user.get_perm_info` with a `role` returned that role's DocPerms to the test user.
+
 ## Order documents
 
 Observed on 2026-12-07 on the staging ERPNext: ERPNext 16.52.1, Frappe 16.54.0, ecommerce-integrations 1.17.0, through `bench console` as Administrator. The test orders were built as ecommerce-integrations builds them: a submitted Sales Order with two stock item rows, one Actual VAT row per item line with `dont_recompute_tax` set and its item-wise breakdown seeded, shipping as an Actual row on the freight account and the shipping VAT as another Actual row; a Sales Invoice mapped from the order without `update_stock`; and for one order a Payment Entry. Statements read from code say so.
@@ -182,6 +201,48 @@ Observed on 2026-12-18 on the staging ERPNext: ERPNext 16.63.0, Frappe 16.65.0, 
 - **Billing the new row.** `make_sales_invoice` on the amended, previously fully billed order mapped only the new row, with `so_detail` naming it, and it submitted; the order became fully billed again. The mapped invoice copied the order's Actual tax row at its full 4.80, so an invoice for added rows has to carry its own tax rows rather than take what `make_sales_invoice` maps.
 - **Zero total.** A Sales Invoice of one row at rate 0 submitted with grand total 0, and its status was Paid at once.
 
+## Work Orders
+
+Observed on 2026-12-21 on the staging ERPNext: ERPNext 16.63.0, Frappe 16.65.0, through the REST API as a test user with the connector's roles plus Manufacturing User; setup and cleanup through `bench console` as Administrator. Statements read from code say so.
+
+The item was a HALPI2 variant whose active default BOM (quantity 1, no operations) has ten lines: two sub-assemblies with BOMs of their own (a goodie bag and the enclosure), two non-stock thermal pads, and six stock parts. The enclosure's BOM has a `do_not_explode` line for the pre-built enclosure, and the goodie bag's has a non-stock quick-start guide. The BOM's `BOM Explosion Item` table has 17 rows, three of them non-stock: the guide and the two pads. Each Work Order was made as the connector would make it: `use_multi_level_bom=1`, `skip_transfer=1`, source and finished-goods warehouse the stock warehouse, `sales_order` and `sales_order_item` set unless noted, inserted and then submitted through `frappe.client.submit`. Sales Orders had no `shopify_order_id`. The overproduction allowances in Manufacturing Settings, `overproduction_percentage_for_sales_order` and `overproduction_percentage_for_work_order`, were both 0 on staging.
+
+- **Parts list.** `required_items` had 14 rows: the 17 explosion rows less the three non-stock ones, with the same items and quantities. The pre-built enclosure was one row and none of its own parts appeared. `BOM Explosion Item` itself keeps non-stock rows; `get_bom_items_as_dict` drops them by Item `is_stock_item` (read from code), so a reader of the explosion table has to filter on that field. Raising a draft's qty from 1 to 2 doubled every row. On a test BOM of quantity 2 with lines of 4 and 2, a Work Order for 3 required 6 and 3: each row is `stock_qty` / BOM quantity × Work Order qty.
+- **A BOM line's own source warehouse.** No active default BOM on the site has one, so a test BOM was made whose first line had a work-in-progress warehouse as `source_warehouse`. With the Work Order's `source_warehouse` set to the stock warehouse, every required item got the stock warehouse, that line's included, with multi-level on or off. With the Work Order's `source_warehouse` empty, the line kept its own warehouse and the other line took the item's default warehouse. `set_required_items` prefers the Work Order's warehouse over the line's (read from code), and each part's reservation is made in its required item's warehouse.
+- **Draft.** Inserting a draft changed no Bin. The Sales Order checks below run in `validate`, which runs on submit as well as on insert (read from code), so a draft that inserted can still be refused at submit: when its Sales Order has since been closed or put on hold, or cancelled ("Sales Order *name* is not valid", since the order is looked up among submitted ones), or when Work Orders for the order and item submitted since, together with this one, pass the order's quantity, since drafts do not count towards the per-order cap. Only refusals at insert were observed.
+- **Status.** Draft on insert, Not Started on submit, and Completed, straight from Not Started, once a Manufacture entry for the whole quantity was submitted. Cancelling that Manufacture entry took the Work Order back to Not Started with `produced_qty` 0. `stop_unstop` with Stopped gave Stopped, and with Resumed gave Not Started again. `close_work_order` gave Closed. A Closed Work Order cannot be stopped or resumed (417 `ValidationError`, "Closed Work Order can not be stopped or Re-opened"); a Closed one with nothing produced was cancelled. `validate_cancel` refuses to cancel a Stopped Work Order and one with a submitted Stock Entry, so a Completed Work Order, or a Closed one that produced something, is cancelled only after its Manufacture entries are (read from code).
+- **`work_order_qty` on the Sales Order line.** Submitting a Work Order that names the line set the line's `work_order_qty` to 1. It stayed 1 while the Work Order was Stopped and after it was Completed, and went from 1 to 0 when it was cancelled. After a Work Order with nothing produced was Closed it was 0. A Work Order with `sales_order` set and `sales_order_item` empty left every line's `work_order_qty` at 0.
+- **Manufacture through the API.** `erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry` with `work_order_id`, `purpose` Manufacture and `qty` returns a draft that inserts. Its additional-cost row "Operating Cost as per Work Order / BOM" had no `expense_account`, and the submit was refused with `ValidationError` "Account is required". A Manufacture entry booked through desk on the site carried the company's expenses-included-in-valuation account on that row; with it set, the entry submitted. That Company field was not in the test user's API response. A part whose valuation rate rounded to 0 added a message about "Allow Zero Valuation Rate" without blocking the submit.
+- **Sales Order close and reopen.** Closing a Sales Order whose Work Order was Not Started changed neither the Work Order's status nor its `modified`, nor any part's reservation; only the finished item's `reserved_qty` fell. A Manufacture entry against that Work Order inserted and submitted while the order was Closed and completed the Work Order; it could also be cancelled while the order was still Closed. After the order was reopened the Work Order was unchanged, and a second Manufacture entry submitted and completed it.
+- **Cancelling a Sales Order** with a submitted Work Order, Not Started or Completed, was refused with `LinkExistsError` (417) naming the Work Order. Once its Work Orders were cancelled, the Completed one after its Manufacture entry was cancelled, the Sales Order could be cancelled.
+
+### Refusals
+
+Each was refused at insert, with HTTP 417 unless noted. Messages are shown without their HTML.
+
+| Work Order | `exc_type` | Message |
+|---|---|---|
+| against a Closed Sales Order | `InvalidStatusError` | Sales Order *name* status is Closed. |
+| against an On Hold Sales Order | `InvalidStatusError` | Sales Order *name* status is On Hold. |
+| for an item that is not on the Sales Order, with `sales_order_item` empty or naming another item's line | `ValidationError` | Sales Order *name* is not valid |
+| taking the order's Work Order total for the item past its quantity | `OverProductionError` | Cannot produce more Item *item* than Sales Order quantity *qty* *UOM* |
+| inserted by a user without Manufacturing User (HTTP 403) | `PermissionError` | User *user* does not have doctype access via role permission for document Work Order |
+
+### The per-order cap
+
+`validate_work_order_against_so` sums the submitted Work Orders that have the Sales Order and the item, whether or not they name a line, leaving out a Production Plan's sub-assembly Work Orders (`production_plan_sub_assembly_item` set), and refuses one that would take the sum past the order's quantity of the item plus the allowance. A Closed Work Order counts at what it produced. Any other counts at its qty less its process loss, but at least at what it produced; the loss is the larger of its recorded `process_loss_qty` (unless `complete_work_order_based_on` is Manufactured Qty) and its Production Plan Item's loss percentage of qty, so a Work Order with no loss and no Production Plan counts at its qty (read from code: `qty_against_sales_order`). Observed with the allowance at 0:
+
+| Order qty | Work Orders already submitted for it | New Work Order | Result |
+|---|---|---|---|
+| 1 | 1, Not Started, naming the line | 1, naming the line or not | refused |
+| 1 | 1, Stopped | 1, naming the line | refused |
+| 1 | 1, Completed | 1, naming the line | refused |
+| 1 | 1, Closed with nothing produced | 1, naming the line | accepted and submitted |
+| 1 | 1, cancelled | 1, naming the line | accepted and submitted |
+| 2 | 1, Not Started, `sales_order_item` empty | 2, naming the line | refused |
+| 2 | 1, Not Started, `sales_order_item` empty | 1, naming the line | accepted and submitted |
+| 2 | that one and 1 naming the line | 1, naming the line or not | refused |
+
 ## Not observed
 
 - Commit delay of large reposts on production, the stamp gap when the hourly job runs queued reposts, and stamp gaps under production load.
@@ -194,3 +255,7 @@ Observed on 2026-12-18 on the staging ERPNext: ERPNext 16.63.0, Frappe 16.65.0, 
 - A return's `discount_amount` beside Actual tax rows: how ERPNext spreads it over the rows' net amounts and whether it touches the tax rows. The connector's credit note with a discount sets `apply_discount_on` Net Total and checks only its grand total.
 - A Pay Payment Entry allocated to only part of a return's outstanding, and two Pay Payment Entries allocated to one return.
 - A credit note whose rows link to one original row split at two rates a cent apart, as the connector books a line whose net does not divide by its quantity: the connector returns each unit at no more than the rate of the row it links to.
+- A Work Order for more than 1 manufactured in part (In Process under `skip_transfer`), and closing one that has produced part of its quantity: its Bin effects and what it counts towards the per-order cap.
+- A Work Order with operations, and a Product Bundle line on the Sales Order.
+- Visible times and stamp gaps of Work Order stop, resume, close and cancel.
+- A Manufacture entry booked by a user with Stock User and without Manufacturing User.
