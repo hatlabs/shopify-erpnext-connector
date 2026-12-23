@@ -40,7 +40,7 @@ Delivery is in shippable phases, basic sync before new capabilities: the sync th
 | A, inventory sync (built) | SKU binding, finished stock not reserved for other orders, oversell flags; base: staging, email, CLI, deployment | R11; R12 limited to finished stock not reserved for other orders; R13 on each poll pass, not on an event trigger; R14 per variant (one email per oversold variant, not per order); R19; R20 per variant; R21, R23; R26 inventory commands; R32 operator and metrics tokens, and the audit of CLI changes; R33, R35; R39 (quantities); R40 identifiers, decisions and store backup; the first R22 step |
 | B, orders: steps B1 and B2 built | B1: Sales Orders, invoices, payments, customers, VAT ID and Delivery Notes, with edits, refunds and cancellations recorded for manual handling, without email; the Sales Order closed once they leave nothing to fulfil. B2 ([issue 38](https://github.com/hatlabs/shopify-erpnext-connector/issues/38), [issue 42](https://github.com/hatlabs/shopify-erpnext-connector/issues/42)): with the refund booking switch on, refunds, cancellations and edits applied automatically, except those R2 leaves manual | R1–R4, R17; R20 per order; R24 (without the Work Order part), R25; R26 order record and re-run; R32 CLI changes in the per-order record; R36–R38; R39 (orders); R40 raw payloads and their 90-day purge; the second R22 step |
 | C, items | ERPNext-owned product fields written to Shopify | R8, R9 |
-| D, buildable stock and Work Orders | Availability from components across all BOM levels, automatic Work Orders | the rest of R12, R16, the Work Order part of R24 |
+| D, buildable stock and Work Orders (built) | For Items marked build-to-order: availability from the parts of all levels of the default BOM, shared between Items, and automatic Work Orders behind their own switch | the rest of R12, R16, the Work Order part of R24 |
 | E, customer documents | Documents page; Order Printer Pro retired | R5–R7; R26 link revocation; R28–R31, R34; R32 Shopify webhook signatures (an order webhook that only wakes the order poll) |
 | Later | | R10 and its R26 sync trigger; R13 event trigger; R14 email per order; R15, R18 |
 
@@ -72,7 +72,7 @@ Built means the code does what the requirement says; partly built says what is m
 | R21 | Built in the connector: each environment pins its environment name, Shopify shop, location and ERPNext URL, and reads its own credentials. Disabling a restored staging ERPNext's integrations is a procedure outside the connector. |
 | R22 | Built. Order events for pre-cutover orders that change the order are recorded as manual, without email; their captures, and events from before the cutover, are skipped. |
 | R23 | Built. |
-| R24 | Partly built: once Shopify has nothing left to fulfil on a connector-owned order after a cancellation, edit or refund, the connector closes its Sales Order, and a fulfillment booked or cancelled after the close reopens it for the Delivery Note and closes it again once nothing is left to fulfil. With refund booking on, a cancellation makes no document and its refund is booked as a credit note and refund payment (R2); otherwise the cancellation is recorded as manual, without email. Closing leaves the order's Work Orders in place, and the order's record lists those still open. |
+| R24 | Built: once Shopify has nothing left to fulfil on a connector-owned order after a cancellation, edit or refund, the connector closes its Sales Order, and a fulfillment booked or cancelled after the close reopens it for the Delivery Note and closes it again once nothing is left to fulfil. With refund booking on, a cancellation makes no document and its refund is booked as a credit note and refund payment (R2); otherwise the cancellation is recorded as manual, without email. Closing leaves the order's Work Orders in place, and the order's record lists those still open. |
 | R25 | Partly built: the VAT ID goes onto a new Customer (or one with none), the Sales Order and the Sales Invoice, and a zero-VAT EU order without a valid one is flagged. Validation is a format check, since Shopify checks VIES at checkout. The reverse-charge text on the invoice belongs to the print format (phase E). |
 | R26 | Partly built: commands to list unbound and ambiguous variants, show the per-order record, and re-run an order or a problem, among others. Skip and accept cover credit notes and refund payments: skipping an event of a refund before its credit note skips the whole refund, after it only that refund payment, and leaves the order's later edits, refunds and cancellations manual, and accepting keeps a credit note apart from the order's invoices and takes a payment allocated to any of them. Triggering the product sync (R10) and revoking a documents link (phase E) are not built. |
 | R28–R31 | Not built (phase E). |
@@ -146,22 +146,22 @@ Built means the code does what the requirement says; partly built says what is m
 - R21. A staging ERPNext and a Shopify development store form a test environment in which the connector runs end to end before it touches production. Staging can never write to the production store or production ERPNext: data restored from production has its Shopify integration, scheduled syncs and outbound webhooks disabled before staging starts, and staging and production use disjoint credentials.
 - R22. Cutover happens in two steps, and at no time do the old and new connector both push quantities, create Sales Orders or create Shopify products.
   - Inventory cutover: ecommerce-integrations' inventory push is turned off as the connector begins pushing sellable quantities (turning dry-run off makes the next pass a full push). Before that, the operator reviews a dry-run report comparing computed sellable quantities with current Shopify quantities, after a stock check of finished goods and BOM components.
-  - Order cutover: its order, invoice, delivery note and item upload sync are turned off as the connector takes over orders, from a cutover time the operator sets. Orders placed before this point are finished by hand; order events the connector receives for them are not acted on, and those that change the order are recorded as needing manual handling, without email. Automatic Work Orders (R16) apply to every open Sales Order from phase D on, whichever connector created it.
+  - Order cutover: its order, invoice, delivery note and item upload sync are turned off as the connector takes over orders, from a cutover time the operator sets. Orders placed before this point are finished by hand; order events the connector receives for them are not acted on, and those that change the order are recorded as needing manual handling, without email. Automatic Work Orders (R16) apply to every open Sales Order of a Shopify order from phase D on, whichever system created it.
 - R23. The connector never relies on `allow_negative_stock` or on disabling `enable_stock_reservation`.
 
 ## Success criteria
 
 - No order placed after the order cutover needs a hand-applied edit, refund or Delivery Note fix.
 - Every variant of an active or unlisted Shopify product with inventory tracking is bound to exactly one ERPNext Item, and unbound ones produce an email within a day of appearing.
-- A variant with an active default BOM shows as sellable exactly when unreserved finished stock or buildable component stock exists, and goes unsellable within seconds of the last unit or component being committed (for variants whose Shopify inventory policy stops selling at zero).
-- Work Orders for orders of BOM items appear without manual action.
+- A variant whose Item is marked build-to-order shows as sellable exactly when unreserved finished stock or buildable part stock exists, and goes unsellable within seconds of the last unit or part being committed (for variants whose Shopify inventory policy stops selling at zero).
+- Work Orders for orders of build-to-order items appear without manual action.
 - Order Printer Pro is uninstalled; customers get their invoices from ERPNext through the order-confirmation link.
 - Each problem email can be acted on without opening logs.
 
 ## Scope boundaries
 
 - Fulfillment itself (picking, packing, carriers, labels, printing) belongs to a separate fulfillment application. This connector only provides R17 and R18.
-- Orders placed before the order cutover are not migrated, and the connector does not act on their order events (R22). Automatic Work Orders (R16) are the exception: from phase D on they apply to every open Sales Order.
+- Orders placed before the order cutover are not migrated, and the connector does not act on their order events (R22). Automatic Work Orders (R16) are the exception: from phase D on they apply to every open Sales Order of a Shopify order.
 - Build-to-stock Work Orders stay manual; R16 covers order shortfalls only.
 - Returns of fulfilled goods (return Delivery Notes, restocking). Refunds on fulfilled orders still produce credit notes under R2.
 - VAT reporting (OSS returns, EC sales lists) is outside the connector.
@@ -177,7 +177,7 @@ Built means the code does what the requirement says; partly built says what is m
 - ERPNext is the source of all business documents, including customer invoices for Shopify orders.
 - Availability is pushed after each event, not computed in Shopify; the remaining race is handled by flagging rare oversells.
 - Work Orders are submitted automatically (phase D), so component reservation for production is visible to the availability computation.
-- BOM availability explodes all levels; any item with an active default BOM qualifies.
+- Buildable stock and automatic Work Orders apply only to Items an operator marks build-to-order, through all levels of their active default BOM; an Item with a BOM that is built to stock is not marked.
 - Products can originate on either side; binding is by SKU = item code.
 - Email is the primary channel for problems.
 - Inventory sync and order booking cut over separately: ecommerce-integrations' inventory push can be switched off on its own while its order sync keeps running.
