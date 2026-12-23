@@ -364,6 +364,20 @@ def test_an_order_whose_work_order_is_short_of_parts_is_an_oversell() -> None:
     assert result[PART].shortfall == 0
 
 
+def test_items_whose_work_orders_share_a_short_part_each_have_an_oversell() -> None:
+    bins = {
+        X: bin_of(reserved=1, planned=1),
+        Y: bin_of(reserved=1, planned=1),
+        PART: bin_of(actual=1, reserved_for_production=2),
+    }
+
+    result = build({X: one_each(PART), Y: one_each(PART)}, bins, demand={X: 1, Y: 1})
+
+    assert result[X].shortfall == 1
+    assert result[Y].shortfall == 1
+    assert result[PART].shortfall == 0
+
+
 def test_demand_beyond_what_the_parts_allow_is_an_oversell() -> None:
     bins = {X: bin_of(), PART: bin_of(actual=1)}
 
