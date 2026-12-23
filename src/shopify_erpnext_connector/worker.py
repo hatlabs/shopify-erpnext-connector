@@ -86,6 +86,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from http import HTTPStatus
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -113,7 +114,7 @@ from shopify_erpnext_connector.bindings import (
     load_bindings,
     refresh_bindings,
 )
-from shopify_erpnext_connector.booking import book_orders
+from shopify_erpnext_connector.booking import ShortfallContext, book_orders
 from shopify_erpnext_connector.closing import close_finished_orders
 from shopify_erpnext_connector.config import Config
 from shopify_erpnext_connector.decisions import (
@@ -175,6 +176,7 @@ from shopify_erpnext_connector.work_orders import (
     AttemptEnd,
     make_work_orders,
     plan_from_erpnext,
+    shortfall_context,
 )
 
 FULL_PASS_INTERVAL = timedelta(hours=1)
@@ -681,6 +683,14 @@ class Worker:
             except ZoneInfoNotFoundError as error:
                 _log.warning("order booking waits: unknown ERPNext time zone %s", error)
                 return
+        cover: ShortfallContext | None = None
+        if settings.mode is OrderMode.ON and settings.work_orders_since is not None:
+            cover = partial(
+                shortfall_context,
+                self._connection,
+                self._erpnext,
+                self._config.warehouse,
+            )
         result = book_orders(
             self._connection,
             self._erpnext,
@@ -690,6 +700,7 @@ class Worker:
             self._time_zone,
             lambda order_id: self._order_due(order_id, now),
             self._order_unanswered,
+            cover,
         )
         for order_id in result.failed:
             self._order_backoff[order_id] = self._next_backoff(

@@ -44,6 +44,7 @@ from shopify_erpnext_connector.booking import (
     Parties,
     Placement,
     RefundUnbookable,
+    ShortfallContext,
     TaxRow,
     Totals,
     address_body,
@@ -64,6 +65,9 @@ from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
     Document,
     ErpNextClient,
+    ErpNextError,
+    ErpNextHTTPError,
+    ErpNextTransportError,
 )
 from shopify_erpnext_connector.intake import (
     EventStatus,
@@ -86,6 +90,8 @@ from shopify_erpnext_connector.order_report import (
     order_report,
 )
 from shopify_erpnext_connector.problems import (
+    COVERED_BY_CONTEXT,
+    UNCOVERED_CONTEXT,
     Problem,
     ProblemKind,
     StoredProblem,
@@ -550,6 +556,7 @@ class World:
         now: datetime = SETTLED,
         due: Collection[str] | None = None,
         unanswered: int = 0,
+        shortfall_cover: ShortfallContext | None = None,
     ) -> BookingPass:
         poll_orders(
             self.store,
@@ -568,6 +575,7 @@ class World:
             HELSINKI,
             lambda order_id: due is None or order_id in due,
             lambda _order_id: unanswered,
+            shortfall_cover,
         )
 
     def statuses(self, order_id: str = ORDER_ID) -> dict[str, EventStatus]:
@@ -1766,6 +1774,89 @@ def test_a_shortfall_keeps_the_draft_until_stock_is_booked(world: World) -> None
     assert note["name"] == draft["name"]
     assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
     assert world.actions()[-1] == "delivered"
+
+
+def test_a_shortfall_shows_the_cover_found_at_each_retry(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+    asked: list[tuple[str, dict[str, Decimal]]] = []
+    answers = [{COVERED_BY_CONTEXT: "WO-0001"}, {UNCOVERED_CONTEXT: f"{item(1)}: 1"}]
+
+    def cover(sales_order: str, delivered: Mapping[str, Decimal]) -> dict[str, str]:
+        asked.append((sales_order, dict(delivered)))
+        return answers[len(asked) - 1]
+
+    world.run(shortfall_cover=cover)
+    (covered,) = world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL)
+    world.run(AFTER, shortfall_cover=cover)
+    (uncovered,) = world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL)
+
+    sales_order, _ = world.booked()
+    assert asked == [(sales_order, {item(1): Decimal(2)})] * 2
+    assert covered.details[COVERED_BY_CONTEXT] == "WO-0001"
+    assert UNCOVERED_CONTEXT not in covered.details
+    assert_emailed(uncovered, {UNCOVERED_CONTEXT: f"{item(1)}: 1"})
+    assert COVERED_BY_CONTEXT not in uncovered.details
+    assert uncovered.fingerprint == covered.fingerprint
+
+
+@pytest.mark.parametrize(
+    "outage",
+    [
+        ErpNextTransportError("connection refused"),
+        ErpNextHTTPError("bad gateway", 502, None),
+    ],
+)
+def test_an_outage_checking_a_shortfalls_cover_ends_the_pass(
+    world: World, outage: ErpNextError
+) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+
+    def cover(_sales_order: str, _delivered: Mapping[str, Decimal]) -> dict[str, str]:
+        raise outage
+
+    result = world.run(shortfall_cover=cover)
+
+    assert result.unsettled == (ORDER_ID,)
+    assert result.ended
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    assert world.open_of(ProblemKind.ORDER_DELIVERY_FAILED) == []
+    assert sorted(world.statuses().values()) == sorted(
+        [EventStatus.APPLIED, EventStatus.PENDING]
+    )
+
+
+def test_a_cover_check_unanswered_too_often_is_reported(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+
+    def cover(_sales_order: str, _delivered: Mapping[str, Decimal]) -> dict[str, str]:
+        raise ErpNextTransportError("connection refused")
+
+    world.run(unanswered=UNANSWERED_ALERT_AFTER - 1, shortfall_cover=cover)
+
+    (problem,) = world.open_of(ProblemKind.ORDER_DELIVERY_FAILED)
+    (note,) = world.erpnext.of("Delivery Note")
+    assert problem.details["Reason"].startswith(
+        "ERPNext gave no answer for the Work Order cover of the stock"
+        f" the Delivery Note {note['name']} lacks"
+    )
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+
+
+def test_without_a_cover_a_shortfall_shows_none(world: World) -> None:
+    world.bind(1)
+    world.place(1001, DOMESTIC, fulfillments=[shipped(1, [(1, 2)])])
+    world.erpnext.shortages.add(item(1))
+
+    world.run()
+
+    (problem,) = world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL)
+    assert {COVERED_BY_CONTEXT, UNCOVERED_CONTEXT}.isdisjoint(problem.details)
 
 
 def test_a_payment_halt_stops_the_fulfillments_of_the_same_pass(
