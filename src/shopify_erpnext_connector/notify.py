@@ -24,6 +24,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
 from shopify_erpnext_connector.config import Config, Environment
 from shopify_erpnext_connector.erpnext import (
     ErpNextClient,
@@ -225,7 +226,8 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "Item's Shopify quantity counts its finished stock only, as for an "
             "Item not marked Build to order; when another Item marked Build to "
             "order with a usable parts list uses it as a part, it sells what is "
-            "left of its pool, as a part does."
+            "left of its pool, as a part does. With automatic Work Orders on, it "
+            "gets none, and work-orders preview leaves its lines out."
         ),
         how_it_resolves=(
             "The problem closes once the Item has a submitted, active default "
@@ -460,6 +462,50 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "submit permission on Sales Orders. Closing changes no invoice or "
             "payment of the order. While the Sales Order stays open, its "
             "undelivered lines reserve stock."
+        ),
+    ),
+    ProblemKind.WORK_ORDER_FAILED: KindText(
+        title="Work Order not made for a Sales Order line",
+        subject_label="Sales Order",
+        what_is_wrong=(
+            "Automatic Work Orders are on, and a line of this Sales Order, of an "
+            "Item marked Build to order, needs a Work Order that finished stock "
+            "and open Work Orders do not cover. ERPNext refused the Work Order "
+            "the connector made for it; each line detail gives the Item and "
+            "ERPNext's error type. A detail can instead say that ERPNext gave no "
+            f"answer for the line's Work Order {UNANSWERED_ALERT_AFTER} attempts "
+            "in a row, or that ERPNext stored the Work Order without its "
+            "connector_key, or that two live Work Orders share the key, naming "
+            "them: the connector then stops making Work Orders, since a retry "
+            "could make one that nothing finds again. Until a Work Order covers "
+            "the line, ERPNext does not reserve its parts, while the Item's "
+            "Shopify quantity already counts the order."
+        ),
+        how_it_resolves=(
+            "The connector tries the line again whenever the Bin of the Item, or "
+            "of a part of an Item marked build-to-order, changes in the "
+            "connector's warehouse, and on every full pass, hourly or when "
+            "rerun asks for one. A line ERPNext gives no answer for is tried "
+            "after the lines of other Items, which still get their Work "
+            "Orders, and takes turns with the other such lines of its Item. "
+            "The problem closes once the line gets its Work Order, or once it "
+            "needs none: when finished stock or an "
+            "open Work Order covers it, or when the Sales Order is delivered, "
+            "closed or put on hold. ERPNext refuses a Work Order against a Closed "
+            "or On Hold Sales Order, for an Item not on the order, or past the "
+            "order's quantity counting its submitted Work Orders for the Item; "
+            "the connector plans within that quantity, so such a refusal mostly "
+            "means the order changed meanwhile. A submitted Work Order naming "
+            "the Sales Order covers its lines whoever made it. The connector "
+            "never cancels a Work Order. work-orders preview lists what the "
+            "connector would make for each open line and why it makes none for "
+            "the others. After a detail saying the connector stopped, it makes "
+            "no Work Orders until it restarts or work-orders off and work-orders "
+            "on switch them off and on; first fix the Work Order connector_key "
+            "field and delete the draft the detail names, or all but one of the "
+            "Work Orders it names. work-orders off closes every open problem of "
+            "this kind. While order mode is not on, or under dry-run on, they "
+            "stay open and are not checked again."
         ),
     ),
     ProblemKind.ORDER_VAT_ID: KindText(

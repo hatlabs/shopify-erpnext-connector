@@ -31,6 +31,7 @@ Reads are `GET` with their parameters in the query string. Mutations are `POST` 
 | `/report` | GET | | `report` |
 | `/order` | GET | `order`: order ID or name | `order` |
 | `/order-report` | GET | | `order-report` |
+| `/work-orders/preview` | GET | | `work-orders preview` |
 | `/metrics` | GET | | |
 | `/dry-run` | POST | `{"on": true \| false}` | `dry-run` |
 | `/bindings/accept-sku-change` | POST | `{"variant": <GID>, "sku": <SKU>}` | `bindings accept-sku-change` |
@@ -41,7 +42,7 @@ Reads are `GET` with their parameters in the query string. Mutations are `POST` 
 | `/order/accept` | POST | `{"order": ...}` | `order-accept` |
 | `/order-mode` | POST | `{"mode": "off" \| "dry-run" \| "on"}`, optionally `"cutover"`: ISO 8601 with a UTC offset | `order-mode` |
 | `/refund-booking` | POST | `{"on": true \| false}` | `refund-booking` |
-| `/work-orders` | POST | `{"on": true \| false}` | `work-orders` |
+| `/work-orders` | POST | `{"on": true \| false}` | `work-orders on`, `work-orders off` |
 
 [Operations](operations.md#operator-cli) describes what each does.
 
@@ -59,7 +60,8 @@ A pass holds the worker's writer lock from start to end. Every mutation but `/dr
 - `/bindings/accept-sku-change` and `/order/skip` ask for a pass and answer without waiting for it.
 - `/order/accept` reads the order's documents from ERPNext under the lock but before its transaction opens, so SQLite's write lock is never held while ERPNext answers. It starts no read after 60 seconds and then answers 503 without accepting anything; a read already started runs to its own timeouts.
 - `/refund-booking` with `on` reads the refund items from ERPNext under the lock and before its transaction opens, in one read. When that read ends after 60 seconds it answers 503 and leaves refund booking off. With refund booking already on it reads nothing and answers 200 with `changed: false`, whatever the order mode.
-- `/work-orders` with `on` asks ERPNext under the lock and before its transaction opens whether the connector's user may create and submit Work Orders. It starts no read after 60 seconds and then answers 503 and leaves Work Orders off. With Work Orders already on it reads nothing and answers 200 with `changed: false`, whatever the order mode.
+- `/work-orders` with `on` asks ERPNext under the lock and before its transaction opens whether the connector's user may create and submit Work Orders. It starts no read after 60 seconds and then answers 503 and leaves Work Orders off. With Work Orders already on it reads nothing and answers 200 with `changed: false`, whatever the order mode. With `off` it closes the open `work_order_failed` problems in the transaction that switches Work Orders off.
+- `/work-orders/preview` does not take the lock, so a running pass does not hold it up: it reads the open Sales Order lines, Work Orders and Bins of the build-to-order Items from ERPNext as a pass would, and while a pass makes Work Orders it can show the state from before them. It writes nothing. It starts no read after 60 seconds and then answers 503. Before reading it answers 409 without an `[orders]` section and 503 while no full pass has succeeded since start, since the BOMs it plans with come from one. Besides the lines and the shortfall no line takes, its answer gives `work_orders_since`, `order_mode` and `dry_run`, which decide whether passes make the Work Orders it lists.
 
 ### Statuses
 
@@ -78,8 +80,9 @@ The connector checks a request in this order and answers with the first status t
 | 400 | a request lacks a parameter or field it needs or holds a wrong value |
 | 404 | the problem, variant, order or event named does not exist |
 | 409 | the request conflicts with the connector's state, such as an order the connector does not own, an event that has not failed, or a SKU that changed since `bindings` showed it |
-| 502 | `/order/accept`, `/refund-booking` or `/work-orders` could not read ERPNext |
-| 503 | `/order/accept`, `/refund-booking` or `/work-orders` passed its read deadline |
+| 503 | `/work-orders/preview` before a full pass has succeeded since start |
+| 502 | `/order/accept`, `/refund-booking`, `/work-orders` or `/work-orders/preview` could not read ERPNext |
+| 503 | `/order/accept`, `/refund-booking`, `/work-orders` or `/work-orders/preview` passed its read deadline |
 | 500 | anything unexpected; the connector's log has the details, the answer does not |
 | 200 | otherwise |
 
@@ -87,7 +90,7 @@ The connector checks a request in this order and answers with the first status t
 
 - A request body over 64 KiB is refused.
 - A client that sends nothing for 30 seconds is disconnected. That bounds each receive, not the whole request, so the example Caddyfile also bounds how long a client may take to send its headers and body.
-- The CLI waits 30 seconds for a read, 120 seconds for a mutation, 240 seconds for `push`, `rerun` and `order-rerun`, and about six and a half minutes for `order-accept`, `refund-booking` and `work-orders`.
+- The CLI waits 30 seconds for a read, 120 seconds for a mutation, 240 seconds for `push`, `rerun` and `order-rerun`, and about six and a half minutes for `order-accept`, `refund-booking` and every `work-orders` command.
 
 ## Start-up
 

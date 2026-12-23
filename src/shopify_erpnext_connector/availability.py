@@ -423,8 +423,16 @@ def fetch_build_to_order_items(client: ErpNextClient) -> set[str]:
     return {str(code) for code in codes}
 
 
-def fetch_parts_list(client: ErpNextClient, item_code: str) -> tuple[Part, ...]:
-    """The stock parts one unit of the item takes, by item code.
+@dataclass(frozen=True)
+class PartsList:
+    """A build-to-order item's default BOM and the stock parts one unit takes."""
+
+    bom: str
+    parts: tuple[Part, ...]
+
+
+def fetch_parts_list(client: ErpNextClient, item_code: str) -> PartsList:
+    """The item's default BOM and the stock parts one unit of it takes.
 
     They are the stock rows of its active default BOM's explosion table,
     which a multi-level Work Order reserves: a sub-assembly marked
@@ -447,7 +455,7 @@ def fetch_parts_list(client: ErpNextClient, item_code: str) -> tuple[Part, ...]:
         raise PartsListUnusable(_unreadable("BOM")) from None
     if not rows:
         raise PartsListUnusable(NO_DEFAULT_BOM)
-    bom_quantity, totals = _parse_explosion(rows)
+    bom, bom_quantity, totals = _parse_explosion(rows)
     # A row of no quantity limits nothing.
     used = sorted(code for code, total in totals.items() if total > 0)
     stock = _stock_items(client, used) if used else {}
@@ -458,14 +466,19 @@ def fetch_parts_list(client: ErpNextClient, item_code: str) -> tuple[Part, ...]:
     )
     if not parts:
         raise PartsListUnusable(NO_STOCK_PARTS)
-    return parts
+    return PartsList(bom, parts)
 
 
 def _parse_explosion(
     rows: Sequence[Mapping[str, object]],
-) -> tuple[Fraction, dict[str, Decimal]]:
-    """The BOM's quantity and each explosion row item's total stock quantity."""
-    if len({row.get("name") for row in rows}) != 1:
+) -> tuple[str, Fraction, dict[str, Decimal]]:
+    """The BOM's name and quantity and each explosion row item's total stock
+    quantity."""
+    names = {row.get("name") for row in rows}
+    if len(names) != 1:
+        raise _unexpected_bom()
+    (name,) = names
+    if not isinstance(name, str):
         raise _unexpected_bom()
     bom_quantity = rows[0].get("quantity")
     if not is_number(bom_quantity) or bom_quantity <= 0:
@@ -479,7 +492,7 @@ def _parse_explosion(
         if not isinstance(code, str) or not is_number(stock_qty):
             raise _unexpected_bom()
         totals[code] = totals.get(code, Decimal(0)) + quantity(stock_qty)
-    return Fraction(quantity(bom_quantity)), totals
+    return name, Fraction(quantity(bom_quantity)), totals
 
 
 def _stock_items(client: ErpNextClient, codes: Sequence[str]) -> dict[str, bool]:

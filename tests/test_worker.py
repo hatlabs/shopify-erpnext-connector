@@ -9,10 +9,11 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import unquote
 
 import httpx
 import pytest
-from erpnext_documents import FakeDocuments
+from erpnext_documents import FakeDocuments, fake_erpnext
 from helpers import (
     ERPNEXT_URL,
     LOCATION_ID,
@@ -34,6 +35,7 @@ from order_fixtures import (
 from order_fixtures import transaction as order_transaction
 from order_ledger import add_order
 
+from shopify_erpnext_connector import work_orders as work_orders_module
 from shopify_erpnext_connector import worker as worker_module
 from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
 from shopify_erpnext_connector.backup import KEEP_BACKUPS, backup_directory
@@ -80,8 +82,13 @@ from shopify_erpnext_connector.store import (
     set_dry_run,
     set_order_mode,
     set_refund_booking,
+    set_work_orders,
     transaction,
     utc_timestamp,
+)
+from shopify_erpnext_connector.work_orders import (
+    CREATED_RECORD_ACTION,
+    WOULD_CREATE_RECORD_ACTION,
 )
 from shopify_erpnext_connector.worker import (
     BACKUP_INTERVAL,
@@ -302,6 +309,10 @@ class FakeShopify:
 class FakeErpNext:
     """Items, Bins of one warehouse, Sales Orders, BOMs and problem emails.
 
+    Booking's documents, Work Orders included, are `documents`'. A Bin adds
+    what the Sales Orders and Work Orders submitted there reserve and plan,
+    and submitting one moves the Bins of its items, as in ERPNext.
+
     `failing` names the reads that answer 500: "Bin poll", "Bin", "Item",
     "Sales Order", "Booking" for order booking's document reads, "BOM" or
     "Time zone". A BOM read of an item in `unreadable_boms` answers 403, of
@@ -357,6 +368,9 @@ class FakeErpNext:
             if item["item_code"] == code:
                 item["build_to_order"] = 1
         self.boms[code] = (quantity, list(parts.items()))
+        self.documents.boms[bom_name(code)] = {
+            part: qty / quantity for part, qty in parts.items()
+        }
 
     def set_bin(
         self,
@@ -384,9 +398,14 @@ class FakeErpNext:
     ) -> None:
         """A line of order `order`'s Sales Order; without `shopify` it was
         made by hand, with no Shopify order."""
+        name = f"SAL-ORD-TEST-{order:05}"
+        idx = 1 + sum(line["name"] == name for line in self.sales_order_lines)
         self.sales_order_lines.append(
             {
-                "name": f"SAL-ORD-TEST-{order:05}",
+                "name": name,
+                "creation": f"2026-11-12 08:00:00.{order:06}",
+                "sales_order_item": f"{name}-I{idx}",
+                "sales_order_item_idx": idx,
                 "shopify_order_id": order_id(order) if shopify else None,
                 "item_code": code,
                 "stock_qty": qty,
@@ -414,7 +433,9 @@ class FakeErpNext:
                 return httpx.Response(500, json={})
             response = self.documents(request)
             if path.endswith(UPDATE_STATUS) and response.is_success:
-                self._touch_bins(json.loads(request.content)["name"])
+                self._touch_bins(self._order_items(json.loads(request.content)["name"]))
+            if request.method == "PUT" and response.is_success:
+                self._touch_submitted(request)
             return response
         if path.startswith("/api/resource/Communication/"):
             name = path.rsplit("/", 1)[1]
@@ -428,6 +449,7 @@ class FakeErpNext:
                 return self._answer("Bin poll", self._bin_changes(filters))
             codes = _filter_values(filters, "item_code")
             booked = self._booked_reservations()
+            producing = self.documents.work_order_bins()
             return self._answer(
                 "Bin",
                 [
@@ -435,6 +457,7 @@ class FakeErpNext:
                         "item_code": c,
                         **{k: v for k, v in b.items() if k != "modified"},
                         "reserved_qty": float(b["reserved_qty"]) + booked.get(c, 0),
+                        **{k: float(b[k]) + v for k, v in producing.get(c, {}).items()},
                     }
                     for c, b in self.bins.items()
                     if c in codes
@@ -483,9 +506,9 @@ class FakeErpNext:
         if code not in self.boms:
             return self._answer("BOM", [])
         quantity, rows = self.boms[code]
+        name = bom_name(code)
         if code in self.broken_boms:
-            return self._answer("BOM", [{"name": f"BOM-{code}-001"}])
-        name = f"BOM-{code}-001"
+            return self._answer("BOM", [{"name": name}])
         explosion = rows or [(None, None)]
         return self._answer(
             "BOM",
@@ -511,15 +534,36 @@ class FakeErpNext:
             )
         return True
 
-    def _touch_bins(self, sales_order: str) -> None:
-        """Move the modified time of the Bins of the Sales Order's Items, as
-        closing or reopening it in ERPNext does."""
+    def _order_items(self, sales_order: str) -> list[str]:
         rows = self.documents.doc("Sales Order", sales_order)["items"]
         assert isinstance(rows, list)
-        for row in rows:
+        return [str(row["item_code"]) for row in rows]
+
+    def _touch_submitted(self, request: httpx.Request) -> None:
+        """Move the Bins a Sales Order's or Work Order's submit changes."""
+        if json.loads(request.content).get("docstatus") != 1:
+            return
+        doctype, _, name = unquote(
+            request.url.path.removeprefix("/api/resource/")
+        ).partition("/")
+        if doctype == "Sales Order":
+            self._touch_bins(self._order_items(name))
+        elif doctype == "Work Order":
+            work_order = self.documents.doc(doctype, name)
+            required = work_order["required_items"]
+            assert isinstance(required, list)
+            codes = [str(work_order["production_item"])]
+            self._touch_bins(codes + [str(r["item_code"]) for r in required])
+
+    def _touch_bins(self, item_codes: list[str]) -> None:
+        """Move the modified time of the Items' Bins, as a transaction on
+        them in ERPNext does; a missing Bin is made."""
+        for code in item_codes:
+            if code not in self.bins:
+                self.set_bin(code)
             self._stamp += 1
             stamp = f"2026-11-12 09:00:00.{self._stamp:06}"
-            self.bins[str(row["item_code"])]["modified"] = stamp
+            self.bins[code]["modified"] = stamp
 
     def _booked_reservations(self) -> dict[str, float]:
         """What the Sales Orders booked through `documents` reserve, as
@@ -554,6 +598,10 @@ class FakeErpNext:
         name = f"comm{self.make_calls:04}"
         self.communications[name] = {"name": name, "delivery_status": "Sent"}
         return httpx.Response(200, json={"message": {"name": name}})
+
+
+def bom_name(code: str) -> str:
+    return f"BOM-{code}-001"
 
 
 def _child_filter_values(filters: list[list[object]], field: str) -> list[str]:
@@ -2983,7 +3031,8 @@ def test_a_refused_order_leaves_other_orders_and_the_push_running(
     (booked,) = world.erpnext.documents.submitted("Sales Order")
     assert booked["shopify_order_id"] == order_id(2)
     assert world.open_of(ProblemKind.ORDER_EVENT_FAILED) == [order_id(1)]
-    assert world.shopify.available(1) == world.shopify.available(2) == 3
+    # The booked order's reservation is pushed; the refused one's is not made.
+    assert (world.shopify.available(1), world.shopify.available(2)) == (3, 2)
     world.store.close()
 
 
@@ -4064,4 +4113,409 @@ def test_with_refund_booking_an_unpaid_cancellation_is_credited_and_closed(
     statuses = {e.key: e.status for e in order_events(world.store, order_id(1))}
     assert set(statuses.values()) == {EventStatus.APPLIED}
     assert open_kinds(world) == BOOKING_NOTICES
+    world.store.close()
+
+
+# Automatic Work Orders
+
+
+def work_orders_world(
+    tmp_path: Path, *, on: bool = True, mode: OrderMode = OrderMode.ON
+) -> World:
+    """Item 1 built to order from PART, of which 5 are in stock, with item 2
+    sharing the part and the part sold on its own as variant 3."""
+    world = orders_world(tmp_path, mode)
+    world.bind(1)
+    world.bind(2)
+    world.shopify.add_variant(3, PART, 0, "DENY")
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    if on:
+        with transaction(world.store):
+            set_work_orders(world.store, NOW - HOUR)
+    world.shopify.order_shop.add(placed_order(1))
+    return world
+
+
+def availability(world: World) -> tuple[int | None, ...]:
+    return tuple(world.shopify.available(n) for n in (1, 2, 3))
+
+
+def work_orders(world: World) -> list[dict[str, object]]:
+    return world.erpnext.documents.of("Work Order")
+
+
+def actions(world: World, n: int = 1) -> list[str]:
+    return [e.action for e in order_record(world.store, order_id(n))]
+
+
+def test_a_booked_order_gets_its_work_order_in_the_booking_pass(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+
+    world.worker.run_pass(NOW + SETTLE)
+
+    (sales_order,) = world.erpnext.documents.submitted("Sales Order")
+    (made,) = work_orders(world)
+    assert (made["docstatus"], made["production_item"], made["qty"]) == (
+        1,
+        item_code(1),
+        1,
+    )
+    assert made["sales_order"] == sales_order["name"]
+    assert made["bom_no"] == bom_name(item_code(1))
+    assert CREATED_RECORD_ACTION in actions(world)
+    world.store.close()
+
+
+def test_a_ticked_sub_assembly_gets_work_orders_for_its_own_orders_only(
+    tmp_path: Path,
+) -> None:
+    """Item 1's BOM holds item 2 unexploded, as Do Not Explode leaves it, and
+    item 2 is ticked too, built from PART. Item 1's Work Order reserves item 2
+    as a part, a shortfall no line of item 2 takes."""
+    world = orders_world(tmp_path, OrderMode.ON)
+    world.bind(1)
+    world.bind(2)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {item_code(2): 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    with transaction(world.store):
+        set_work_orders(world.store, NOW - HOUR)
+    world.shopify.order_shop.add(placed_order(1))
+    world.shopify.order_shop.add(placed_order(2))
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + POLL)
+
+    by_order = {
+        so["name"]: so["shopify_order_id"]
+        for so in world.erpnext.documents.submitted("Sales Order")
+    }
+    made = sorted(
+        (str(w["production_item"]), w["bom_no"], w["qty"], by_order[w["sales_order"]])
+        for w in work_orders(world)
+    )
+    assert made == [
+        (item_code(1), bom_name(item_code(1)), 1, order_id(1)),
+        (item_code(2), bom_name(item_code(2)), 1, order_id(2)),
+    ]
+    reserved = world.erpnext.documents.work_order_bins()[item_code(2)]
+    assert reserved["reserved_qty_for_production"] == 1
+    world.store.close()
+
+
+def test_a_work_order_leaves_every_pooled_value_unchanged(tmp_path: Path) -> None:
+    (tmp_path / "on").mkdir()
+    (tmp_path / "off").mkdir()
+    with_switch = work_orders_world(tmp_path / "on")
+    without = work_orders_world(tmp_path / "off", on=False)
+    for world in (with_switch, without):
+        world.worker.run_pass(NOW)
+        world.worker.run_pass(NOW + SETTLE)
+
+    assert len(work_orders(with_switch)) == 1
+    assert work_orders(without) == []
+    assert availability(with_switch) == availability(without) == (4, 4, 4)
+    with_switch.store.close()
+    without.store.close()
+
+
+def test_the_next_pass_makes_no_second_work_order(tmp_path: Path) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + POLL)
+
+    assert len(work_orders(world)) == 1
+    world.store.close()
+
+
+def test_global_dry_run_records_the_work_order_it_would_make(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    set_dry_run(world.store, True)
+    world.worker.run_pass(NOW)
+
+    world.worker.run_pass(NOW + SETTLE)
+
+    assert world.erpnext.documents.submitted("Sales Order") != []
+    assert work_orders(world) == []
+    assert WOULD_CREATE_RECORD_ACTION in actions(world)
+    world.store.close()
+
+
+def test_order_dry_run_reads_and_writes_no_work_order(tmp_path: Path) -> None:
+    """A Sales Order of a Shopify order that order mode on would give a Work
+    Order: booked before the cutover, by the integration it replaces."""
+    world = work_orders_world(tmp_path, mode=OrderMode.DRY_RUN)
+    row = {"item_code": item_code(1), "qty": 1, "rate": 10.0, "warehouse": WAREHOUSE}
+    body: dict[str, object] = {"shopify_order_id": order_id(7), "items": [row]}
+    erpnext = fake_erpnext(world.config, world.erpnext.documents)
+    erpnext.insert_and_submit("Sales Order", "earlier", body, lambda _: True)
+
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+
+    requests = world.erpnext.documents.requests
+    assert [r for r in requests if r[1] == "Work Order"] == []
+    world.store.close()
+
+
+def test_an_erpnext_outage_for_work_orders_leaves_the_sync_running(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.lost["Work Order"] = 1
+
+    ticket = world.worker.request_pass()
+    world.worker.run_pass(NOW + SETTLE)
+
+    assert world.worker.wait_for_pass(ticket, 0) is PassResult.COMPLETED
+    assert availability(world) == (4, 4, 4)
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    assert [w["docstatus"] for w in work_orders(world)] == [1]
+    world.store.close()
+
+
+def test_a_work_order_read_outage_leaves_the_sync_running(tmp_path: Path) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.failing_lists.add("Work Order")
+
+    ticket = world.worker.request_pass()
+    world.worker.run_pass(NOW + SETTLE)
+
+    assert world.worker.wait_for_pass(ticket, 0) is PassResult.COMPLETED
+    assert availability(world) == (4, 4, 4)
+    assert work_orders(world) == []
+    world.erpnext.documents.failing_lists.clear()
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    assert [w["docstatus"] for w in work_orders(world)] == [1]
+    world.store.close()
+
+
+def test_a_work_order_erpnext_never_answers_backs_off_then_alerts(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.lost["Work Order"] = 2 * UNANSWERED_ALERT_AFTER
+
+    # Tried at 0, 1, 3, 7, ... polls: each wait twice the last.
+    for k in range(2 ** (UNANSWERED_ALERT_AFTER - 1)):
+        world.worker.run_pass(NOW + SETTLE + k * POLL)
+
+    inserts = world.erpnext.documents.writes.count(("insert", "Work Order"))
+    assert inserts == UNANSWERED_ALERT_AFTER
+    assert ProblemKind.WORK_ORDER_FAILED in open_kinds(world)
+    world.store.close()
+
+
+def test_a_requested_full_pass_makes_work_orders_during_their_backoff(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.erpnext.documents.lost["Work Order"] = 1
+    world.worker.run_pass(NOW + SETTLE)
+
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + POLL / 2)
+
+    assert [w["docstatus"] for w in work_orders(world)] == [1]
+    world.store.close()
+
+
+def test_an_answer_restarts_a_lines_count_of_unanswered_work_orders(
+    tmp_path: Path,
+) -> None:
+    """ERPNext refusing the line's Work Order is an answer, and the line is
+    written again in the next full pass."""
+    world = work_orders_world(tmp_path)
+    documents = world.erpnext.documents
+    world.worker.run_pass(NOW)
+    documents.lost["Work Order"] = UNANSWERED_ALERT_AFTER - 1
+
+    for k in range(UNANSWERED_ALERT_AFTER + 1):
+        if k == UNANSWERED_ALERT_AFTER - 1:
+            documents.refusals["Work Order"] = 1
+        if k == UNANSWERED_ALERT_AFTER:
+            documents.lost["Work Order"] = 1
+        world.worker.request_pass(full=True)
+        world.worker.run_pass(NOW + SETTLE + k * POLL)
+
+    inserts = documents.writes.count(("insert", "Work Order"))
+    assert inserts == UNANSWERED_ALERT_AFTER + 1
+    assert work_orders(world) == []
+    (sales_order,) = documents.submitted("Sales Order")
+    kind = ProblemKind.WORK_ORDER_FAILED
+    problem = get_problem(world.store, kind, str(sales_order["name"]))
+    assert problem is not None
+    assert [v for v in problem.details.values() if "gave no answer" in str(v)] == []
+    world.store.close()
+
+
+def earlier_sales_order(world: World, n: int, item: int) -> str:
+    """A Sales Order of Shopify order `n` for one unit of item `item`, as an
+    integration before the connector booked it."""
+    row = {"item_code": item_code(item), "qty": 1, "rate": 10.0, "warehouse": WAREHOUSE}
+    body: dict[str, object] = {"shopify_order_id": order_id(n), "items": [row]}
+    erpnext = fake_erpnext(world.config, world.erpnext.documents)
+    erpnext.insert_and_submit("Sales Order", f"earlier {n}", body, lambda _: True)
+    return str(world.erpnext.documents.of("Sales Order")[-1]["name"])
+
+
+def test_an_item_erpnext_never_answers_holds_back_no_other_items_work_orders(
+    tmp_path: Path,
+) -> None:
+    """Item 1's two lines come before item 2's in plan order, and ERPNext
+    never answers a Work Order write for item 1."""
+    world = orders_world(tmp_path, OrderMode.ON)
+    world.bind(1)
+    world.bind(2)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    with transaction(world.store):
+        set_work_orders(world.store, NOW - HOUR)
+    silent = [earlier_sales_order(world, n, 1) for n in (7, 8)]
+    earlier_sales_order(world, 9, 2)
+    world.erpnext.documents.lost_items.add(item_code(1))
+
+    attempts = 2 * UNANSWERED_ALERT_AFTER
+    for k in range(attempts):
+        world.worker.run_pass(NOW + k * HOUR)
+        if k == 1:
+            made = world.erpnext.documents.submitted("Work Order")
+            assert [w["production_item"] for w in made] == [item_code(2)]
+
+    inserts = world.erpnext.documents.writes.count(("insert", "Work Order"))
+    assert inserts == attempts + 1
+    for sales_order in silent:
+        problem = get_problem(world.store, ProblemKind.WORK_ORDER_FAILED, sales_order)
+        assert problem is not None and problem.resolved_at is None
+        assert any("gave no answer" in str(v) for v in problem.details.values())
+    world.store.close()
+
+
+def test_a_refused_lines_problem_closes_while_another_item_gets_no_answer(
+    tmp_path: Path,
+) -> None:
+    """ERPNext never answers a Work Order write for item 1 and refuses item
+    2's line once, in the second attempt, the first that reaches it."""
+    world = orders_world(tmp_path, OrderMode.ON)
+    world.bind(1)
+    world.bind(2)
+    world.part(PART, actual=5)
+    world.erpnext.mark_build_to_order(item_code(1), {PART: 1})
+    world.erpnext.mark_build_to_order(item_code(2), {PART: 1})
+    with transaction(world.store):
+        set_work_orders(world.store, NOW - HOUR)
+    silent = earlier_sales_order(world, 7, 1)
+    refused = earlier_sales_order(world, 9, 2)
+    world.erpnext.documents.lost_items.add(item_code(1))
+    world.erpnext.documents.refused_keys.add(f"{refused}-I1:work-order:0")
+    kind = ProblemKind.WORK_ORDER_FAILED
+
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + HOUR)
+    problem = get_problem(world.store, kind, refused)
+    assert problem is not None and problem.resolved_at is None
+    for k in range(2, 2 * UNANSWERED_ALERT_AFTER):
+        world.worker.run_pass(NOW + k * HOUR)
+
+    made = world.erpnext.documents.submitted("Work Order")
+    assert [w["sales_order"] for w in made] == [refused]
+    problem = get_problem(world.store, kind, refused)
+    assert problem is not None and problem.resolved_at is not None
+    problem = get_problem(world.store, kind, silent)
+    assert problem is not None and problem.resolved_at is None
+    world.store.close()
+
+
+def test_a_key_erpnext_does_not_store_stops_work_orders_until_off_and_on(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.erpnext.documents.drops_key.add("Work Order")
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    world.worker.request_pass(full=True)
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    world.worker.run_pass(NOW + SETTLE + 2 * POLL)
+
+    assert [w["docstatus"] for w in work_orders(world)] == [0]
+    assert ProblemKind.WORK_ORDER_FAILED in open_kinds(world)
+    world.erpnext.documents.drops_key.clear()
+    with transaction(world.store):
+        set_work_orders(world.store, None)
+        set_work_orders(world.store, NOW + SETTLE + 2 * POLL)
+    world.worker.run_pass(NOW + SETTLE + 3 * POLL)
+    assert [w.get("connector_key") is not None for w in work_orders(world)] == [
+        False,
+        True,
+    ]
+    world.store.close()
+
+
+def test_a_refused_line_waits_for_a_bin_change_while_its_item_cannot_push(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path)
+    world.erpnext.documents.refusals["Work Order"] = 100
+    world.shopify.rejects[inventory_item_id(1)] = REJECTED_CODE
+    world.worker.run_pass(NOW)
+
+    for k in range(10):
+        world.worker.run_pass(NOW + SETTLE + k * POLL)
+
+    assert world.erpnext.documents.writes.count(("insert", "Work Order")) == 1
+    assert ProblemKind.WORK_ORDER_FAILED in open_kinds(world)
+    world.store.close()
+
+
+def test_work_orders_past_the_cap_are_made_by_the_next_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(work_orders_module, "MAX_WORK_ORDERS_PER_PASS", 1)
+    world = work_orders_world(tmp_path)
+    world.shopify.order_shop.add(placed_order(2))
+    touch = world.erpnext._touch_submitted
+
+    def touch_all_but_work_orders(request: httpx.Request) -> None:
+        if "Work Order" not in unquote(request.url.path):
+            touch(request)
+
+    # No Bin change of a Work Order's submit starts the next attempt.
+    monkeypatch.setattr(world.erpnext, "_touch_submitted", touch_all_but_work_orders)
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    assert len(work_orders(world)) == 1
+
+    world.worker.run_pass(NOW + SETTLE + POLL)
+
+    assert len(work_orders(world)) == 2
+    world.store.close()
+
+
+def test_a_pass_without_changes_reads_no_work_orders(tmp_path: Path) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    world.worker.run_pass(NOW + SETTLE + POLL)
+    world.erpnext.documents.requests.clear()
+
+    world.worker.run_pass(NOW + SETTLE + 2 * POLL)
+
+    assert ("GET", "Work Order") not in world.erpnext.documents.requests
     world.store.close()

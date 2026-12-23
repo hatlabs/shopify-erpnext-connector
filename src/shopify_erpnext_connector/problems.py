@@ -66,6 +66,9 @@ class ProblemKind(StrEnum):
     # ERPNext refused to close the Sales Order of an order Shopify has
     # nothing left to fulfil on.
     ORDER_CLOSE_FAILED = "order_close_failed"
+    # ERPNext refused a Work Order for a line of a Sales Order; its subject is
+    # the Sales Order's name.
+    WORK_ORDER_FAILED = "work_order_failed"
     # Notices: opened once, resolved once emailed.
     ORDER_VAT_ID = "order_vat_id"
 
@@ -223,6 +226,17 @@ def record_found(
     timestamp = utc_timestamp(now)
     for problem in found:
         _record_found(connection, problem, timestamp)
+
+
+def resolve_kind(
+    connection: sqlite3.Connection, kind: ProblemKind, now: datetime
+) -> None:
+    """Resolve every open problem of `kind` inside the caller's transaction."""
+    connection.execute(
+        "UPDATE problems SET resolved_at = ?, email_pending = 0"
+        " WHERE kind = ? AND resolved_at IS NULL",
+        (utc_timestamp(now), kind),
+    )
 
 
 def resolve_delivered_notices(connection: sqlite3.Connection, now: datetime) -> None:

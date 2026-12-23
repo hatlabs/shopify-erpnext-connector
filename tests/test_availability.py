@@ -13,6 +13,7 @@ from shopify_erpnext_connector.availability import (
     NO_STOCK_PARTS,
     BinQuantities,
     Part,
+    PartsList,
     PartsListUnusable,
     Sellable,
     compute_build_to_order,
@@ -666,9 +667,11 @@ def test_a_parts_list_is_the_default_boms_stock_explosion_rows() -> None:
         rows(item_row(PART), item_row(OTHER_PART)),
     )
 
-    parts = fetch_parts_list(erpnext_client(recorder), X)
+    found = fetch_parts_list(erpnext_client(recorder), X)
 
-    assert parts == (Part(PART, Fraction(1, 2)), Part(OTHER_PART, Fraction(1, 4)))
+    assert found == PartsList(
+        "BOM-X-001", (Part(PART, Fraction(1, 2)), Part(OTHER_PART, Fraction(1, 4)))
+    )
     assert recorder.requests[0].url.path == "/api/resource/BOM"
     assert json.loads(recorder.requests[0].url.params["fields"]) == [
         "name",
@@ -688,7 +691,7 @@ def test_a_parts_list_is_the_default_boms_stock_explosion_rows() -> None:
 def test_a_parts_per_unit_quantity_divides_by_the_bom_quantity_exactly() -> None:
     recorder = Recorder(rows(bom_row(PART, 26.4, quantity=80)), rows(item_row(PART)))
 
-    (wire,) = fetch_parts_list(erpnext_client(recorder), X)
+    (wire,) = fetch_parts_list(erpnext_client(recorder), X).parts
 
     assert wire.per_unit == Fraction(33, 100)
 
@@ -699,7 +702,7 @@ def test_non_stock_rows_are_no_parts() -> None:
         rows(item_row(PART), item_row(OTHER_PART, is_stock_item=0)),
     )
 
-    assert fetch_parts_list(erpnext_client(recorder), X) == one_each(PART)
+    assert fetch_parts_list(erpnext_client(recorder), X).parts == one_each(PART)
 
 
 def test_a_sub_assembly_taken_from_stock_is_one_part_read_no_further() -> None:
@@ -710,7 +713,7 @@ def test_a_sub_assembly_taken_from_stock_is_one_part_read_no_further() -> None:
         rows(item_row(assembly), item_row(PART)),
     )
 
-    parts = fetch_parts_list(erpnext_client(recorder), X)
+    parts = fetch_parts_list(erpnext_client(recorder), X).parts
 
     assert parts == one_each(assembly, PART)
     assert len(recorder.requests) == 2
@@ -748,7 +751,9 @@ def test_a_row_of_no_quantity_is_no_limit() -> None:
         rows(item_row(OTHER_PART)),
     )
 
-    assert fetch_parts_list(erpnext_client(recorder), X) == one_each(OTHER_PART)
+    found = fetch_parts_list(erpnext_client(recorder), X)
+
+    assert found.parts == one_each(OTHER_PART)
 
 
 @pytest.mark.parametrize("doctype", ["BOM", "Item"])

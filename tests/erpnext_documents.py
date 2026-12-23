@@ -23,8 +23,16 @@ return owes its own total. A Payment Entry is refused a positive allocation
 to a return. A Sales Order, Sales Invoice or Delivery Note row that leaves
 `price_list_rate` unset takes its item's, if the item has one, and a zero
 rate gives way to a non-zero price list rate, as ERPNext prices rows; rows
-`update_child_qty_rate` adds are not priced. Names are synthetic; customer
-data comes from the synthetic order fixtures.
+`update_child_qty_rate` adds are not priced. A Work Order's insert and
+submit are refused against a Sales Order that is not submitted, is Closed or
+On Hold, or has no row of its item, and when the order's submitted Work
+Orders for the item would pass the order's quantity, as observed with an
+overproduction allowance of 0; its required items come from `boms`, and
+`work_order_bins` gives what open Work Orders add to Bins. A Sales Order
+list filtered on its rows' items answers one row per line, as
+`sales_order_lines` gives them, and a Bin list answers `bins` with what
+Work Orders add. Names are
+synthetic; customer data comes from the synthetic order fixtures.
 """
 
 import json
@@ -50,6 +58,7 @@ _PREFIXES = {
     "Sales Invoice": "SI",
     "Payment Entry": "PE",
     "Delivery Note": "DN",
+    "Work Order": "WO",
 }
 _SELLING = ("Sales Order", "Sales Invoice")
 _PRICED = (*_SELLING, "Delivery Note")
@@ -63,6 +72,8 @@ _SHORTFALL_BODY = {"exc_type": "NegativeStockError", "_server_messages": "[]"}
 _CLOSED_BODY = {"exc_type": "InvalidStatusError", "_server_messages": "[]"}
 # How Frappe answers a return of more units than were billed (observed).
 _OVER_RETURN_BODY = {"exc_type": "StockOverReturnError", "_server_messages": "[]"}
+# How Frappe answers a Work Order past its Sales Order's quantity (observed).
+_OVER_PRODUCTION_BODY = {"exc_type": "OverProductionError", "_server_messages": "[]"}
 _CANCEL = "frappe.client.cancel"
 _UPDATE_STATUS = "erpnext.selling.doctype.sales_order.sales_order.update_status"
 _UPDATE_ITEMS = "erpnext.controllers.accounts_controller.update_child_qty_rate"
@@ -71,6 +82,9 @@ _GET_CURRENT_USER_ROLES = "frappe.core.doctype.user.user.get_current_user_roles"
 _CLOSED = "Closed"
 # The statuses of a Sales Order whose lines reserve no stock.
 _UNRESERVED = (_CLOSED, "On Hold")
+_WORK_ORDER = "Work Order"
+# The statuses of a submitted Work Order that plans and reserves nothing.
+_FINISHED_WORK_ORDER = ("Stopped", "Completed", _CLOSED)
 
 
 def fake_erpnext(config: Config, documents: "FakeDocuments") -> ErpNextClient:
@@ -84,7 +98,8 @@ def fake_erpnext(config: Config, documents: "FakeDocuments") -> ErpNextClient:
 @dataclass
 class FakeDocuments:
     """`refusals` answers the next inserts of a doctype with 417, `lost`
-    answers them 500 without committing, `nameless` answers them without
+    answers them 500 without committing, as `lost_items` does with every
+    Work Order insert for an Item it holds, `nameless` answers them without
     the stored document's name, and `drops_key` stores them without the key.
     `drift` is added to computed grand totals; `shift` moves an amount from
     computed taxes to the net total. A Delivery Note holding an item in
@@ -93,6 +108,8 @@ class FakeDocuments:
     `submit_refusals` answers the next submits of a doctype with a plain 417
     ValidationError; `lost_submits` answers them 500 and holds them until
     `commit_late`, as a submit ERPNext commits after the client gave up.
+    `delete_answers` answers the next deletes of a draft with its statuses,
+    in order, without deleting.
     A cancel is refused for a document that is not submitted and for a
     Delivery Note against a Closed Sales Order; `lost_cancels` commits the
     next cancels of a doctype and answers them 500. A Delivery Note against a
@@ -104,8 +121,11 @@ class FakeDocuments:
     answers 500; `item_updates` lists each call's Sales Order and rows.
     `has_permission` answers for an existing document whether `granted`
     holds its doctype and the permission type, and 404 for any other; the
-    user's roles are `roles`.
-    With `down` every request answers 503. `requests` lists each request's
+    user's roles are `roles`. `boms` holds each BOM's parts per unit, by BOM
+    name; `set_work_order` sets a Work Order's status or produced quantity as
+    a person's Manufacture entry, stop or close would, without moving Bins.
+    With `down` every request answers 503, and lists of the doctypes in
+    `failing_lists` do. `requests` lists each request's
     method and doctype. `hold`, if set, runs once a request is listed and
     before it is answered, as a slow ERPNext would."""
 
@@ -123,6 +143,7 @@ class FakeDocuments:
     # Connector keys whose next insert is refused.
     refused_keys: set[str] = field(default_factory=set)
     lost: dict[str, int] = field(default_factory=dict)
+    lost_items: set[str] = field(default_factory=set)
     nameless: dict[str, int] = field(default_factory=dict)
     drops_key: set[str] = field(default_factory=set)
     drift: Decimal = Decimal(0)
@@ -131,6 +152,7 @@ class FakeDocuments:
     submit_refusals: dict[str, int] = field(default_factory=dict)
     lost_submits: dict[str, int] = field(default_factory=dict)
     lost_cancels: dict[str, int] = field(default_factory=dict)
+    delete_answers: list[int] = field(default_factory=list)
     status_refusals: int = 0
     status_refusal_type: str = "ValidationError"
     lost_statuses: int = 0
@@ -145,9 +167,15 @@ class FakeDocuments:
     roles: list[str] = field(
         default_factory=lambda: ["Stock User", "Inbox User", "Sales User", "All"]
     )
+    boms: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Each item's actual quantity in its Bin.
+    bins: dict[str, float] = field(default_factory=dict)
     down: bool = False
+    failing_lists: set[str] = field(default_factory=set)
     requests: list[tuple[str, str]] = field(default_factory=list)
     hold: Callable[[], None] | None = None
+    # Inserts per doctype, so a name is never reused after a delete.
+    inserted: dict[str, int] = field(default_factory=dict)
 
     def add_item(
         self,
@@ -218,6 +246,8 @@ class FakeDocuments:
         doctype = _doctype(path)
         name = _name(path)
         if request.method == "GET" and name is None:
+            if doctype in self.failing_lists:
+                return httpx.Response(503, json={})
             return _ok("data", self._list(doctype, request))
         if request.method == "GET":
             return _ok("data", self.doc(doctype, name))
@@ -239,6 +269,17 @@ class FakeDocuments:
     def _list(self, doctype: str, request: httpx.Request) -> list[Document]:
         fields: list[str] = json.loads(request.url.params["fields"])
         filters: list[list[object]] = json.loads(request.url.params["filters"])
+        if doctype == "Sales Order" and any(len(f) == 4 for f in filters):
+            ((_, _, _, codes),) = [f for f in filters if len(f) == 4]
+            assert isinstance(codes, list)
+            columns = [_column(f) for f in fields]
+            return [
+                {c: r.get(c) for c in columns}
+                for r in self.sales_order_lines()
+                if r["item_code"] in codes
+            ]
+        if doctype == "Bin":
+            return self._bins(filters)
         if doctype == "Country":
             rows = [{"name": n, "code": c} for c, n in self.countries.items()]
         elif doctype == "Item":
@@ -250,6 +291,23 @@ class FakeDocuments:
             return found
         return [{f: r.get(f) for f in fields} for r in found]
 
+    def _bins(self, filters: list[list[object]]) -> list[Document]:
+        ((_, _, codes),) = [f for f in filters if f[0] == "item_code"]
+        assert isinstance(codes, list)
+        producing = self.work_order_bins()
+        return [
+            {
+                "item_code": code,
+                "actual_qty": self.bins.get(str(code), 0.0),
+                "reserved_qty": 0.0,
+                "reserved_qty_for_production": 0.0,
+                "planned_qty": 0.0,
+                **producing.get(str(code), {}),
+            }
+            for code in codes
+            if code in self.bins or code in producing
+        ]
+
     def _insert(self, doctype: str, body: Document) -> httpx.Response:
         self.writes.append(("insert", doctype))
         if self.refusals.get(doctype):
@@ -260,6 +318,8 @@ class FakeDocuments:
             return httpx.Response(417, json=_VALIDATION_BODY)
         if self.lost.get(doctype):
             self.lost[doctype] -= 1
+            return httpx.Response(500, json={})
+        if doctype == "Work Order" and body.get("production_item") in self.lost_items:
             return httpx.Response(500, json={})
         if doctype == "Delivery Note" and any(
             self.doc("Sales Order", row["against_sales_order"])["status"] == _CLOSED
@@ -275,11 +335,22 @@ class FakeDocuments:
         key = body.get(CONNECTOR_KEY_FIELD)
         if any(d.get(CONNECTOR_KEY_FIELD) == key for d in docs):
             return httpx.Response(417, json={"exc_type": "UniqueValidationError"})
-        doc = {**body, "name": f"{_PREFIXES[doctype]}-{len(docs) + 1:04d}"}
+        self.inserted[doctype] = self.inserted.get(doctype, 0) + 1
+        doc = {**body, "name": f"{_PREFIXES[doctype]}-{self.inserted[doctype]:04d}"}
+        # Later inserts are newer, as ERPNext's creation times are.
+        doc["creation"] = f"2026-11-12 09:00:00.{len(self.requests):06}"
         if doctype in self.drops_key:
             del doc[CONNECTOR_KEY_FIELD]
         if doctype in _SELLING:
             self._compute(doc)
+        if doctype == _WORK_ORDER:
+            parts = self.boms[str(doc["bom_no"])]
+            qty = _float(doc["qty"])
+            doc |= {"status": "Draft", "produced_qty": 0}
+            doc["required_items"] = [
+                {"item_code": code, "required_qty": per_unit * qty}
+                for code, per_unit in parts.items()
+            ]
         docs.append(doc)
         if self.nameless.get(doctype):
             self.nameless[doctype] -= 1
@@ -322,6 +393,8 @@ class FakeDocuments:
                 billed = _float(row["qty"]) * _float(row["rate"])
                 if _float(line["billed_amt"]) + billed > _float(line["amount"]) + 0.005:
                     return httpx.Response(417, json=_VALIDATION_BODY)
+        if doctype == _WORK_ORDER:
+            return self._work_order_refusal(body)
         if doctype == "Payment Entry":
             for reference in _references(body):
                 invoice = self.doc("Sales Invoice", reference["reference_name"])
@@ -331,6 +404,80 @@ class FakeDocuments:
                 ):
                     return httpx.Response(417, json=_VALIDATION_BODY)
         return None
+
+    def _work_order_refusal(self, work_order: Document) -> httpx.Response | None:
+        """ERPNext's Sales Order checks in a Work Order's `validate`, run on
+        insert and on submit; drafts do not count towards the cap."""
+        orders = [
+            d
+            for d in self.submitted("Sales Order")
+            if d["name"] == work_order["sales_order"]
+        ]
+        if not orders:
+            return httpx.Response(417, json=_VALIDATION_BODY)
+        (order,) = orders
+        if order["status"] in _UNRESERVED:
+            return httpx.Response(417, json=_CLOSED_BODY)
+        item = work_order["production_item"]
+        line = work_order.get("sales_order_item")
+        rows = [
+            r
+            for r in _rows(order)
+            if r["item_code"] == item and line in (None, "", r["name"])
+        ]
+        if not rows:
+            return httpx.Response(417, json=_VALIDATION_BODY)
+        ordered = sum(_float(r["qty"]) for r in _rows(order) if r["item_code"] == item)
+        counted = sum(
+            _float(w["produced_qty"])
+            if w["status"] == _CLOSED
+            else max(_float(w["qty"]), _float(w["produced_qty"]))
+            for w in self.submitted(_WORK_ORDER)
+            if w["sales_order"] == order["name"]
+            and w["production_item"] == item
+            and w.get("name") != work_order.get("name")
+        )
+        if counted + _float(work_order["qty"]) > ordered:
+            return httpx.Response(417, json=_OVER_PRODUCTION_BODY)
+        return None
+
+    def set_work_order(
+        self, name: object, *, status: str | None = None, produced: float | None = None
+    ) -> None:
+        """Set a submitted Work Order's status or produced quantity by hand."""
+        doc = self.doc(_WORK_ORDER, name)
+        assert doc["docstatus"] == _SUBMITTED
+        if produced is not None:
+            doc["produced_qty"] = produced
+        if status is not None:
+            doc["status"] = status
+
+    def work_order_bins(self) -> dict[str, dict[str, float]]:
+        """What open Work Orders add to their items' Bins: a production
+        item's planned quantity is its qty less what it produced, and with
+        `skip_transfer` a part's reservation is what is required less what
+        the output consumed (read from code)."""
+        bins: dict[str, dict[str, float]] = {}
+
+        def add(code: object, field: str, value: float) -> None:
+            row = bins.setdefault(
+                str(code), {"planned_qty": 0.0, "reserved_qty_for_production": 0.0}
+            )
+            row[field] += value
+
+        for doc in self.submitted(_WORK_ORDER):
+            if doc["status"] in _FINISHED_WORK_ORDER:
+                continue
+            qty, produced = _float(doc["qty"]), _float(doc["produced_qty"])
+            add(doc["production_item"], "planned_qty", qty - produced)
+            for row in _required(doc):
+                per_unit = _float(row["required_qty"]) / qty
+                add(
+                    row["item_code"],
+                    "reserved_qty_for_production",
+                    per_unit * (qty - produced),
+                )
+        return bins
 
     def _returned(self, row_name: object) -> float:
         """The units of an invoice row submitted returns have taken back."""
@@ -365,6 +512,10 @@ class FakeDocuments:
         doc = self.doc(doctype, name)
         if doc["docstatus"] != 0:
             return httpx.Response(417, json=_VALIDATION_BODY)
+        if self.delete_answers:
+            status = self.delete_answers.pop(0)
+            body = _VALIDATION_BODY if status < 500 else {}
+            return httpx.Response(status, json=body)
         self.docs[doctype].remove(doc)
         return httpx.Response(202, json={"message": "ok"})
 
@@ -377,6 +528,10 @@ class FakeDocuments:
             and any(row["item_code"] in self.shortages for row in _rows(doc))
         ):
             return httpx.Response(417, json=_SHORTFALL_BODY)
+        if update.get("docstatus") == _SUBMITTED and doctype == _WORK_ORDER:
+            refused = self._work_order_refusal(doc)
+            if refused is not None:
+                return refused
         if update.get("docstatus") == _SUBMITTED:
             if self.submit_refusals.get(doctype):
                 self.submit_refusals[doctype] -= 1
@@ -514,6 +669,8 @@ class FakeDocuments:
 
     def _cancel(self, doctype: str, doc: Document) -> None:
         doc["docstatus"] = _CANCELLED
+        if doctype == _WORK_ORDER:
+            doc["status"] = "Cancelled"
         if doctype == "Delivery Note":
             self._deliver(doc, sign=-1)
 
@@ -535,6 +692,8 @@ class FakeDocuments:
             self._bill(doc)
         if doctype == "Payment Entry":
             self._settle(doc)
+        if doctype == _WORK_ORDER:
+            doc["status"] = "Not Started"
 
     def _credit(self, credit_note: Document) -> None:
         """Lower the original's outstanding by the return, or, with
@@ -588,7 +747,10 @@ class FakeDocuments:
         return [
             {
                 "name": order["name"],
+                "creation": order.get("creation"),
                 "shopify_order_id": order.get("shopify_order_id"),
+                "sales_order_item": row["name"],
+                "sales_order_item_idx": row["idx"],
                 "item_code": row["item_code"],
                 "stock_qty": row["qty"],
                 "delivered_qty": row["delivered_qty"],
@@ -604,6 +766,12 @@ class FakeDocuments:
 
 def _rows(doc: Mapping[str, object]) -> list[Document]:
     rows = doc["items"]
+    assert isinstance(rows, list)
+    return rows
+
+
+def _required(work_order: Mapping[str, object]) -> list[Document]:
+    rows = work_order["required_items"]
     assert isinstance(rows, list)
     return rows
 
@@ -654,6 +822,12 @@ def _matches(row: Mapping[str, object], condition: list[object]) -> bool:
         return (actual not in (None, "")) == (value == "set")
     assert operator in ("in", "not in") and isinstance(value, list)
     return (actual in value) == (operator == "in")
+
+
+def _column(field: str) -> str:
+    """The key Frappe answers a listed field under: its alias, if it has one,
+    else its name without the table."""
+    return field.rpartition(" as ")[2].rpartition(".")[2]
 
 
 def _parent(row: Mapping[str, object]) -> Document:

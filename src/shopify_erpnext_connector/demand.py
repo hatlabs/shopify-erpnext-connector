@@ -8,13 +8,15 @@ which the Sales Order keeps reserved, so need nothing, while a unit Shopify
 has shipped before its Delivery Note is booked still does. The current
 quantity counts only up to the Sales Order's own quantity: units Shopify has
 beyond it are unmirrored and counted as such. An order the connector did not
-book, or has no stored copy of, needs its undelivered quantity.
+book, or has no stored copy of, needs its undelivered quantity. An order's
+need of an item goes to its lines of the item in line order, each taking up
+to its undelivered quantity.
 """
 
 import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from shopify_erpnext_connector.availability import quantity
@@ -27,17 +29,38 @@ from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
 from shopify_erpnext_connector.intake import order_record, stored_order
 from shopify_erpnext_connector.numeric import is_number
 from shopify_erpnext_connector.orders import SALES_ORDER_FIELDS, UNRESERVED_STATUSES
+from shopify_erpnext_connector.reconcile import check_deadline
 
 # Item codes per Sales Order request, keeping the `in` filter's URL short.
 DEMAND_CHUNK_SIZE = 100
 
+# The row's own name and position, aliased since the parent has both fields.
+_LINE_FIELDS = (
+    "creation",
+    "`tabSales Order Item`.name as sales_order_item",
+    "`tabSales Order Item`.idx as sales_order_item_idx",
+)
+
 
 @dataclass(frozen=True)
-class _Line:
+class OpenLine:
+    """A Sales Order row of an item in the warehouse and its share of its
+    order's demand; `created` is the Sales Order's creation time as ERPNext
+    gives it, and `position` the row's place in the order."""
+
+    sales_order: str
+    line: str
+    position: int
+    created: str
     shopify_order_id: str | None
     item_code: str
     qty: Decimal
     delivered: Decimal
+    demand: Decimal
+
+    @property
+    def undelivered(self) -> Decimal:
+        return max(Decimal(0), self.qty - self.delivered)
 
 
 def fetch_open_demand(
@@ -46,19 +69,35 @@ def fetch_open_demand(
     item_codes: Sequence[str],
     warehouse: str,
 ) -> dict[str, Decimal]:
-    """Each item's open demand in `warehouse`; items with none are absent.
+    """Each item's open demand in `warehouse`; items with none are absent."""
+    demand: defaultdict[str, Decimal] = defaultdict(Decimal)
+    for line in fetch_open_lines(connection, client, item_codes, warehouse):
+        demand[line.item_code] += line.demand
+    return {code: total for code, total in demand.items() if total > 0}
 
-    The lines counted are those ERPNext counts in a Bin's reserved quantity:
-    of a submitted Sales Order not Closed or On Hold, in the warehouse and
-    not delivered by the supplier.
+
+def fetch_open_lines(
+    connection: sqlite3.Connection,
+    client: ErpNextClient,
+    item_codes: Sequence[str],
+    warehouse: str,
+    deadline: float | None = None,
+) -> list[OpenLine]:
+    """The open lines of the items in `warehouse`, each with its demand.
+
+    The lines are those ERPNext counts in a Bin's reserved quantity: of a
+    submitted Sales Order not Closed or On Hold, in the warehouse and not
+    delivered by the supplier. Starts no read after `deadline`, a
+    `time.monotonic` value, raising `ReadDeadlinePassed`.
     """
     codes = list(dict.fromkeys(item_codes))
-    lines: list[_Line] = []
+    lines: list[OpenLine] = []
     for start in range(0, len(codes), DEMAND_CHUNK_SIZE):
         chunk = codes[start : start + DEMAND_CHUNK_SIZE]
+        check_deadline(deadline)
         rows = client.get_list(
             "Sales Order",
-            fields=SALES_ORDER_FIELDS,
+            fields=(*SALES_ORDER_FIELDS, *_LINE_FIELDS),
             filters=[
                 ("docstatus", "=", 1),
                 ("status", "not in", UNRESERVED_STATUSES),
@@ -69,35 +108,42 @@ def fetch_open_demand(
             parsed = _parse(row, warehouse)
             if parsed is not None and parsed.item_code in chunk:
                 lines.append(parsed)
-    return _demand(connection, lines)
+    return _with_demand(connection, lines)
 
 
-def _demand(
-    connection: sqlite3.Connection, lines: Sequence[_Line]
-) -> dict[str, Decimal]:
-    demand: defaultdict[str, Decimal] = defaultdict(Decimal)
-    shopify: defaultdict[tuple[str, str], list[_Line]] = defaultdict(list)
+def _with_demand(
+    connection: sqlite3.Connection, lines: Sequence[OpenLine]
+) -> list[OpenLine]:
+    # A Shopify order's lines share its current quantity, whichever Sales
+    # Order holds them.
+    orders: defaultdict[tuple[str, bool, str], list[OpenLine]] = defaultdict(list)
     for line in lines:
-        if line.shopify_order_id is None:
-            demand[line.item_code] += max(Decimal(0), line.qty - line.delivered)
-        else:
-            shopify[line.shopify_order_id, line.item_code].append(line)
+        shopify = line.shopify_order_id is not None
+        order = line.shopify_order_id if shopify else line.sales_order
+        orders[str(order), shopify, line.item_code].append(line)
     current: dict[str, Mapping[str, int] | None] = {}
-    for (order_id, code), order_lines in shopify.items():
-        if order_id not in current:
-            current[order_id] = _current_quantities(connection, order_id)
-        qty = sum((line.qty for line in order_lines), Decimal(0))
-        delivered = sum((line.delivered for line in order_lines), Decimal(0))
-        shopify_qty = (current[order_id] or {}).get(code)
+    found: list[OpenLine] = []
+    for order_lines in orders.values():
+        order_lines.sort(
+            key=lambda line: (line.created, line.sales_order, line.position)
+        )
+        order_id = order_lines[0].shopify_order_id
+        shopify_qty = None
+        if order_id is not None:
+            if order_id not in current:
+                current[order_id] = _current_quantities(connection, order_id)
+            shopify_qty = (current[order_id] or {}).get(order_lines[0].item_code)
         if shopify_qty is None:
-            needed = sum(
-                (max(Decimal(0), line.qty - line.delivered) for line in order_lines),
-                Decimal(0),
-            )
+            needed = sum((line.undelivered for line in order_lines), Decimal(0))
         else:
+            qty = sum((line.qty for line in order_lines), Decimal(0))
+            delivered = sum((line.delivered for line in order_lines), Decimal(0))
             needed = max(Decimal(0), min(Decimal(shopify_qty), qty) - delivered)
-        demand[code] += needed
-    return {code: total for code, total in demand.items() if total > 0}
+        for line in order_lines:
+            share = min(needed, line.undelivered)
+            needed -= share
+            found.append(replace(line, demand=share))
+    return found
 
 
 def _current_quantities(
@@ -128,7 +174,11 @@ def _current_quantities(
     return dict(quantities)
 
 
-def _parse(row: Mapping[str, object], warehouse: str) -> _Line | None:
+def _parse(row: Mapping[str, object], warehouse: str) -> OpenLine | None:
+    sales_order = row.get("name")
+    line_name = row.get("sales_order_item")
+    position = row.get("sales_order_item_idx")
+    created = row.get("creation")
     order_id = row.get("shopify_order_id")
     code = row.get("item_code")
     line_warehouse = row.get("warehouse")
@@ -140,7 +190,11 @@ def _parse(row: Mapping[str, object], warehouse: str) -> _Line | None:
             raise _unexpected()
         numbers.append(quantity(value))
     if (
-        not (order_id is None or isinstance(order_id, str))
+        not isinstance(sales_order, str)
+        or not isinstance(line_name, str)
+        or not isinstance(position, int)
+        or not isinstance(created, str)
+        or not (order_id is None or isinstance(order_id, str))
         or not isinstance(code, str)
         or not (line_warehouse is None or isinstance(line_warehouse, str))
         or by_supplier not in (0, 1, None)
@@ -149,7 +203,17 @@ def _parse(row: Mapping[str, object], warehouse: str) -> _Line | None:
     if line_warehouse != warehouse or by_supplier == 1:
         return None
     stock_qty, delivered_qty, conversion_factor = numbers
-    return _Line(order_id or None, code, stock_qty, delivered_qty * conversion_factor)
+    return OpenLine(
+        sales_order=sales_order,
+        line=line_name,
+        position=position,
+        created=created,
+        shopify_order_id=order_id or None,
+        item_code=code,
+        qty=stock_qty,
+        delivered=delivered_qty * conversion_factor,
+        demand=Decimal(0),
+    )
 
 
 def _unexpected() -> ErpNextError:

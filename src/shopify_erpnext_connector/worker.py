@@ -63,6 +63,16 @@ Bins, so the inventory part of the pass recomputes them.
 ERPNext's time zone, in which documents are dated, is read before the first
 booking. A full pass also purges raw order payloads past their retention.
 
+With orders on and automatic Work Orders switched on, a pass whose Bin poll
+found a build-to-order Item changed, a full pass and the first pass after
+they are switched on make the Work Orders those Items' open Shopify order
+lines need, before inventory sync, which so sees their Bin effects. In
+dry-run it records the Work Orders it would make instead. A failure is
+logged and does not end the inventory part of the pass. After an attempt an
+outage ended, only the retry, at the backoff of a failed item, tries again.
+One that stopped at the per-pass cap goes on in the next pass. A key error
+halts them until a restart or until they are switched off and on.
+
 Between passes the loop backs up the store once a day; a failed backup is
 retried after `BACKUP_RETRY_INTERVAL`, not on every iteration. The last
 backup's time comes from the backup files, so it survives a restart.
@@ -80,7 +90,7 @@ from http import HTTPStatus
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shopify_erpnext_connector.availability import (
-    Part,
+    PartsList,
     PartsListUnusable,
     Sellable,
     compute_build_to_order,
@@ -160,6 +170,11 @@ from shopify_erpnext_connector.store import (
     order_settings,
     purge_order_payloads,
     purge_push_history,
+)
+from shopify_erpnext_connector.work_orders import (
+    AttemptEnd,
+    make_work_orders,
+    plan_from_erpnext,
 )
 
 FULL_PASS_INTERVAL = timedelta(hours=1)
@@ -331,11 +346,22 @@ class Worker:
         self._last_order_poll_at: datetime | None = None
         self._order_backoff: dict[str, _Backoff] = {}
         self._time_zone: ZoneInfo | None = None
-        # Each build-to-order Item's parts, rebuilt by every full pass.
-        self._parts_lists: dict[str, tuple[Part, ...]] = {}
+        # Each build-to-order Item's BOM and parts, rebuilt by every full pass.
+        self._parts_lists: dict[str, PartsList] = {}
         # The unmirrored units of the pool's Items when last read.
         self._pool_unmirrored: dict[str, int] | None = None
         self._orders_read_at: datetime | None = None
+        # When Work Orders are tried again after an attempt an outage ended.
+        self._work_orders_backoff: _Backoff | None = None
+        # Whether the last attempt stopped at the per-pass cap.
+        self._work_orders_capped = False
+        # Each Sales Order line's attempts in a row without an ERPNext answer.
+        self._work_orders_unanswered: dict[str, int] = {}
+        # When the Work Orders a key error halted were switched on; switching
+        # them off and on again resumes them.
+        self._work_orders_halted: datetime | None = None
+        # When the Work Orders the last attempt saw were switched on.
+        self._work_orders_seen: datetime | None = None
         self._backup_directory = backup_directory(config.store_path)
         self._last_backup_at = last_backup_at(self._backup_directory)
         self._backup_failed_at: datetime | None = None
@@ -365,6 +391,12 @@ class Worker:
         """When the newest store backup was taken; None if there is none."""
         return self._last_backup_at
 
+    @property
+    def work_order_boms(self) -> dict[str, str]:
+        """The default BOM of each bound build-to-order Item with a usable
+        parts list, as the last full pass read them."""
+        return {code: pl.bom for code, pl in self._parts_lists.items()}
+
     def request_pass(
         self,
         *,
@@ -374,7 +406,8 @@ class Worker:
     ) -> int:
         """Ask for a pass to start now; return its ticket for `wait_for_pass`.
 
-        Call with `writer_lock` held. `full` makes it a full pass; `items` are
+        Call with `writer_lock` held. `full` makes it a full pass, with Work
+        Orders due even while they wait to be retried; `items` are
         computed in it even while they wait to be retried. Their failure
         counts stay, so a requested attempt that fails waits longer still.
         `orders` are booked in it with their backoff forgotten: an operator
@@ -385,6 +418,10 @@ class Worker:
             if self._full_pass_backoff is not None:
                 self._full_pass_backoff = replace(
                     self._full_pass_backoff, retry_at=_DUE_AT_ANY_TIME
+                )
+            if self._work_orders_backoff is not None:
+                self._work_orders_backoff = replace(
+                    self._work_orders_backoff, retry_at=_DUE_AT_ANY_TIME
                 )
         for code in items:
             backoff = self._backoff.get(code)
@@ -530,7 +567,7 @@ class Worker:
     def _sync(self, now: datetime, *, full: bool, dry: bool) -> None:
         connection = self._connection
         self._computing = []
-        poll_bins(
+        changed = poll_bins(
             connection,
             self._erpnext,
             self._config.warehouse,
@@ -553,6 +590,7 @@ class Worker:
             # stale push either.
             drop_unbound_pending(connection)
             mark_dirty(connection, list(by_item), now)
+        self._work_orders(now, changed, full=full, dry=dry)
 
         dirty = dirty_items(connection)
         # An unbound variant's Shopify quantity is left alone.
@@ -666,11 +704,87 @@ class Worker:
         for order_id in result.progressed:
             self._order_backoff.pop(order_id, None)
 
+    def _work_orders(
+        self, now: datetime, changed: Collection[str], *, full: bool, dry: bool
+    ) -> None:
+        """Make Work Orders after a Bin change of a build-to-order Item in
+        `changed`, in a full pass, after the switch went on, after an attempt
+        that stopped at the per-pass cap, or when a retry is due."""
+        orders = self._config.orders
+        if orders is None or not self._parts_lists:
+            return
+        settings = order_settings(self._connection)
+        if settings.mode is not OrderMode.ON or settings.work_orders_since is None:
+            return
+        since = settings.work_orders_since
+        if self._work_orders_halted == since:
+            return
+        self._work_orders_halted = None
+        switched = since != self._work_orders_seen
+        backoff = self._work_orders_backoff
+        if backoff is not None:
+            due = switched or backoff.retry_at <= now
+        else:
+            due = (
+                full
+                or switched
+                or self._work_orders_capped
+                or not set(self._parts_lists).isdisjoint(changed)
+            )
+        if not due:
+            return
+        self._work_orders_seen = since
+        boms = self.work_order_boms
+        try:
+            plan, found = plan_from_erpnext(
+                self._connection, self._erpnext, boms, self._config.warehouse
+            )
+            attempt = make_work_orders(
+                self._connection,
+                self._erpnext,
+                plan,
+                found,
+                boms,
+                company=orders.company,
+                warehouse=self._config.warehouse,
+                now=now,
+                dry_run=dry,
+                unanswered=self._work_orders_unanswered,
+            )
+        except ErpNextError as error:
+            _log.warning("Work Orders wait for a later pass: %s", error)
+            self._work_orders_backoff = self._next_backoff(backoff, now)
+            return
+        if attempt.end is AttemptEnd.HALTED:
+            self._work_orders_halted = since
+        self._work_orders_capped = attempt.end is AttemptEnd.CAPPED
+        planned = {p.line.line for p in plan.lines} - attempt.answered
+        unanswered = {
+            line: count
+            for line, count in self._work_orders_unanswered.items()
+            if line in planned
+        }
+        for line in attempt.unanswered:
+            unanswered[line] = unanswered.get(line, 0) + 1
+        self._work_orders_unanswered = unanswered
+        self._work_orders_backoff = (
+            self._next_backoff(backoff, now)
+            if attempt.end is AttemptEnd.UNSETTLED
+            else None
+        )
+        for code, units in plan.unassigned.items():
+            _log.info(
+                "%s: no Shopify order line can take %s units of demand;"
+                " no Work Order is made for them",
+                code,
+                units,
+            )
+
     def _rebuild_parts_lists(self, bound: Collection[str], now: datetime) -> None:
         """Read the parts list of each bound Item marked build-to-order."""
         kind = ProblemKind.BUILD_TO_ORDER_UNUSABLE
         flagged = sorted(fetch_build_to_order_items(self._erpnext) & set(bound))
-        lists: dict[str, tuple[Part, ...]] = {}
+        lists: dict[str, PartsList] = {}
         found: list[Problem] = []
         for code in flagged:
             try:
@@ -683,7 +797,7 @@ class Worker:
                     raise
                 reason = f"The connector cannot read its parts list: {error}"
                 found.append(Problem(kind, code, {"Reason": reason}))
-        for code, cycle in in_cycles(lists).items():
+        for code, cycle in in_cycles({c: pl.parts for c, pl in lists.items()}).items():
             del lists[code]
             reason = f"The BOMs of {', '.join(cycle)} use each other as parts"
             found.append(Problem(kind, code, {"Reason": reason}))
@@ -692,7 +806,7 @@ class Worker:
 
     def _pool_items(self) -> set[str]:
         """The build-to-order Items with a parts list and their parts."""
-        parts = {p.item_code for parts in self._parts_lists.values() for p in parts}
+        parts = {p.item_code for pl in self._parts_lists.values() for p in pl.parts}
         return set(self._parts_lists) | parts
 
     def _order_due(self, order_id: str, now: datetime) -> bool:
@@ -758,7 +872,8 @@ class Worker:
                 list(dict.fromkeys([*codes, *sorted(pool)])),
                 self._config.warehouse,
             )
-            pooled = compute_build_to_order(self._parts_lists, bins, demand, by_item)
+            parts = {code: pl.parts for code, pl in self._parts_lists.items()}
+            pooled = compute_build_to_order(parts, bins, demand, by_item)
         self._watch_pool_unmirrored(pool, by_item, bindings, codes, now)
         last_pushed = last_pushed_values(self._connection)
         computed: list[_Computed] = []
