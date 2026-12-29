@@ -22,8 +22,11 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextPermissionError,
     ErpNextTransportError,
     ErpNextValidationError,
+    FrappeErrorDetail,
     HeldDraft,
     Submitted,
+    refusal_code,
+    was_refused,
 )
 from shopify_erpnext_connector.pinning import PinningError
 from shopify_erpnext_connector.retry import MAX_ATTEMPTS
@@ -1048,6 +1051,38 @@ def test_submit_puts_docstatus_on_the_document() -> None:
     assert put.method == "PUT"
     assert put.url.raw_path == b"/api/resource/Sales%20Order/SO-0001"
     assert json.loads(put.content) == {"docstatus": 1}
+
+
+def test_submit_draft_sends_docstatus_alone_and_looks_nothing_up() -> None:
+    recorder = Recorder(httpx.Response(200, json={"data": SUBMITTED}))
+
+    result = make_client(recorder).submit_draft("Sales Order", KEY, "SO-0001")
+
+    assert result == SUBMITTED
+    (put,) = recorder.requests
+    assert (put.method, json.loads(put.content)) == ("PUT", {"docstatus": 1})
+
+
+@pytest.mark.parametrize(
+    ("error", "refused"),
+    [
+        (ErpNextHTTPError("refused", 417, None), True),
+        (ErpNextHTTPError("down", 503, None), False),
+        (ErpNextTransportError("refused connection"), False),
+        (ErpNextError("unexpected"), False),
+    ],
+)
+def test_only_an_answer_below_500_is_a_refusal(
+    error: ErpNextError, refused: bool
+) -> None:
+    assert was_refused(error) is refused
+
+
+def test_a_refusal_code_leaves_out_erpnexts_texts() -> None:
+    detail = FrappeErrorDetail("ValidationError", exception="names a customer")
+
+    assert refusal_code(ErpNextHTTPError("x", 417, detail)) == "417 ValidationError"
+    assert refusal_code(ErpNextHTTPError("x", 403, None)) == "403"
 
 
 def test_found_submitted_document_is_returned_unchecked() -> None:
