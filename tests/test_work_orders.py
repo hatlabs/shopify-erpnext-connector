@@ -1210,8 +1210,8 @@ def own(order: int, qty: float = 1, name: str = "WO-0001") -> WorkOrder:
     return work_order(order, qty, name=name, key=f"key of {name}")
 
 
-def units(found: Sequence[WorkOrderUnits]) -> list[tuple[str, int]]:
-    return [(u.work_order.name, int(u.units)) for u in found]
+def units(found: Sequence[WorkOrderUnits]) -> list[tuple[str, Decimal]]:
+    return [(u.work_order.name, u.units) for u in found]
 
 
 def test_the_connectors_work_orders_cover_before_hand_made_ones() -> None:
