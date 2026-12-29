@@ -10,12 +10,18 @@ No build is booked twice. The shipment's own entries are looked up by key
 before anything is made: a draft for the units still missing is submitted as
 it stands, with any edit a person made, and any other draft is deleted. A
 Work Order with a submitted or cancelled entry for the shipment gets no
-further one, and the units of such entries count against what the shipment
-delivers, so that no other Work Order is booked for them. An entry on the
-order's record that ERPNext no longer has counts as cancelled. Work Orders and
-entries are read before the Bins, so an entry committed in between shows as
-stock. Units in other live drafts are not available, since ERPNext counts them
-as entered.
+further one. The units of a cancelled entry are booked from no other Work Order
+either; an entry on the order's record that ERPNext no longer has counts as
+cancelled. The unit of a submitted entry is in stock or was taken by another
+delivery, and a taken one is booked from another Work Order. Units in other live
+drafts are not available, since ERPNext counts them as entered.
+
+That holds only in this order of reads: Work Orders, entries, Bins and, if there
+is anything to book, the shipment's Delivery Note. A write whose answer was lost
+can commit between any two of them. An entry committed before the Bins are read
+shows as stock. If the Delivery Note was submitted by the time it is read, it may
+have taken its units before the Bins were read, so nothing is booked and the
+shipment is delivered; if not, the units the Bins lack are missing.
 
 An entry ERPNext refuses is left as a draft and named in the shortfall, for a
 person to correct; the other units are still booked. Of ERPNext's reason the
@@ -38,7 +44,7 @@ from decimal import Decimal
 from enum import Enum
 
 from shopify_erpnext_connector.availability import quantity
-from shopify_erpnext_connector.booking import Builds, Shipment
+from shopify_erpnext_connector.booking import Builds, Shipment, document_key
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
     Document,
@@ -68,6 +74,7 @@ from shopify_erpnext_connector.work_orders import (
 STOCK_ENTRY = "Stock Entry"
 # The order record entry of a Manufacture entry booked for a shipment.
 BUILT_RECORD_ACTION = "build booked"
+_DELIVERY_NOTE = "Delivery Note"
 _MANUFACTURE = "Manufacture"
 _MAKE_STOCK_ENTRY = (
     "erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry"
@@ -234,10 +241,12 @@ class _Found:
     cover: ShortfallCover
     # The shipment's drafts, by the Work Order their key names.
     drafts: Mapping[str, _Entry]
-    # Its submitted and cancelled entries, which are never booked again.
+    # Its submitted and cancelled entries, whose Work Orders get no other.
     settled: tuple[WaitingEntry, ...]
     # Other live drafts on the connector's Work Orders.
     others: tuple[_Entry, ...]
+    # Whether the shipment's Delivery Note is submitted after all.
+    delivered: bool
 
 
 class _Builder:
@@ -257,8 +266,8 @@ class _Builder:
         self._key_prefix = f"{shipment.event}:stock-entry:"
 
     def read(self, *, entries: bool) -> _Found:
-        """The shipment's cover and entries, in the order `read_cover` needs;
-        without `entries` no Stock Entry is read."""
+        """The shipment's cover, entries and Delivery Note, in the order the
+        module docstring gives; without `entries` only the cover."""
         work_orders = fetch_open_work_orders(
             self._erpnext, list(self._shipment.delivered), self._warehouse
         )
@@ -274,9 +283,10 @@ class _Builder:
             taken[str(other.work_order)] += other.qty
         spent = {entry.work_order for entry in settled}
         taken |= {w.name: w.remaining for w in work_orders if w.name in spent}
-        booked: defaultdict[str, Decimal] = defaultdict(Decimal)
+        cancelled: defaultdict[str, Decimal] = defaultdict(Decimal)
         for entry in settled:
-            booked[entry.item_code] += entry.qty
+            if entry.state is EntryState.CANCELLED:
+                cancelled[entry.item_code] += entry.qty
         cover = read_cover(
             self._connection,
             self._erpnext,
@@ -284,14 +294,22 @@ class _Builder:
             self._shipment,
             work_orders,
             taken=taken,
-            booked=booked,
+            cancelled_builds=cancelled,
         )
         drafts = {w: e for w, e in own.items() if e.docstatus == _DRAFT}
-        return _Found(cover, drafts, settled, others)
+        delivered = entries and bool(cover.builds) and self._delivered()
+        return _Found(cover, drafts, settled, others, delivered)
+
+    def _delivered(self) -> bool:
+        key = document_key(self._shipment.event, _DELIVERY_NOTE)
+        note = self._erpnext.find_by_key(_DELIVERY_NOTE, key)
+        return note is not None and note.get("docstatus") == _SUBMITTED
 
     def book(self, found: _Found) -> Builds:
         cover = found.cover
         self._record_unrecorded(found.settled)
+        if found.delivered:
+            return Builds({}, draft_left=bool(found.drafts), delivered=True)
         due = {build.work_order.name: build for build in cover.builds}
         drafts = dict(found.drafts)
         for work_order, draft in found.drafts.items():

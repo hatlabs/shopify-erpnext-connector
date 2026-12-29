@@ -410,14 +410,17 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "or deleted. Units freed by deleting it are booked by the next "
             "retry, unless the connector already booked part of that Work "
             "Order for this shipment: it books no second entry against it, "
-            "and the shipment waits until stock holds the units. "
+            "so they must come from stock or another Work Order. "
             'One in state "cancelled" was cancelled or deleted '
             'after it was booked, and one in state "booked before" was '
             "booked for this shipment by an earlier try, while its Item is "
-            "still short: the connector books neither again for this "
-            "shipment, whose Delivery Note goes through once stock holds the "
-            "units. order-rerun retries at once instead of at the next "
-            "interval."
+            "still short, as when another Delivery Note took the unit. The "
+            "connector books neither Work Order again for this shipment. It "
+            "books the units of a cancelled entry from no other Work Order "
+            "either, but those of one booked before from its other open Work "
+            "Orders, once their own orders do not need them. The Delivery "
+            "Note goes through once stock holds the units. order-rerun "
+            "retries at once instead of at the next interval."
         ),
         rerun=True,
     ),

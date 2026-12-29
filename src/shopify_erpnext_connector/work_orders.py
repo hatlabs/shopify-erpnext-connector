@@ -540,17 +540,16 @@ def read_cover(
     work_orders: Sequence[WorkOrder],
     *,
     taken: Mapping[str, Decimal],
-    booked: Mapping[str, Decimal],
+    cancelled_builds: Mapping[str, Decimal],
 ) -> ShortfallCover:
     """What `shipment` misses of each item beyond its stock in `warehouse`,
     and which of `work_orders`, the open ones, cover it (`cover_shortfall`).
 
-    `booked` gives the units of each item already built for the shipment: its
-    builds never exceed what it delivers.
+    `cancelled_builds` gives the units of each item whose build for the
+    shipment a person cancelled: they are not built again.
 
-    `work_orders`, `taken` and `booked` must have been read before this reads
-    the lines and then the Bins: a Manufacture entry booked in between then
-    shows as stock, not as a short item with an open Work Order.
+    `work_orders`, `taken` and `cancelled_builds` must have been read before
+    this reads the lines and then the Bins, as `manufacture` explains.
     """
     delivered = shipment.delivered
     codes = sorted(delivered)
@@ -579,7 +578,7 @@ def read_cover(
         shipped={row.name for row, _ in shipment.rows},
         taken=taken,
         bookable={
-            code: max(Decimal(0), qty - booked.get(code, Decimal(0)))
+            code: max(Decimal(0), qty - cancelled_builds.get(code, Decimal(0)))
             for code, qty in delivered.items()
         },
     )

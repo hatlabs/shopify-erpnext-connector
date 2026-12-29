@@ -1082,8 +1082,9 @@ def test_an_unrecorded_entry_of_a_still_short_shipment_is_recorded(
     shop: Shop,
 ) -> None:
     lost(shop, "submit", ENTRY, late=True)
-    # Another order took the unit before the next try.
+    # Another order took the unit before the next try, and none is spare.
     shop.erpnext.bins[X] = 0
+    shop.erpnext.cancel("Work Order", shop.work_order("SO-0001-I1")["name"])
 
     shop.step()
 
@@ -1104,16 +1105,123 @@ def test_an_unrecorded_entry_of_a_withdrawn_shipment_is_recorded(
     assert shop.delivered() == 0
 
 
-def test_a_built_unit_another_order_took_is_not_built_again(shop: Shop) -> None:
+def test_a_built_unit_another_order_took_is_replaced_from_a_spare_work_order(
+    shop: Shop,
+) -> None:
     lost(shop, "submit", NOTE, late=False)
     shop.erpnext.bins[X] = 0
 
     shop.step()
 
-    assert [qty for _, qty in shop.entries()] == [1]
+    own, spare = shop.work_order("SO-0002-I1"), shop.work_order("SO-0001-I1")
+    assert shop.entries() == [(own["name"], 1), (spare["name"], 1)]
+    assert len(shop.built()) == 2
+    assert shop.delivered() == 1
+    assert shop.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+
+
+def test_a_built_unit_another_order_took_leaves_a_needed_work_order_alone(
+    shop: Shop,
+) -> None:
+    shop.order(OTHER, (1, 1))
+    shop.order(ORDER, (1, 1))
+    own = shop.work_order("SO-0002-I1")["name"]
+    shop.erpnext.lost_submits[NOTE] = 1
+    shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+    shop.erpnext.bins[X] = 0
+
+    shop.step()
+
+    assert shop.entries() == [(own, 1)]
     details = shop.shortfall().details
     assert details[UNCOVERED_CONTEXT] == f"{X}: 1"
     assert details[ENTRIES_CONTEXT].endswith(": booked before")
+
+
+def test_an_order_that_shipped_a_waiting_orders_unit_gives_it_its_work_order(
+    shop: Shop,
+) -> None:
+    shop.order(ORDER, (1, 1), (2, 1))
+    shop.order(OTHER, (1, 1))
+    shop.erpnext.shortages.add(OTHER_PART)
+    shop.ship(ORDER, shipped(1, [(1, 1), (2, 1)], at=shop.at))
+    first, second = shop.work_order("SO-0001-I1"), shop.work_order("SO-0002-I1")
+    assert shop.entries() == [(first["name"], 1)]
+    # The other order ships that unit, and leaves its own Work Order open.
+    shop.ship(OTHER, shipped(2, [(1, 1)], at=shop.at))
+    assert shop.delivered() == 1
+    assert shop.entries() == [(first["name"], 1)]
+    shop.erpnext.shortages.clear()
+
+    shop.step()
+
+    third = shop.work_order("SO-0001-I2")
+    assert sorted(map(str, (w for w, _ in shop.entries()))) == sorted(
+        str(w["name"]) for w in (first, second, third)
+    )
+    assert shop.delivered() == 2
+    assert shop.erpnext.bins[X] == shop.erpnext.bins[Y] == 0
+
+
+@pytest.mark.parametrize(
+    ("entry_at", "note_at"),
+    [
+        ("Work Order", "Work Order"),
+        ("Work Order", "Stock Entry"),
+        ("Work Order", "Bin"),
+        # The entry is read as a draft, and found submitted once delivered.
+        ("Bin", "Bin"),
+    ],
+)
+def test_a_delivery_note_committed_during_the_reads_gets_no_second_build(
+    shop: Shop, entry_at: str, note_at: str
+) -> None:
+    """The submits of the entry and then of the Delivery Note, each unanswered
+    in an earlier try, commit while the next try reads what is missing."""
+    shop.order(OTHER, (1, 1))
+    shop.order(ORDER, (1, 1))
+    shop.cancelled_in_shopify(OTHER)
+    shop.erpnext.bins[X] = 1
+    shop.erpnext.lost_submits[NOTE] = 1
+    shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+    # Another order takes the unit.
+    shop.erpnext.bins[X] = 0
+    shop.erpnext.lost_submits[ENTRY] = 1
+    shop.step()
+    refused = shop.erpnext.writes.count(("submit", NOTE))
+
+    def commit() -> None:
+        if shop.erpnext.writes.count(("submit", NOTE)) == refused:
+            return
+        last = shop.erpnext.requests[-1]
+        if last == ("GET", entry_at):
+            shop.erpnext.commit_late_submits(ENTRY)
+        if last == ("GET", note_at):
+            shop.erpnext.hold = None
+            shop.erpnext.commit_late_submits(NOTE)
+
+    shop.erpnext.hold = commit
+
+    shop.step()
+
+    booked_once(shop)
+    assert shop.erpnext.bins[X] == 0
+
+
+def test_a_shortfall_nothing_can_be_booked_for_reads_no_delivery_note(
+    shop: Shop,
+) -> None:
+    shop.order(ORDER, (1, 1))
+    shop.erpnext.cancel("Work Order", shop.work_order("SO-0001-I1")["name"])
+
+    shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+
+    after_the_bins = []
+    for request in reversed(shop.erpnext.requests):
+        if request == ("GET", "Bin"):
+            break
+        after_the_bins.append(request)
+    assert ("GET", NOTE) not in after_the_bins
 
 
 def test_a_work_order_booked_for_a_shipment_gives_it_no_second_entry(

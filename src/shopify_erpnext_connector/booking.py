@@ -1713,8 +1713,9 @@ class Shipment:
 class Builds:
     """What booking a shipment's missing units came to: the context its stock
     shortfall shows, the Manufacture entries booked, ERPNext's texts on those
-    it refused, whether the shipment has a draft left, the drafts deleted, and
-    each Work Order whose entry is refused, blocked or cancelled, with which."""
+    it refused, whether the shipment has a draft left, the drafts deleted,
+    each Work Order whose entry is refused, blocked or cancelled, with which,
+    and whether the Delivery Note was found submitted, so that none is missing."""
 
     context: Mapping[str, str]
     booked: tuple[str, ...] = ()
@@ -1722,6 +1723,7 @@ class Builds:
     draft_left: bool = False
     deleted: tuple[str, ...] = ()
     held_up: tuple[str, ...] = ()
+    delivered: bool = False
 
 
 # Books the Manufacture entries for the units a shipment refused for too
@@ -2902,7 +2904,7 @@ class _Booking:
                         order.order_id, event.key, sales_order.name, tuple(allocated)
                     )
                 )
-            if builds.booked:
+            if builds.booked or builds.delivered:
                 short = self._submit_delivery(key, body)
             if short is not None:
                 reason = (

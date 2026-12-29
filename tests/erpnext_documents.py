@@ -765,6 +765,15 @@ class FakeDocuments:
             self._submit(doctype, doc)
         return _ok("data", doc)
 
+    def commit_late_submits(self, doctype: str) -> None:
+        """Commit only the submits of `doctype` that `lost_submits` answered
+        500."""
+        held = [doc for of, doc in self.held_submits if of == doctype]
+        self.held_submits = [h for h in self.held_submits if h[0] != doctype]
+        for doc in held:
+            doc["docstatus"] = _SUBMITTED
+            self._submit(doctype, doc)
+
     def commit_late(self) -> None:
         """Commit the inserts `lost_inserts` and the submits `lost_submits`
         answered 500."""
