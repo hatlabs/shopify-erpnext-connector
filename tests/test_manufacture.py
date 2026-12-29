@@ -522,6 +522,19 @@ def test_a_draft_for_another_quantity_is_replaced(shop: Shop) -> None:
     assert shop.delivered() == 1
 
 
+def test_a_refused_draft_of_a_stopped_work_order_is_deleted(shop: Shop) -> None:
+    draft = refused_draft(shop)
+    shop.erpnext.set_work_order(draft["work_order"], status="Stopped")
+
+    shop.step()
+
+    assert shop.erpnext.of(ENTRY) == []
+    details = shop.shortfall().details
+    assert details[UNCOVERED_CONTEXT] == f"{X}: 1"
+    assert ENTRIES_CONTEXT not in details
+    assert shop.delivered() == 0
+
+
 @pytest.mark.parametrize("status", [400, 417])
 def test_a_draft_erpnext_will_not_delete_stops_the_bookings(
     shop: Shop, status: int
@@ -550,6 +563,8 @@ def test_a_draft_erpnext_will_not_delete_stops_the_bookings(
         {"fg_completed_qty": 2},
         {"purpose": "Material Transfer for Manufacture"},
         {"items": []},
+        {"items": [{"item_code": Y, "qty": 1, "is_finished_item": 1}]},
+        {"items": [{"item_code": X, "qty": 2, "is_finished_item": 1}]},
     ],
 )
 def test_an_answer_for_something_else_is_not_inserted(
@@ -1162,6 +1177,26 @@ def test_an_outage_reading_entries_leaves_the_shipment_pending(
     assert result.ended
     assert shop.erpnext.of(ENTRY) == []
     assert shop.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+
+
+@pytest.mark.parametrize("outage", ["make_fails", "make_unreachable"])
+def test_an_outage_making_the_entry_leaves_the_shipment_pending(
+    shop: Shop, outage: str
+) -> None:
+    shop.order(ORDER, (1, 1))
+    setattr(shop.erpnext, outage, True)
+
+    result = shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+
+    assert result.ended
+    assert shop.statuses()[fulfillment_key(1)] is EventStatus.PENDING
+    assert shop.erpnext.of(ENTRY) == []
+    assert shop.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+
+    setattr(shop.erpnext, outage, False)
+    shop.step()
+
+    booked_once(shop)
 
 
 def test_entries_erpnext_refuses_to_list_book_nothing(shop: Shop) -> None:

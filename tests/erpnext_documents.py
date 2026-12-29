@@ -143,7 +143,9 @@ class FakeDocuments:
     and a Delivery Note beyond them is refused. `lost_inserts` answers the
     next inserts of a doctype 500 and holds them until `commit_late`.
     `made_entries` lists the Work Order and quantity of each
-    `make_stock_entry` call, whose answers `made_changes` updates.
+    `make_stock_entry` call, whose answers `made_changes` updates; with
+    `make_fails` such a call answers 503, and with `make_unreachable` it
+    fails to connect.
     `before_write`, if set, runs before a write is applied, given its action
     and doctype, as another user's write would.
     With `down` every request answers 503, and lists of the doctypes in
@@ -201,6 +203,8 @@ class FakeDocuments:
     operating_cost_account: str | None = "Operating Costs - EX"
     made_entries: list[tuple[str, float]] = field(default_factory=list)
     made_changes: Document = field(default_factory=dict)
+    make_fails: bool = False
+    make_unreachable: bool = False
     before_write: Callable[[str, str], None] | None = None
     down: bool = False
     failing_lists: set[str] = field(default_factory=set)
@@ -280,6 +284,10 @@ class FakeDocuments:
         if path.endswith(_UPDATE_ITEMS):
             return self._update_items(json.loads(request.content))
         if path.endswith(_MAKE_STOCK_ENTRY):
+            if self.make_fails:
+                return httpx.Response(503, json={})
+            if self.make_unreachable:
+                raise httpx.ConnectError("connection refused", request=request)
             return self._make_stock_entry(json.loads(request.content))
         doctype = _doctype(path)
         name = _name(path)
