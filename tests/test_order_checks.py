@@ -26,7 +26,7 @@ ORDERS = make_orders_config()
 # Company, Cost Center, Customer Group, Customer, Account and Item.
 MASTER_DOCTYPES = 6
 # One metadata read per doctype carrying connector_key.
-KEYED_DOCTYPES = 7
+KEYED_DOCTYPES = 8
 
 
 def client_of(erpnext: FakeErpNext) -> ErpNextClient:
@@ -69,6 +69,7 @@ def test_custom_fields_cover_every_document_the_connector_writes() -> None:
         if CONNECTOR_KEY_FIELD in fields
     } == {
         "Work Order",
+        "Stock Entry",
         "Sales Order",
         "Sales Invoice",
         "Payment Entry",
@@ -90,6 +91,7 @@ def test_custom_fields_cover_every_document_the_connector_writes() -> None:
         ("Sales Order", CONNECTOR_KEY_FIELD),
         ("Address", CONNECTOR_KEY_FIELD),
         ("Work Order", CONNECTOR_KEY_FIELD),
+        ("Stock Entry", CONNECTOR_KEY_FIELD),
         ("Delivery Note", "shopify_fulfillment_id"),
         ("Customer", "shopify_customer_id"),
     ],

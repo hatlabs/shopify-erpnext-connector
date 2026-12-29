@@ -71,7 +71,8 @@ def test_a_fresh_site_gets_every_field_with_its_properties() -> None:
     assert [(b["dt"], b["fieldname"]) for b in site.inserts] == ALL_FIELDS
 
 
-def test_work_order_key_is_made_like_every_other_key() -> None:
+@pytest.mark.parametrize("doctype", ["Work Order", "Stock Entry"])
+def test_manufacturing_keys_are_made_like_every_other_key(doctype: str) -> None:
     site = FakeSite()
 
     run(site)
@@ -81,7 +82,7 @@ def test_work_order_key_is_made_like_every_other_key() -> None:
         for body in site.inserts
         if body["fieldname"] == CONNECTOR_KEY_FIELD
     }
-    assert keys["Work Order"] == keys["Sales Order"]
+    assert keys[doctype] == keys["Sales Order"]
 
 
 def test_build_to_order_is_an_editable_check_defaulting_to_off() -> None:

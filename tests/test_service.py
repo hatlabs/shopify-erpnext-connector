@@ -663,18 +663,20 @@ def test_missing_custom_field_refuses_naming_doctype_and_field(
     assert runs == []
 
 
-def test_missing_work_order_key_refuses_naming_create_fields(
+@pytest.mark.parametrize("doctype", ["Work Order", "Stock Entry"])
+def test_missing_manufacturing_key_refuses_naming_create_fields(
     orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
     capsys: pytest.CaptureFixture[str],
+    doctype: str,
 ) -> None:
     shopify, erpnext, runs = orders_setup
-    erpnext.fields["Work Order"].remove(CONNECTOR_KEY_FIELD)
+    erpnext.fields[doctype].remove(CONNECTOR_KEY_FIELD)
 
     assert serve_orders(shopify, erpnext) == os.EX_CONFIG
 
     err = capsys.readouterr().err
     assert err.splitlines()[-1].startswith("configuration error: ")
-    assert f"field {CONNECTOR_KEY_FIELD} on Work Order" in err
+    assert f"field {CONNECTOR_KEY_FIELD} on {doctype}" in err
     assert "create-fields" in err
     assert runs == []
 
