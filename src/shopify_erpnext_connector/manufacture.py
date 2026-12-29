@@ -159,6 +159,17 @@ class Shortfall:
             context[ENTRIES_CONTEXT] = "; ".join(e.describe() for e in entries)
         return context
 
+    def held_up(self) -> tuple[str, ...]:
+        """Each Work Order whose entry is refused, blocked or cancelled, with
+        which: what is emailed when new. A booked entry is left out, since it
+        waits for no person, and so is what differs between tries of one entry:
+        its name, quantity, error and short part."""
+        return tuple(
+            f"{entry.work_order}: {entry.state.value}"
+            for entry in self.entries
+            if entry.state is not EntryState.BOOKED
+        )
+
 
 @dataclass(frozen=True)
 class _Entry:
@@ -559,6 +570,7 @@ class _Builder:
             tuple(booked),
             tuple(e.refusal for e in refused if e.refusal is not None),
             draft_left=any(e.name is not None for e in refused),
+            held_up=shortfall.held_up(),
         )
 
     def _recorded(self) -> list[Mapping[str, object]]:

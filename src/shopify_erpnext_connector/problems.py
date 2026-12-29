@@ -38,6 +38,9 @@ SHORT_ITEMS_CONTEXT = "Short items"
 COVERED_BY_CONTEXT = "Covered by Work Orders"
 UNCOVERED_CONTEXT = "Not covered by open Work Orders"
 ENTRIES_CONTEXT = "Manufacture entries"
+# The detail of a stock shortfall naming each Work Order whose Manufacture
+# entry was refused, blocked or cancelled since the problem opened.
+HELD_UP_DETAIL = "Builds held up so far"
 
 
 class ProblemKind(StrEnum):

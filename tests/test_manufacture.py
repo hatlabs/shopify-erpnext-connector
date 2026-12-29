@@ -32,11 +32,14 @@ from shopify_erpnext_connector.manufacture import (
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
     ENTRIES_CONTEXT,
+    HELD_UP_DETAIL,
     SHORT_ITEMS_CONTEXT,
     UNCOVERED_CONTEXT,
+    Problem,
     ProblemKind,
     StoredProblem,
     email_due_at,
+    record_delivered,
 )
 from shopify_erpnext_connector.work_orders import make_work_orders, plan_from_erpnext
 
@@ -573,6 +576,156 @@ def test_an_answer_with_two_finished_items_is_not_inserted(shop: Shop) -> None:
     shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
 
     assert ("insert", ENTRY) not in shop.erpnext.writes
+
+
+# When a held-up build is emailed
+
+
+def emailed(shop: Shop) -> StoredProblem:
+    """The shortfall, whose pending email is now delivered."""
+    problem = shop.shortfall()
+    assert problem.email_pending
+    record_delivered(shop.store, problem)
+    return problem
+
+
+def shipped_before_its_work_order(shop: Shop) -> None:
+    """Order 1001's shipment, emailed as short before its Work Order exists."""
+    shop.place(ORDER, [product_sale(1, 1, "10.00")])
+    shop.step()
+    shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+    assert HELD_UP_DETAIL not in emailed(shop).details
+    shop.make_work_orders()
+
+
+def test_a_build_refused_after_the_shortfalls_email_is_emailed_once(
+    shop: Shop,
+) -> None:
+    shipped_before_its_work_order(shop)
+    shop.erpnext.shortages.add(PART)
+
+    shop.step()
+
+    name = shop.work_order("SO-0001-I1")["name"]
+    assert email_due_at(shop.shortfall(), ORDERS) is None
+    assert emailed(shop).details[HELD_UP_DETAIL] == f"{name}: refused"
+
+    shop.step()
+    assert not shop.shortfall().email_pending
+
+
+def test_a_draft_blocking_after_the_shortfalls_email_is_emailed_once(
+    shop: Shop,
+) -> None:
+    shipped_before_its_work_order(shop)
+    name = shop.work_order("SO-0001-I1")["name"]
+    shop.erpnext.book_by_hand(name, submit=False)
+
+    shop.step()
+
+    assert emailed(shop).details[HELD_UP_DETAIL] == f"{name}: another draft"
+    shop.step()
+    assert not shop.shortfall().email_pending
+
+
+def test_an_entry_cancelled_after_the_shortfalls_email_is_emailed_once(
+    shop: Shop,
+) -> None:
+    shop.order(ORDER, (1, 1), (2, 1))
+    shop.erpnext.cancel("Work Order", shop.work_order("SO-0001-I2")["name"])
+    shop.ship(ORDER, shipped(1, [(1, 1), (2, 1)], at=shop.at))
+    emailed(shop)
+    (entry,) = shop.erpnext.submitted(ENTRY)
+    shop.erpnext.cancel(ENTRY, entry["name"])
+
+    shop.step()
+
+    held_up = emailed(shop).details[HELD_UP_DETAIL]
+    assert held_up == f"{entry['work_order']}: cancelled"
+    shop.step()
+    assert not shop.shortfall().email_pending
+
+
+def test_a_try_that_cannot_read_the_entries_repeats_no_email(shop: Shop) -> None:
+    refused_draft(shop)
+    held_up = emailed(shop).details[HELD_UP_DETAIL]
+
+    for refused in (True, False, True, False):
+        lists = shop.erpnext.refused_lists
+        (lists.add if refused else lists.discard)(ENTRY)
+        shop.step()
+
+        problem = shop.shortfall()
+        assert problem.details[UNCOVERED_CONTEXT].startswith("unknown") is refused
+        assert problem.details[HELD_UP_DETAIL] == held_up
+        assert not problem.email_pending
+
+
+def test_a_changed_reason_or_draft_of_a_refusal_repeats_no_email(
+    shop: Shop,
+) -> None:
+    shop.order(ORDER, (1, 2))
+    shop.erpnext.shortages.add(PART)
+    shop.ship(ORDER, shipped(1, [(1, 2)], at=shop.at))
+    before = emailed(shop).details[ENTRIES_CONTEXT]
+    # Another quantity in a new draft, refused for another reason.
+    shop.erpnext.bins[X] = 1
+    shop.erpnext.operating_cost_account = None
+
+    shop.step()
+
+    problem = shop.shortfall()
+    assert problem.details[ENTRIES_CONTEXT] != before
+    assert not problem.email_pending
+
+
+def test_each_new_state_of_a_build_is_emailed_once(shop: Shop) -> None:
+    draft = refused_draft(shop)
+    emailed(shop)
+    name = draft["work_order"]
+    # A person deletes the draft and makes one of their own.
+    shop.erpnext.docs[ENTRY].remove(draft)
+    own = shop.erpnext.book_by_hand(name, submit=False)
+    shop.step()
+    held_up = emailed(shop).details[HELD_UP_DETAIL]
+    assert held_up == f"{name}: another draft; {name}: refused"
+
+    # Without theirs, the connector's is refused as before.
+    shop.erpnext.docs[ENTRY].remove(own)
+    shop.step()
+
+    problem = shop.shortfall()
+    assert ": refused" in problem.details[ENTRIES_CONTEXT]
+    assert not problem.email_pending
+
+
+def test_a_unit_booked_before_is_no_new_email(shop: Shop) -> None:
+    shop.order(ORDER, (1, 1), (2, 1))
+    shop.erpnext.cancel("Work Order", shop.work_order("SO-0001-I2")["name"])
+    shop.ship(ORDER, shipped(1, [(1, 1), (2, 1)], at=shop.at))
+    emailed(shop)
+    shop.erpnext.bins[X] = 0
+
+    shop.step()
+
+    problem = shop.shortfall()
+    assert "booked before" in problem.details[ENTRIES_CONTEXT]
+    assert HELD_UP_DETAIL not in problem.details
+    assert not problem.email_pending
+
+
+def test_a_shortfall_without_a_held_up_build_keeps_its_fingerprint(
+    shop: Shop,
+) -> None:
+    shop.order(ORDER, (1, 1))
+    shop.erpnext.cancel("Work Order", shop.work_order("SO-0001-I1")["name"])
+    shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+
+    problem = shop.shortfall()
+
+    details = {k: problem.details[k] for k in ("Order", "Event", "Reason")}
+    expected = Problem(problem.kind, problem.subject, details)
+    assert problem.fingerprint == expected.fingerprint
 
 
 # Other people's entries

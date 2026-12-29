@@ -387,7 +387,10 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "Manufacture entries each entry that holds the shipment up, as "
             "its name, its Work Order, the Item and quantity it makes, its "
             "state, ERPNext's error type and the part short of stock, if "
-            "ERPNext named one."
+            "ERPNext named one. Builds held up so far lists each Work Order "
+            "whose entry was refused, blocked by another draft or cancelled "
+            "since this problem opened, settled ones included; a new one "
+            "sends this email again."
         ),
         how_it_resolves=(
             "The connector keeps its draft Delivery Note and retries at "

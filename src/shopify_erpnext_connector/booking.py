@@ -122,8 +122,10 @@ from shopify_erpnext_connector.intake import (
 )
 from shopify_erpnext_connector.problems import (
     EVENT_KEY_DETAIL,
+    HELD_UP_DETAIL,
     Problem,
     ProblemKind,
+    get_problem,
     record_check,
     record_found,
 )
@@ -1711,14 +1713,15 @@ class Shipment:
 class Builds:
     """What booking a shipment's missing units came to: the context its stock
     shortfall shows, the Manufacture entries booked, ERPNext's texts on those
-    it refused, whether the shipment has a draft left, and the drafts
-    deleted."""
+    it refused, whether the shipment has a draft left, the drafts deleted, and
+    each Work Order whose entry is refused, blocked or cancelled, with which."""
 
     context: Mapping[str, str]
     booked: tuple[str, ...] = ()
     refusals: tuple[FrappeErrorDetail, ...] = ()
     draft_left: bool = False
     deleted: tuple[str, ...] = ()
+    held_up: tuple[str, ...] = ()
 
 
 # Books the Manufacture entries for the units a shipment refused for too
@@ -1736,10 +1739,12 @@ class _Shortfall(BookingBlocked):
         reasons: Sequence[str],
         details: Sequence[FrappeErrorDetail],
         context: Mapping[str, str],
+        held_up: Collection[str],
     ) -> None:
         super().__init__(reasons)
         self.details = details
         self.context = context
+        self.held_up = held_up
 
 
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
@@ -1764,6 +1769,7 @@ _NAMED_ON_HALT = frozenset(
     {"Sales Order", "Sales Invoice", "Payment Entry", _DELIVERY_NOTE, "Stock Entry"}
 )
 HALTED_ON_CONTEXT = "Halted on"
+_HELD_UP_SEPARATOR = "; "
 # An Address's identity first, then the fields that say where it is.
 _ADDRESS_FIELDS = (
     "name",
@@ -2903,7 +2909,12 @@ class _Booking:
                     "ERPNext has too little stock to submit the Delivery Note"
                     f" {name} ({_NEGATIVE_STOCK})"
                 )
-                raise _Shortfall([reason], [short, *builds.refusals], builds.context)
+                raise _Shortfall(
+                    [reason],
+                    [short, *builds.refusals],
+                    builds.context,
+                    builds.held_up,
+                )
             tried = builds.draft_left
         if tried:
             detail |= self._clear_builds(event, order)
@@ -3197,6 +3208,7 @@ class _Booking:
                 details=short.details,
                 short=True,
                 context=short.context,
+                held_up=short.held_up,
             )
             return _Outcome.FAILED
         except BookingBlocked as blocked:
@@ -3685,11 +3697,13 @@ class _Booking:
         details: Sequence[FrappeErrorDetail] = (),
         halted_on: str = "",
         context: Mapping[str, str] | None = None,
+        held_up: Collection[str] = (),
     ) -> None:
         """Fail the event. A halt replaces every failure the order had, which
         said the connector would retry; another failure replaces its stream's
         failure of the other kind. `halted_on` names the documents a halt is
-        about; `context` is added to its problem's."""
+        about; `context` is added to its problem's, and `held_up` to the
+        builds a shortfall names as held up."""
         action = "would block" if self._dry else "failed"
         entry: dict[str, object] = {
             "event": event.key,
@@ -3729,6 +3743,7 @@ class _Booking:
                 identifiers,
                 halt=halt,
                 short=short,
+                held_up=self._held_up_so_far(order, held_up) if short else (),
             )
             if not self._dry:
                 record_found(self._connection, [problem], self._now)
@@ -3744,6 +3759,24 @@ class _Booking:
                         self._connection, kind, [], self._now, checked={order.order_id}
                     )
         _log.warning("order %s: %s %s", order.order_id, event.key, "; ".join(reasons))
+
+    def _held_up_so_far(
+        self, order: StoredOrder, held_up: Collection[str]
+    ) -> list[str]:
+        """`held_up` and what the order's open shortfall already names. None
+        is dropped while the problem is open: its fingerprint then changes
+        only for a new one, and not when a try that could not read the entries
+        is followed by one that could."""
+        stored = get_problem(
+            self._connection, ProblemKind.ORDER_STOCK_SHORTFALL, order.order_id
+        )
+        named = (
+            stored.details.get(HELD_UP_DETAIL)
+            if stored is not None and stored.resolved_at is None
+            else None
+        )
+        before = named.split(_HELD_UP_SEPARATOR) if named else []
+        return sorted({*before, *held_up})
 
     def _recorded(
         self,
@@ -3809,6 +3842,7 @@ def _problem(
     *,
     halt: bool = False,
     short: bool = False,
+    held_up: Sequence[str] = (),
 ) -> Problem:
     """The failed event's problem. `identifiers` are shown, for the skip
     command and the reader, but not fingerprinted: adding one emails no
@@ -3820,6 +3854,8 @@ def _problem(
     }
     if documents:
         details["In ERPNext so far"] = ", ".join(documents)
+    if held_up:
+        details[HELD_UP_DETAIL] = _HELD_UP_SEPARATOR.join(held_up)
     if halt:
         kind = ProblemKind.ORDER_EVENT_HALTED
     elif short:
