@@ -8,7 +8,7 @@ Commands below are the [operator CLI](operations.md#operator-cli). A command tha
 
 ### Dry-run
 
-In **dry-run** each pass computes every value it would push and records it, but writes nothing to Shopify. Nothing else changes: problems are recorded and emailed as usual, except that pushes are not checked for staleness.
+In **dry-run** each pass computes every value it would push and records it, but writes nothing to Shopify. With [Work Orders](#work-orders) switched on, it also makes no Work Orders and books no Manufacture entries. Nothing else changes: orders are booked as the order mode says, and problems are recorded and emailed as usual, except that pushes are not checked for staleness.
 
 1. Wait for the first full pass. `status` shows `Last full pass` once one has completed; until then passes only poll ERPNext.
 2. Run `bindings` and fix what it lists. An **unbound** variant has no SKU, or no Item with its SKU as item code, or only Items whose codes differ from it in case or spacing. An **ambiguous** variant shares its SKU with another variant, or its Item is a template, disabled or not a stock item. A variant **held** after its SKU changed stays unbound until its SKU is restored or an operator accepts the new one with `bindings accept-sku-change`. The connector leaves the Shopify quantity of every variant that is not bound as it is.
@@ -29,7 +29,7 @@ The change takes effect from the next pass, which is a full pass: it recomputes 
 
 The connector sets each value with compare-and-set against the level it just read, so a sale made between its read and its write is not overwritten: the push fails as stale and is recomputed. A value that would raise a level that fell below what the connector last pushed waits up to 60 seconds, since the drop may be a sale Shopify's order search does not show yet; after that it is pushed, so a hand edit in Shopify is still overwritten.
 
-To stop pushing at any time, run `dry-run on`. It takes effect from the next pass, even while a pass is running.
+To stop pushing at any time, run `dry-run on`. It takes effect from the next pass, even while a pass is running. It also stops automatic Work Orders and the Manufacture entries of shipped units: while it is on, a shipment short of finished stock waits.
 
 ## Orders
 
