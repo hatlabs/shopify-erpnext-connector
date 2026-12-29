@@ -43,11 +43,10 @@ import logging
 import sqlite3
 from collections import defaultdict
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from http import HTTPStatus
 
 from shopify_erpnext_connector.availability import (
     ZERO_BIN,
@@ -55,7 +54,7 @@ from shopify_erpnext_connector.availability import (
     fetch_bins,
     quantity,
 )
-from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
+from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER, Shipment
 from shopify_erpnext_connector.closing import (
     FINISHED_WORK_ORDER_STATUSES,
     cancelled_in_shopify,
@@ -70,8 +69,9 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextHTTPError,
     ErpNextKeyCancelledError,
     ErpNextKeyNotStoredError,
-    ErpNextTransportError,
     HeldDraft,
+    refusal_code,
+    was_refused,
 )
 from shopify_erpnext_connector.intake import append_record, order_record
 from shopify_erpnext_connector.numeric import is_number
@@ -381,13 +381,33 @@ def plan_from_erpnext(
 
 
 @dataclass(frozen=True)
+class WorkOrderUnits:
+    """Units of a Work Order's remaining output."""
+
+    work_order: WorkOrder
+    units: Decimal
+
+
+@dataclass(frozen=True)
 class ShortfallCover:
-    """What each short item of a Delivery Note misses, the open Work Orders
-    counted towards it, and what they leave of each item uncovered."""
+    """What each short item of a Delivery Note misses, the units open Work
+    Orders give towards it, and what they leave of each item uncovered.
+
+    `builds` are of the connector's own Work Orders, in the order to book
+    them, and `by_hand` of hand-made ones. `blocked` are the connector's
+    whose taken output an uncovered item could have used.
+    """
 
     short: Mapping[str, Decimal]
-    covering: tuple[str, ...]
-    uncovered: Mapping[str, Decimal]
+    builds: tuple[WorkOrderUnits, ...] = ()
+    by_hand: tuple[WorkOrderUnits, ...] = ()
+    uncovered: Mapping[str, Decimal] = field(default_factory=dict)
+    blocked: tuple[WorkOrder, ...] = ()
+
+    @property
+    def covering(self) -> tuple[str, ...]:
+        units = (*self.builds, *self.by_hand)
+        return tuple(sorted({u.work_order.name for u in units}))
 
     def context(self) -> dict[str, str]:
         """The cover as the shortfall problem's context; none without a
@@ -408,98 +428,134 @@ def cover_shortfall(
     work_orders: Sequence[WorkOrder],
     lines: Sequence[OpenLine],
     cancelled: Collection[str] = (),
+    *,
+    shipped: Collection[str] = (),
+    taken: Mapping[str, Decimal] | None = None,
+    bookable: Mapping[str, Decimal] | None = None,
 ) -> ShortfallCover:
-    """Whether the remaining output of open Work Orders covers what a
-    Delivery Note against `sales_order` is `short` of.
+    """The remaining output of open Work Orders that covers what a Delivery
+    Note against `sales_order` is `short` of.
 
     Those on `sales_order` count in full, as a unit built for the order but
-    not yet booked. Those of other orders count only for what the open
-    `lines` of their order do not need, as their line need takes them, and
-    those of no order, or of an order with no open line, in full. A line of
-    a Shopify order in `cancelled` needs nothing.
+    not yet booked, those of its `shipped` lines first. Those of other orders
+    count only for what the open `lines` of their order do not need, as their
+    line need takes them, and those of no order, or of an order with no open
+    line, in full. A line of a Shopify order in `cancelled` needs nothing.
+    Hand-made Work Orders cover only what the connector's own leave.
+
+    `taken` gives the units of the connector's Work Orders, by name, that are
+    not available, and `bookable` the most its Work Orders may give of an
+    item, by default all that is short.
     """
     lines = _without_cancelled(lines, cancelled)
-    covering: set[str] = set()
+    taken = taken or {}
+    builds: list[WorkOrderUnits] = []
+    by_hand: list[WorkOrderUnits] = []
+    blocked: list[WorkOrder] = []
     uncovered: dict[str, Decimal] = {}
+
+    def available(w: WorkOrder) -> Decimal:
+        used = taken.get(w.name, Decimal(0)) if w.key else Decimal(0)
+        return max(Decimal(0), w.remaining - used)
+
     for code in sorted(short):
-        item_orders = [
-            w for w in work_orders if w.open and w.item_code == code and w.remaining > 0
-        ]
-        own = [w for w in item_orders if w.sales_order == sales_order]
-        others = [w for w in item_orders if w.sales_order != sales_order]
-        other_lines = [
-            line
-            for line in lines
-            if line.item_code == code and line.sales_order != sales_order
-        ]
+        item_orders = sorted(
+            (w for w in work_orders if w.open and w.item_code == code),
+            key=lambda w: (w.line not in shipped, w.name),
+        )
+        needed: defaultdict[str | None, Decimal] = defaultdict(Decimal)
+        for line in lines:
+            if line.item_code == code and line.sales_order != sales_order:
+                needed[line.sales_order] += line.demand
+        # The order's own first, then those of no order, then other orders'.
+        # Any line of an order may need any of its output: the planner counts
+        # it, through the Bin's planned quantity, towards the line that has
+        # none of its own.
+        groups: defaultdict[str | None, list[WorkOrder]] = defaultdict(list)
+        for w in item_orders:
+            groups[w.sales_order].append(w)
+        in_order = sorted(
+            groups, key=lambda o: (o != sales_order, o is not None, o or "")
+        )
+        spare = {
+            order: sum((available(w) for w in groups[order]), Decimal(0))
+            - needed[order]
+            for order in in_order
+        }
+
+        def take(limit: Decimal, found: list[WorkOrderUnits], *, own: bool) -> Decimal:
+            """Add up to `limit` units of the connector's `own` Work Orders,
+            or of hand-made ones, to `found`; how many."""
+            left = limit
+            for order in in_order:
+                for w in groups[order]:
+                    units = min(left, spare[order], available(w))
+                    if (w.key is not None) is own and units > 0:
+                        found.append(WorkOrderUnits(w, units))
+                        spare[order] -= units
+                        left -= units
+            return limit - left
+
         left = short[code]
-        for group, available in [
-            (own, _remaining(own)),
-            *_spare(others, other_lines),
-        ]:
-            if left <= 0:
-                break
-            if available > 0:
-                covering.update(w.name for w in group)
-                left -= available
+        most = left if bookable is None else min(left, bookable[code])
+        left -= take(most, builds, own=True)
+        left -= take(left, by_hand, own=False)
         if left > 0:
             uncovered[code] = left
-    return ShortfallCover(dict(short), tuple(sorted(covering)), uncovered)
+            blocked += [
+                w
+                for order in in_order
+                for w in groups[order]
+                if w.key
+                and taken.get(w.name, 0) > 0
+                and _remaining(groups[order]) > needed[order]
+            ]
+    return ShortfallCover(
+        dict(short), tuple(builds), tuple(by_hand), uncovered, tuple(blocked)
+    )
 
 
-def shortfall_context(
-    connection: sqlite3.Connection,
-    erpnext: ErpNextClient,
-    warehouse: str,
-    sales_order: str,
-    delivered: Mapping[str, Decimal],
-) -> dict[str, str]:
-    """The context of the stock shortfall of a Delivery Note against
-    `sales_order` delivering `delivered` of each item from `warehouse`: what
-    each item misses beyond its stock, and whether open Work Orders into
-    `warehouse` cover it (`cover_shortfall`).
-
-    A transport error or a 5xx propagates, so booking leaves the shortfall
-    as it stood and tries again, as for any outage. A cover ERPNext refused
-    to read or answered unexpectedly is not proven, so it counts as
-    uncovered."""
-    try:
-        cover = _read_cover(connection, erpnext, sales_order, delivered, warehouse)
-    except ErpNextError as error:
-        if isinstance(error, ErpNextTransportError) or (
-            isinstance(error, ErpNextHTTPError) and not _refused(error)
-        ):
-            raise
-        _log.warning("Work Order cover of %s not read: %s", sales_order, error)
-        reason = f"unknown: ERPNext could not be read ({type(error).__name__})"
-        return {UNCOVERED_CONTEXT: reason}
-    return cover.context()
-
-
-def _read_cover(
-    connection: sqlite3.Connection,
-    erpnext: ErpNextClient,
-    sales_order: str,
-    delivered: Mapping[str, Decimal],
-    warehouse: str,
-) -> ShortfallCover:
-    # Work Orders and lines are read before Bins, as `plan_from_erpnext`
-    # does: a Manufacture entry booked in between then shows as stock, not
-    # as a short item with no open Work Order.
-    codes = sorted(delivered)
+def fetch_open_work_orders(
+    erpnext: ErpNextClient, item_codes: Sequence[str], warehouse: str
+) -> list[WorkOrder]:
+    """The open Work Orders for the items into `warehouse`."""
     rows = erpnext.get_list(
         WORK_ORDER,
         fields=_FIELDS,
         filters=[
-            ("production_item", "in", codes),
+            ("production_item", "in", sorted(item_codes)),
             ("fg_warehouse", "=", warehouse),
             ("docstatus", "=", _SUBMITTED),
             ("status", "not in", FINISHED_WORK_ORDER_STATUSES),
         ],
     )
-    work_orders = [_parse(row) for row in rows]
+    return [_parse(row) for row in rows]
+
+
+def read_cover(
+    connection: sqlite3.Connection,
+    erpnext: ErpNextClient,
+    warehouse: str,
+    shipment: Shipment,
+    work_orders: Sequence[WorkOrder],
+    *,
+    taken: Mapping[str, Decimal],
+    booked: Mapping[str, Decimal],
+) -> ShortfallCover:
+    """What `shipment` misses of each item beyond its stock in `warehouse`,
+    and which of `work_orders`, the open ones, cover it (`cover_shortfall`).
+
+    `booked` gives the units of each item already built for the shipment: its
+    builds never exceed what it delivers.
+
+    `work_orders`, `taken` and `booked` must have been read before this reads
+    the lines and then the Bins: a Manufacture entry booked in between then
+    shows as stock, not as a short item with an open Work Order.
+    """
+    delivered = shipment.delivered
+    codes = sorted(delivered)
     # Only another order's Work Orders depend on what its lines need.
-    if any(w.sales_order not in (None, sales_order) for w in work_orders):
+    if any(w.sales_order not in (None, shipment.sales_order) for w in work_orders):
         lines = fetch_open_lines(connection, erpnext, codes, warehouse)
     else:
         lines = []
@@ -509,35 +565,24 @@ def _read_cover(
         for code, qty in delivered.items()
         if (missing := qty - max(Decimal(0), quantity(bins[code].actual))) > 0
     }
-    if not short:
-        return ShortfallCover({}, (), {})
     cancelled = {
         order
         for order in {line.shopify_order_id for line in lines}
         if order is not None and cancelled_in_shopify(connection, order)
     }
-    return cover_shortfall(sales_order, short, work_orders, lines, cancelled)
-
-
-def _spare(
-    work_orders: Sequence[WorkOrder], lines: Sequence[OpenLine]
-) -> list[tuple[list[WorkOrder], Decimal]]:
-    """The open Work Orders of each order with what its lines do not need
-    of their output; those of no order first. Any line of the order may
-    need any of its output: the planner counts it, through the Bin's planned
-    quantity, towards the line that has none of its own."""
-    needed: defaultdict[str | None, Decimal] = defaultdict(Decimal)
-    for line in lines:
-        needed[line.sales_order] += line.demand
-    groups: defaultdict[str | None, list[WorkOrder]] = defaultdict(list)
-    for w in work_orders:
-        groups[w.sales_order].append(w)
-    return [
-        (group, _remaining(group) - needed[order])
-        for order, group in sorted(
-            groups.items(), key=lambda entry: (entry[0] is not None, entry[0] or "")
-        )
-    ]
+    return cover_shortfall(
+        shipment.sales_order,
+        short,
+        work_orders,
+        lines,
+        cancelled,
+        shipped={row.name for row, _ in shipment.rows},
+        taken=taken,
+        bookable={
+            code: max(Decimal(0), qty - booked.get(code, Decimal(0)))
+            for code, qty in delivered.items()
+        },
+    )
 
 
 def _remaining(work_orders: Sequence[WorkOrder]) -> Decimal:
@@ -546,7 +591,7 @@ def _remaining(work_orders: Sequence[WorkOrder]) -> Decimal:
 
 def _quantities(quantities: Mapping[str, Decimal]) -> str:
     return ", ".join(
-        f"{code}: {_number(quantities[code])}" for code in sorted(quantities)
+        f"{code}: {as_number(quantities[code])}" for code in sorted(quantities)
     )
 
 
@@ -656,7 +701,7 @@ def make_work_orders(
             _log.error("automatic Work Orders stopped: %s", error)
             return attempt(AttemptEnd.HALTED)
         except ErpNextError as error:
-            if isinstance(error, ErpNextKeyCancelledError) or _refused(error):
+            if isinstance(error, ErpNextKeyCancelledError) or was_refused(error):
                 maker.refused(planned.line, _refusal(error))
                 continue
             answered.discard(name)
@@ -686,18 +731,9 @@ def _in_turn(
     )
 
 
-def _refused(error: ErpNextError) -> bool:
-    return (
-        isinstance(error, ErpNextHTTPError)
-        and error.status < HTTPStatus.INTERNAL_SERVER_ERROR
-    )
-
-
 def _refusal(error: ErpNextError) -> str:
     if isinstance(error, ErpNextHTTPError):
-        refusal = error.detail.exc_type if error.detail is not None else None
-        what = " ".join(str(part) for part in (error.status, refusal) if part)
-        return f"ERPNext refused the Work Order ({what})"
+        return f"ERPNext refused the Work Order ({refusal_code(error)})"
     return f"The Work Order's connector key is unusable ({type(error).__name__})"
 
 
@@ -784,7 +820,7 @@ class _Maker:
             try:
                 self._erpnext.delete(WORK_ORDER, draft.name)
             except ErpNextError as error:
-                if not _refused(error):
+                if not was_refused(error):
                     raise
                 _log.warning("Work Order draft %s not deleted: %s", draft.name, error)
                 continue
@@ -852,7 +888,7 @@ class _Maker:
         return {
             "production_item": line.item_code,
             "bom_no": self._boms[line.item_code],
-            "qty": _number(qty),
+            "qty": as_number(qty),
             "company": self._company,
             "sales_order": line.sales_order,
             "sales_order_item": line.line,
@@ -957,9 +993,9 @@ def _detail(line: OpenLine, qty: Decimal) -> dict[str, object]:
         "sales order": line.sales_order,
         "line": line.line,
         "item": line.item_code,
-        "qty": _number(qty),
+        "qty": as_number(qty),
     }
 
 
-def _number(value: Decimal) -> int | float:
+def as_number(value: Decimal) -> int | float:
     return int(value) if value == value.to_integral_value() else float(value)

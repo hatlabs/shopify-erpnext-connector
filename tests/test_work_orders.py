@@ -15,7 +15,11 @@ from helpers import ERPNEXT_URL, WAREHOUSE, make_config
 from order_ledger import NOW, add_event, add_order
 
 from shopify_erpnext_connector.availability import BinQuantities
-from shopify_erpnext_connector.booking import UNANSWERED_ALERT_AFTER
+from shopify_erpnext_connector.booking import (
+    UNANSWERED_ALERT_AFTER,
+    OrderRow,
+    Shipment,
+)
 from shopify_erpnext_connector.demand import OpenLine
 from shopify_erpnext_connector.erpnext import (
     Document,
@@ -25,6 +29,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextTransportError,
 )
 from shopify_erpnext_connector.intake import EventStatus, order_record
+from shopify_erpnext_connector.manufacture import book_builds
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
     SHORT_ITEMS_CONTEXT,
@@ -51,12 +56,12 @@ from shopify_erpnext_connector.work_orders import (
     Plan,
     ShortfallCover,
     WorkOrder,
+    WorkOrderUnits,
     cover_shortfall,
     fetch_work_orders,
     make_work_orders,
     plan_from_erpnext,
     plan_work_orders,
-    shortfall_context,
 )
 
 X = "TEST-BTO-X"
@@ -1200,6 +1205,67 @@ def test_every_short_item_must_be_covered() -> None:
     assert found.uncovered == {Y: Decimal(1)}
 
 
+def own(order: int, qty: float = 1, name: str = "WO-0001") -> WorkOrder:
+    """A Work Order the connector made."""
+    return work_order(order, qty, name=name, key=f"key of {name}")
+
+
+def units(found: Sequence[WorkOrderUnits]) -> list[tuple[str, int]]:
+    return [(u.work_order.name, int(u.units)) for u in found]
+
+
+def test_the_connectors_work_orders_cover_before_hand_made_ones() -> None:
+    by_hand = work_order(1, name="WO-0001")
+    spare = own(2, name="WO-0002")
+
+    found = cover({X: 2}, [by_hand, spare], [line(1, 2)])
+
+    assert units(found.builds) == [("WO-0002", 1)]
+    assert units(found.by_hand) == [("WO-0001", 1)]
+    assert found.uncovered == {}
+
+
+def test_a_shared_need_of_another_order_is_left_of_both_kinds() -> None:
+    # SO-0002 needs one of the two units its Work Orders make.
+    found = cover(
+        {X: 2},
+        [own(2, name="WO-0001"), work_order(2, name="WO-0002")],
+        [line(1, 2), line(2)],
+    )
+
+    assert units(found.builds) == [("WO-0001", 1)]
+    assert units(found.by_hand) == []
+    assert found.uncovered == {X: Decimal(1)}
+
+
+def test_taken_units_are_not_available_and_name_their_work_order() -> None:
+    found = cover_shortfall(
+        OWN, {X: Decimal(3)}, [own(1, 3)], [], taken={"WO-0001": Decimal(1)}
+    )
+
+    assert units(found.builds) == [("WO-0001", 2)]
+    assert found.uncovered == {X: Decimal(1)}
+    assert [w.name for w in found.blocked] == ["WO-0001"]
+
+
+def test_a_taken_work_order_another_order_needs_blocks_nothing() -> None:
+    found = cover_shortfall(
+        OWN, {X: Decimal(1)}, [own(2)], [line(2)], taken={"WO-0001": Decimal(1)}
+    )
+
+    assert found.uncovered == {X: Decimal(1)}
+    assert found.blocked == ()
+
+
+def test_the_connectors_work_orders_give_no_more_than_is_bookable() -> None:
+    found = cover_shortfall(
+        OWN, {X: Decimal(2)}, [own(1, 2)], [], bookable={X: Decimal(1)}
+    )
+
+    assert units(found.builds) == [("WO-0001", 1)]
+    assert found.uncovered == {X: Decimal(1)}
+
+
 def test_the_cover_is_stored_as_the_problems_context() -> None:
     covered = cover(
         {X: 1, Y: 2}, [work_order(1), work_order(1, 2, item=Y, name="WO-0002")]
@@ -1272,9 +1338,12 @@ def stock_work_order(documents: FakeDocuments, fg_warehouse: str) -> None:
 def context(
     store: sqlite3.Connection, erpnext: ErpNextClient, delivered: float
 ) -> dict[str, str]:
-    return shortfall_context(
-        store, erpnext, WAREHOUSE, OWN, {X: Decimal(str(delivered))}
+    row = OrderRow("SO-0001-I1", X, 10.0, Decimal(str(delivered)))
+    shipment = Shipment("5000000001", "shipped", OWN, ((row, Decimal(str(delivered))),))
+    builds = book_builds(
+        store, erpnext, shipment, warehouse=WAREHOUSE, now=NOW, dry_run=True
     )
+    return dict(builds.context)
 
 
 def test_a_shortfall_is_what_the_delivery_needs_beyond_stock(

@@ -63,7 +63,9 @@ Bins, so the inventory part of the pass recomputes them.
 ERPNext's time zone, in which documents are dated, is read before the first
 booking. A full pass also purges raw order payloads past their retention.
 
-With orders on and automatic Work Orders switched on, a pass whose Bin poll
+With orders on and automatic Work Orders switched on, booking a shipment that
+finished stock does not cover books its Manufacture entries (`book_builds`),
+in dry-run none, and a pass whose Bin poll
 found a build-to-order Item changed, a full pass and the first pass after
 they are switched on make the Work Orders those Items' open Shopify order
 lines need, before inventory sync, which so sees their Bin effects. In
@@ -114,7 +116,7 @@ from shopify_erpnext_connector.bindings import (
     load_bindings,
     refresh_bindings,
 )
-from shopify_erpnext_connector.booking import ShortfallContext, book_orders
+from shopify_erpnext_connector.booking import BookBuilds, book_orders
 from shopify_erpnext_connector.closing import close_finished_orders
 from shopify_erpnext_connector.config import Config
 from shopify_erpnext_connector.decisions import (
@@ -130,6 +132,7 @@ from shopify_erpnext_connector.erpnext import (
     ErpNextTransportError,
 )
 from shopify_erpnext_connector.intake import held_order_ids, poll_orders
+from shopify_erpnext_connector.manufacture import book_builds
 from shopify_erpnext_connector.notify import send_pending
 from shopify_erpnext_connector.orders import (
     UNMIRRORED_GRACE,
@@ -176,7 +179,6 @@ from shopify_erpnext_connector.work_orders import (
     AttemptEnd,
     make_work_orders,
     plan_from_erpnext,
-    shortfall_context,
 )
 
 FULL_PASS_INTERVAL = timedelta(hours=1)
@@ -527,7 +529,7 @@ class Worker:
         ) and (
             self._full_pass_backoff is None or self._full_pass_backoff.retry_at <= now
         )
-        self._orders(now, full=full)
+        self._orders(now, full=full, dry=dry)
         try:
             self._sync(now, full=full, dry=dry)
         except (ShopifyError, ErpNextError) as error:
@@ -633,7 +635,7 @@ class Worker:
             return
         self._push(computed, bindings, now)
 
-    def _orders(self, now: datetime, *, full: bool) -> None:
+    def _orders(self, now: datetime, *, full: bool, dry: bool) -> None:
         orders = self._config.orders
         if orders is None:
             return
@@ -669,11 +671,13 @@ class Worker:
             )
         # Bindings stored before a restart may predate SKU changes.
         if self._last_full_pass_at is not None:
-            self._book_orders(settings, now)
+            self._book_orders(settings, now, dry=dry)
             if settings.mode is OrderMode.ON:
                 close_finished_orders(self._connection, self._erpnext, now)
 
-    def _book_orders(self, settings: OrderSettings, now: datetime) -> None:
+    def _book_orders(
+        self, settings: OrderSettings, now: datetime, *, dry: bool
+    ) -> None:
         if self._time_zone is None:
             try:
                 self._time_zone = ZoneInfo(self._erpnext.system_time_zone())
@@ -683,13 +687,15 @@ class Worker:
             except ZoneInfoNotFoundError as error:
                 _log.warning("order booking waits: unknown ERPNext time zone %s", error)
                 return
-        cover: ShortfallContext | None = None
+        builds: BookBuilds | None = None
         if settings.mode is OrderMode.ON and settings.work_orders_since is not None:
-            cover = partial(
-                shortfall_context,
+            builds = partial(
+                book_builds,
                 self._connection,
                 self._erpnext,
-                self._config.warehouse,
+                warehouse=self._config.warehouse,
+                now=now,
+                dry_run=dry,
             )
         result = book_orders(
             self._connection,
@@ -700,7 +706,7 @@ class Worker:
             self._time_zone,
             lambda order_id: self._order_due(order_id, now),
             self._order_unanswered,
-            cover,
+            builds,
         )
         for order_id in result.failed:
             self._order_backoff[order_id] = self._next_backoff(

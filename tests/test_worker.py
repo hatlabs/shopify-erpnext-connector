@@ -52,7 +52,11 @@ from shopify_erpnext_connector.decisions import (
     comparison_report,
     load_decision,
 )
-from shopify_erpnext_connector.erpnext import ErpNextClient, ErpNextError
+from shopify_erpnext_connector.erpnext import (
+    CONNECTOR_KEY_FIELD,
+    ErpNextClient,
+    ErpNextError,
+)
 from shopify_erpnext_connector.intake import (
     EventStatus,
     append_record,
@@ -3410,12 +3414,13 @@ SHIPPED_TRY = SHIPPED + SETTLE
 
 
 def shipped_before_manufacture(tmp_path: Path) -> World:
-    """Order 1001 of build-to-order item 1, booked with its Work Order and
-    shipped before the Work Order's Manufacture entry is booked."""
+    """Order 1001 of build-to-order item 1, booked with a Work Order made by
+    hand and shipped before the Work Order's Manufacture entry is booked."""
     world = work_orders_world(tmp_path, email_enabled=True)
     world.worker.run_pass(NOW)
     world.worker.run_pass(NOW + SETTLE)
-    assert len(work_orders(world)) == 1
+    (made,) = work_orders(world)
+    made[CONNECTOR_KEY_FIELD] = None
     world.erpnext.documents.shortages.add(item_code(1))
     world.shopify.order_shop.update(
         int(order_id(1)),
@@ -3428,7 +3433,7 @@ def shipped_before_manufacture(tmp_path: Path) -> World:
     return world
 
 
-def test_a_shortfall_its_own_work_order_covers_waits_and_clears_unemailed(
+def test_a_shortfall_a_hand_made_work_order_covers_waits_and_clears_unemailed(
     tmp_path: Path,
 ) -> None:
     world = shipped_before_manufacture(tmp_path)
@@ -3460,6 +3465,74 @@ def test_a_covered_shortfall_is_emailed_at_the_retry_after_its_cover_goes(
     world.worker.run_pass(SHIPPED_TRY + MAX_RETRY_BACKOFF)
 
     assert shortfall_emails(world) == 1
+    world.store.close()
+
+
+def ship_in_worker(world: World) -> None:
+    """Order 1001 of build-to-order item 1, booked, given its Work Order and
+    shipped, with none of the item in stock."""
+    documents = world.erpnext.documents
+    documents.moves_stock = True
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    world.shopify.order_shop.update(
+        int(order_id(1)),
+        SHIPPED - SECOND,
+        fulfillments=[fulfillment(1, "SUCCESS", SHIPPED - SECOND)],
+    )
+    world.worker.run_pass(SHIPPED)
+    world.worker.run_pass(SHIPPED_TRY)
+
+
+def stock_entry_requests(documents: FakeDocuments) -> int:
+    asked = [r for r in documents.requests if r[1] == "Stock Entry"]
+    return len(asked) + len(documents.made_entries)
+
+
+def test_a_shipment_books_the_build_its_work_order_covers(tmp_path: Path) -> None:
+    world = work_orders_world(tmp_path, email_enabled=True)
+
+    ship_in_worker(world)
+
+    documents = world.erpnext.documents
+    (made,) = work_orders(world)
+    (entry,) = documents.submitted("Stock Entry")
+    assert entry["work_order"] == made["name"]
+    assert made["status"] == "Completed"
+    assert len(documents.submitted("Delivery Note")) == 1
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    assert actions(world)[-3:] == ["work order created", "build booked", "delivered"]
+    world.store.close()
+
+
+def test_with_work_orders_off_no_stock_entry_is_asked_for(tmp_path: Path) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    assert len(work_orders(world)) == 1
+    with transaction(world.store):
+        set_work_orders(world.store, None)
+
+    ship_in_worker(world)
+
+    assert stock_entry_requests(world.erpnext.documents) == 0
+    assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == [order_id(1)]
+    world.store.close()
+
+
+def test_in_dry_run_a_short_shipment_asks_for_no_stock_entry(tmp_path: Path) -> None:
+    world = work_orders_world(tmp_path)
+    world.worker.run_pass(NOW)
+    world.worker.run_pass(NOW + SETTLE)
+    (made,) = work_orders(world)
+    set_dry_run(world.store, True)
+
+    ship_in_worker(world)
+
+    assert stock_entry_requests(world.erpnext.documents) == 0
+    stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
+    assert stored is not None
+    assert stored.details[COVERED_BY_CONTEXT] == made["name"]
     world.store.close()
 
 
