@@ -542,12 +542,14 @@ class FakeDocuments:
         self, work_order: object, qty: float = 1, *, submit: bool = True
     ) -> Document:
         """A person's Manufacture entry for the Work Order, a draft without
-        `submit`."""
+        `submit`. Fails where ERPNext would refuse it beside another entry."""
+        assert self._duplicate_entry(work_order, None) is None
         entry = self.stock_entry(self.doc(_WORK_ORDER, work_order), qty)
         self.inserted[_STOCK_ENTRY] = self.inserted.get(_STOCK_ENTRY, 0) + 1
         entry["name"] = f"STE-{self.inserted[_STOCK_ENTRY]:04d}"
         self.docs.setdefault(_STOCK_ENTRY, []).append(entry)
         if submit:
+            assert self._stock_entry_refusal(entry) is None
             entry["docstatus"] = _SUBMITTED
             self._submit(_STOCK_ENTRY, entry)
         return entry

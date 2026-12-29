@@ -731,19 +731,24 @@ def test_a_shortfall_without_a_held_up_build_keeps_its_fingerprint(
 # Other people's entries
 
 
-@pytest.mark.parametrize("action", ["insert", "submit"])
+def book_just_before(shop: Shop, action: str, name: object, qty: float) -> None:
+    """A person books `qty` units of Work Order `name` in the moment before
+    the connector's next `action` on a Stock Entry."""
+
+    def book(before: str, doctype: str) -> None:
+        if (before, doctype) == (action, ENTRY):
+            shop.erpnext.before_write = None
+            shop.erpnext.book_by_hand(name, qty)
+
+    shop.erpnext.before_write = book
+
+
 def test_a_person_booking_at_the_same_moment_makes_no_second_build(
-    shop: Shop, action: str
+    shop: Shop,
 ) -> None:
     shop.order(ORDER, (1, 1))
     name = shop.work_order("SO-0001-I1")["name"]
-
-    def book_first(before: str, doctype: str) -> None:
-        if (before, doctype) == (action, ENTRY):
-            shop.erpnext.before_write = None
-            shop.erpnext.book_by_hand(name)
-
-    shop.erpnext.before_write = book_first
+    book_just_before(shop, "insert", name, 1)
 
     first = shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
 
@@ -760,18 +765,36 @@ def test_a_person_booking_at_the_same_moment_makes_no_second_build(
     assert shop.built() == []
 
 
+@pytest.mark.parametrize(
+    ("qty", "error"),
+    [(2, "StockOverProductionError"), (3, "DuplicateEntryForWorkOrderError")],
+)
+def test_a_person_booking_beside_a_partial_draft_makes_no_second_build(
+    shop: Shop, qty: float, error: str
+) -> None:
+    shop.order(ORDER, (1, 3))
+    name = shop.work_order("SO-0001-I1")["name"]
+    book_just_before(shop, "submit", name, qty)
+
+    shop.ship(ORDER, shipped(1, [(1, 2)], at=shop.at))
+
+    assert shop.entries(0) == [(name, 2)]
+    assert error in shop.shortfall().details[ENTRIES_CONTEXT]
+
+    shop.step()
+
+    assert shop.delivered() == 1
+    assert shop.entries() == [(name, qty)]
+    assert shop.entries(0) == []
+    assert shop.built() == []
+
+
 def test_a_person_taking_part_of_the_work_order_first_is_not_overbooked(
     shop: Shop,
 ) -> None:
     shop.order(ORDER, (1, 3))
     name = shop.work_order("SO-0001-I1")["name"]
-
-    def book_first(before: str, doctype: str) -> None:
-        if (before, doctype) == ("submit", ENTRY):
-            shop.erpnext.before_write = None
-            shop.erpnext.book_by_hand(name, 1)
-
-    shop.erpnext.before_write = book_first
+    book_just_before(shop, "insert", name, 1)
     shop.ship(ORDER, shipped(1, [(1, 3)], at=shop.at))
     assert "StockOverProductionError" in shop.shortfall().details[ENTRIES_CONTEXT]
 
