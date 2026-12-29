@@ -407,7 +407,11 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "and, if units are still missing, made anew. An entry in state "
             '"another draft" was made outside the connector or for another '
             "shipment, and holds its Work Order's units until it is submitted "
-            'or deleted. One in state "cancelled" was cancelled or deleted '
+            "or deleted. Units freed by deleting it are booked by the next "
+            "retry, unless the connector already booked part of that Work "
+            "Order for this shipment: it books no second entry against it, "
+            "and the shipment waits until stock holds the units. "
+            'One in state "cancelled" was cancelled or deleted '
             'after it was booked, and one in state "booked before" was '
             "booked for this shipment by an earlier try, while its Item is "
             "still short: the connector books neither again for this "
