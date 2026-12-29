@@ -30,6 +30,7 @@ from shopify_erpnext_connector.store import (
     dry_run,
     open_store,
     set_refund_booking,
+    set_work_orders,
     transaction,
 )
 from shopify_erpnext_connector.worker import Worker
@@ -466,6 +467,100 @@ def test_refund_booking_on_requires_the_refund_items_at_start(
 
     err = capsys.readouterr().err
     assert "orders.adjustment_item is not set; refund booking needs it" in err
+    assert runs == []
+
+
+COST_ACCOUNT_FIELD = "default_operating_cost_account"
+
+
+@pytest.fixture
+def work_orders_on(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]], tmp_path: Path
+) -> None:
+    """Work Orders switched on, and an ERPNext that passes their checks."""
+    _, erpnext, _ = orders_setup
+    for company in erpnext.records["Company"].values():
+        company[COST_ACCOUNT_FIELD] = "Costs - EX"
+    erpnext.records["Work Order"] = {"MFG-WO-2026-00001": {}}
+    erpnext.records["Stock Entry"] = {"MAT-STE-2026-00001": {}}
+    erpnext.granted = {
+        (doctype, perm)
+        for doctype in ("Work Order", "Stock Entry")
+        for perm in ("create", "submit")
+    }
+    store = open_store(tmp_path / "connector.sqlite3")
+    with transaction(store):
+        set_work_orders(store, datetime(2026, 12, 1, tzinfo=UTC))
+    store.close()
+
+
+@pytest.mark.usefixtures("work_orders_on")
+def test_work_orders_on_with_their_setup_in_place_lets_the_worker_run(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+
+    assert serve_orders(shopify, erpnext) == os.EX_OK
+
+    assert len(runs) == 1
+
+
+@pytest.mark.usefixtures("work_orders_on")
+def test_work_orders_on_require_the_operating_cost_account_at_start(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    for company in erpnext.records["Company"].values():
+        company[COST_ACCOUNT_FIELD] = None
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert err.splitlines()[-1].startswith("configuration error: Company ")
+    assert COST_ACCOUNT_FIELD in err
+    assert runs == []
+
+
+@pytest.mark.usefixtures("work_orders_on")
+def test_work_orders_on_require_the_stock_entry_permission_at_start(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    erpnext.granted.remove(("Stock Entry", "submit"))
+
+    assert serve_orders(shopify, erpnext) == os.EX_CONFIG
+
+    err = capsys.readouterr().err
+    assert "may not submit Stock Entries; grant it the Manufacturing User role" in err
+    assert runs == []
+
+
+@pytest.mark.usefixtures("work_orders_on")
+def test_erpnext_outage_at_the_work_order_check_exits_unavailable(
+    orders_setup: tuple[FakeShopify, FakeErpNext, list[Worker]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    shopify, erpnext, runs = orders_setup
+    monkeypatch.setattr(erpnext_module, "backoff_seconds", lambda attempt: 0.0)
+
+    def permissions_unavailable(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("has_permission"):
+            return httpx.Response(503)
+        return erpnext(request)
+
+    result = serve(
+        threading.Event(),
+        shopify_transport=httpx.MockTransport(shopify),
+        erpnext_transport=httpx.MockTransport(permissions_unavailable),
+    )
+
+    assert result == os.EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "cannot check the order setup" in err
+    assert "503" in err
     assert runs == []
 
 
