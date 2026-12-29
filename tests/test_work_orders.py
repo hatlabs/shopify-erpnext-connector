@@ -1278,6 +1278,7 @@ def test_the_cover_is_stored_as_the_problems_context() -> None:
     }
     assert uncovered.context() == {
         SHORT_ITEMS_CONTEXT: f"{X}: 1, {Y}: 2",
+        COVERED_BY_CONTEXT: "WO-0001",
         UNCOVERED_CONTEXT: f"{X}: 1, {Y}: 1",
     }
 

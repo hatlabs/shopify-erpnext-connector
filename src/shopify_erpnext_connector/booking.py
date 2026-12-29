@@ -17,20 +17,20 @@ hand for the fulfillment stands in for the connector's. A Delivery Note refused
 for too little stock keeps its draft, has the units missing built by the
 caller's `BookBuilds`, if given, and is submitted once more if that booked any.
 Refused still, it is retried with the order's backoff, as a stock shortfall
-whose email waits unless open Work Orders do not cover it; it holds back the
-order's later fulfillments, never its payments, and never a cancellation, which
-makes no Delivery Note. A fulfillment cancelled after its Delivery Note has the
-connector's Delivery Note cancelled, which returns its quantities to the Sales
-Order, before the order's other fulfillments are booked; one made by hand is
-left. Cancelled while its Delivery Note waits for stock, the draft is deleted.
-The Manufacture drafts of a shipment tried before are deleted once it is
-delivered or withdrawn. A fulfillment beyond what is left to deliver names the
-submitted Delivery Notes of the order's cancelled fulfillments, which a
-replacement fulfillment needs cancelled. A fulfillment booked, or a Delivery
-Note cancelled, after the connector closed the Sales Order reopens it first,
-since ERPNext neither takes nor cancels a Delivery Note against a Closed Sales
-Order, and marks the order so that the close check closes it again; no other
-Sales Order is reopened.
+whose email waits, with `BookBuilds` given, only while hand-made Work Orders
+alone would cover it; it holds back the order's later fulfillments, never its
+payments, and never a cancellation, which makes no Delivery Note. A fulfillment
+cancelled after its Delivery Note has the connector's Delivery Note cancelled,
+which returns its quantities to the Sales Order, before the order's other
+fulfillments are booked; one made by hand is left. Cancelled while its Delivery
+Note waits for stock, the draft is deleted. The Manufacture drafts of a
+shipment tried before are deleted once it is delivered or withdrawn. A
+fulfillment beyond what is left to deliver names the submitted Delivery Notes
+of the order's cancelled fulfillments, which a replacement fulfillment needs
+cancelled. A fulfillment booked, or a Delivery Note cancelled, after the
+connector closed the Sales Order reopens it first, since ERPNext neither takes
+nor cancels a Delivery Note against a Closed Sales Order, and marks the order
+so that the close check closes it again; no other Sales Order is reopened.
 
 With refund booking on, each refund, once its refund payments are final,
 becomes one credit note against the order's invoice, holding every agreement

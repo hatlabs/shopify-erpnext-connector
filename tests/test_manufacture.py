@@ -11,6 +11,7 @@ from order_fixtures import Node, product_sale
 from test_booking import (
     AFTER,
     MINUTE,
+    ORDERS,
     WAREHOUSE,
     World,
     fulfillment_key,
@@ -25,15 +26,17 @@ from shopify_erpnext_connector.erpnext import CONNECTOR_KEY_FIELD, Document
 from shopify_erpnext_connector.intake import EventStatus, order_record
 from shopify_erpnext_connector.manufacture import (
     BUILT_RECORD_ACTION,
-    ENTRIES_CONTEXT,
     book_builds,
+    named_part,
 )
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
+    ENTRIES_CONTEXT,
     SHORT_ITEMS_CONTEXT,
     UNCOVERED_CONTEXT,
     ProblemKind,
     StoredProblem,
+    email_due_at,
 )
 from shopify_erpnext_connector.work_orders import make_work_orders, plan_from_erpnext
 
@@ -293,6 +296,45 @@ def test_a_hand_made_work_order_is_never_booked(shop: Shop) -> None:
     details = shop.shortfall().details
     assert details[COVERED_BY_CONTEXT] == made["name"]
     assert UNCOVERED_CONTEXT not in details
+    assert email_due_at(shop.shortfall(), ORDERS) == (
+        shop.at + ORDERS.shortfall_email_delay
+    )
+
+
+def test_a_shortfall_covered_by_hand_in_part_is_due_at_once(shop: Shop) -> None:
+    shop.order(ORDER, (1, 1), (2, 1))
+    made = shop.work_order("SO-0001-I1")
+    made[CONNECTOR_KEY_FIELD] = None
+    shop.erpnext.cancel("Work Order", shop.work_order("SO-0001-I2")["name"])
+
+    shop.ship(ORDER, shipped(1, [(1, 1), (2, 1)], at=shop.at))
+
+    details = shop.shortfall().details
+    assert details[SHORT_ITEMS_CONTEXT] == f"{X}: 1, {Y}: 1"
+    assert details[COVERED_BY_CONTEXT] == made["name"]
+    assert details[UNCOVERED_CONTEXT] == f"{Y}: 1"
+    assert email_due_at(shop.shortfall(), ORDERS) is None
+
+
+def test_a_booked_build_keeps_the_delay_of_units_covered_by_hand(shop: Shop) -> None:
+    shop.order(ORDER, (1, 2))
+    made = shop.work_order("SO-0001-I1")
+    made["qty"] = 1
+    by_hand = {**made, "name": "WO-0099", CONNECTOR_KEY_FIELD: None}
+    shop.erpnext.docs["Work Order"].append(by_hand)
+    opened = shop.at + MINUTE
+    shop.ship(ORDER, shipped(1, [(1, 2)], at=shop.at))
+    assert shop.entries() == [(made["name"], 1)]
+
+    # The next try finds the build booked, and the other unit still short.
+    for _ in range(2):
+        details = shop.shortfall().details
+        assert details[SHORT_ITEMS_CONTEXT] == f"{X}: 1"
+        assert details[COVERED_BY_CONTEXT] == "WO-0099"
+        assert email_due_at(shop.shortfall(), ORDERS) == (
+            opened + ORDERS.shortfall_email_delay
+        )
+        shop.step()
 
 
 def test_a_build_is_booked_beside_an_item_nothing_covers(shop: Shop) -> None:
@@ -361,12 +403,61 @@ def test_a_part_out_of_stock_names_the_draft_and_keeps_the_reason(
     details = shop.shortfall().details
     assert details[UNCOVERED_CONTEXT] == f"{X}: 1"
     assert details[ENTRIES_CONTEXT] == (
-        f"{draft['name']} for {draft['work_order']}: refused (417 NegativeStockError)"
+        f"{draft['name']} for {draft['work_order']} ({X}: 1): refused"
+        f" (417 NegativeStockError), short of part {PART}"
     )
+    assert email_due_at(shop.shortfall(), ORDERS) is None
     assert shop.built() == []
     (message,) = shop.store.execute("SELECT message FROM order_messages").fetchone()
     assert f"units of Item {PART} needed" in message
-    assert not any(f"Item {PART}" in value for value in details.values())
+    assert not any("needed in" in value for value in details.values())
+
+
+def test_the_short_part_of_an_edited_draft_is_named(shop: Shop) -> None:
+    draft = refused_draft(shop)
+    rows = draft["items"]
+    assert isinstance(rows, list)
+    rows[0]["item_code"] = SUBSTITUTE
+    shop.erpnext.shortages.add(SUBSTITUTE)
+
+    shop.step()
+
+    entries = shop.shortfall().details[ENTRIES_CONTEXT]
+    assert entries.endswith(f"short of part {SUBSTITUTE}")
+
+
+def test_a_refusal_whose_draft_cannot_be_read_names_no_part(shop: Shop) -> None:
+    refused_draft(shop)
+    shop.erpnext.refused_docs.add(ENTRY)
+
+    result = shop.step()
+
+    assert result.failed == (str(ORDER),)
+    entries = shop.shortfall().details[ENTRIES_CONTEXT]
+    assert entries.endswith("refused (417 NegativeStockError)")
+
+
+@pytest.mark.parametrize(
+    ("text", "codes", "part"),
+    [
+        ("1.0 units of Item P-1 needed in Warehouse Stores - T", ["P-1", "P-2"], "P-1"),
+        ("units of <a href='/app/item/P%201'>Item P 1</a> needed", ["P 1"], "P 1"),
+        ("units of Item A&amp;B: Bolt needed", ["A&B"], "A&B"),
+        # The longest code that fits, and never a piece of another one.
+        ("units of Item P-1-L needed", ["P-1", "P-1-L"], "P-1-L"),
+        ("units of Item P-10 needed", ["P-1"], ""),
+        ("units of Item P-1.5 needed", ["P-1"], ""),
+        # A quantity reads like a numeric code: which is the part is unsure.
+        ("2 units of Item 77 needed", ["2", "77"], ""),
+        ("Customer Jane Doe is over the credit limit", ["P-1"], ""),
+        (None, ["P-1"], ""),
+        ("units of Item P-1 needed", [], ""),
+    ],
+)
+def test_only_a_known_item_code_is_taken_from_a_refusal(
+    text: str | None, codes: list[str], part: str
+) -> None:
+    assert named_part(text, codes) == part
 
 
 def test_a_refused_draft_is_submitted_once_the_part_is_there(shop: Shop) -> None:
@@ -469,7 +560,7 @@ def test_an_answer_for_something_else_is_not_inserted(
     assert ("insert", ENTRY) not in shop.erpnext.writes
     details = shop.shortfall().details
     assert details[UNCOVERED_CONTEXT] == f"{X}: 1"
-    assert "no draft for WO-0001: refused" in details[ENTRIES_CONTEXT]
+    assert f"no draft for WO-0001 ({X}: 1): refused" in details[ENTRIES_CONTEXT]
 
 
 def test_an_answer_with_two_finished_items_is_not_inserted(shop: Shop) -> None:
@@ -549,7 +640,10 @@ def test_a_persons_draft_for_the_whole_work_order_is_named(shop: Shop) -> None:
     assert shop.erpnext.made_entries == []
     details = shop.shortfall().details
     assert details[UNCOVERED_CONTEXT] == f"{X}: 1"
-    assert details[ENTRIES_CONTEXT] == f"{draft['name']} for {name}: another draft"
+    assert details[ENTRIES_CONTEXT] == (
+        f"{draft['name']} for {name} ({X}: 1): another draft"
+    )
+    assert email_due_at(shop.shortfall(), ORDERS) is None
 
 
 def test_the_units_of_a_persons_partial_draft_are_taken(shop: Shop) -> None:
@@ -583,7 +677,7 @@ def test_another_shipments_refused_draft_holds_its_units(shop: Shop) -> None:
     problems = shop.open_of(ProblemKind.ORDER_STOCK_SHORTFALL)
     (other,) = [p for p in problems if p.subject == str(OTHER)]
     assert other.details[ENTRIES_CONTEXT] == (
-        f"{draft['name']} for {draft['work_order']}: another draft"
+        f"{draft['name']} for {draft['work_order']} ({X}: 1): another draft"
     )
 
 
@@ -627,12 +721,34 @@ def test_a_cancelled_entry_is_not_booked_again(shop: Shop, deleted: bool) -> Non
     assert shop.open_of(ProblemKind.ORDER_EVENT_HALTED) == []
     assert details[UNCOVERED_CONTEXT] == f"{X}: 1"
     assert details[ENTRIES_CONTEXT] == (
-        f"{entry['name']} for {entry['work_order']}: cancelled"
+        f"{entry['name']} for {entry['work_order']} ({X}: 1): cancelled"
     )
+    assert email_due_at(shop.shortfall(), ORDERS) is None
 
     shop.erpnext.bins[X] = 1
     shop.step()
     assert shop.delivered() == 1
+
+
+def test_a_cancelled_entry_a_hand_made_work_order_covers_is_due_at_once(
+    shop: Shop,
+) -> None:
+    shop.order(ORDER, (1, 1))
+    shop.erpnext.shortages.add(X)
+    shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+    (entry,) = shop.erpnext.submitted(ENTRY)
+    shop.erpnext.cancel(ENTRY, entry["name"])
+    by_hand = {**shop.work_order("SO-0001-I1"), "name": "WO-0099"}
+    by_hand[CONNECTOR_KEY_FIELD] = None
+    shop.erpnext.docs["Work Order"].append(by_hand)
+
+    shop.step()
+
+    details = shop.shortfall().details
+    assert details[COVERED_BY_CONTEXT] == "WO-0099"
+    assert UNCOVERED_CONTEXT not in details
+    assert details[ENTRIES_CONTEXT].endswith(": cancelled")
+    assert email_due_at(shop.shortfall(), ORDERS) is None
 
 
 def test_a_cancelled_entry_sends_its_units_to_no_other_work_order(

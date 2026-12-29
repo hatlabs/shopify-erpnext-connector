@@ -11,8 +11,8 @@ Expired, is retried on a later pass. A failed `make` can have committed its
 Communication before answering, so a retry may duplicate the email; that is
 accepted. Attempts are bounded per problem version and spaced apart, so a
 broken mail account does not repeat the email every pass. A stock shortfall
-is not emailed until its delay is over, unless open Work Orders were found
-not to cover it (`email_waits`).
+is not emailed until its delay is over, unless Work Orders are on and it needs
+more than hand-made ones being booked (`email_waits`).
 
 An email is read by someone who may not know the connector, such as a support
 service, so it says what the connector is and states how the problem resolves
@@ -375,15 +375,42 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "ERPNext refused the Delivery Note of a Shopify fulfillment of "
             "this order: the warehouse has too little stock booked for it. "
             "The order's later fulfillments wait. Its payments are still "
-            "booked, possibly only at the order's next retry."
+            "booked, possibly only at the order's next retry. With automatic "
+            "Work Orders on, the connector books the missing units as "
+            "Manufacture entries against its own open Work Orders, and the "
+            "details say what is still missing: Short items lists the units "
+            "each Item lacks; Covered by Work Orders the open Work Orders "
+            "that can still supply them, which are ones made outside the "
+            "connector, never booked by it, or, under dry-run, its own; Not "
+            "covered by open Work Orders the units no such Work Order "
+            "supplies, those of an entry ERPNext refused included; and "
+            "Manufacture entries each entry that holds the shipment up, as "
+            "its name, its Work Order, the Item and quantity it makes, its "
+            "state, ERPNext's error type and the part short of stock, if "
+            "ERPNext named one."
         ),
         how_it_resolves=(
             "The connector keeps its draft Delivery Note and retries at "
             "growing intervals. It submits the draft and closes this problem "
             "once the warehouse holds enough stock of the draft's Items, such "
             "as when a finished build is booked; the order's later "
-            "fulfillments follow. order-rerun retries at once instead of at "
-            "the next interval."
+            'fulfillments follow. A Manufacture entry in state "refused" is '
+            "one ERPNext refused to make, submit or delete. Its draft, if it "
+            "got one, stays in ERPNext, and each retry submits it as it then "
+            "stands, changed parts included, so it goes through once the "
+            "cause is gone, such as the short part being in stock or the "
+            "draft listing the part the unit was built with instead. A draft "
+            "whose quantity is no longer what the shipment misses is deleted "
+            "and, if units are still missing, made anew. An entry in state "
+            '"another draft" was made outside the connector or for another '
+            "shipment, and holds its Work Order's units until it is submitted "
+            'or deleted. One in state "cancelled" was cancelled or deleted '
+            'after it was booked, and one in state "booked before" was '
+            "booked for this shipment by an earlier try, while its Item is "
+            "still short: the connector books neither again for this "
+            "shipment, whose Delivery Note goes through once stock holds the "
+            "units. order-rerun retries at once instead of at the next "
+            "interval."
         ),
         rerun=True,
     ),

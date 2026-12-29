@@ -18,16 +18,20 @@ stock. Units in other live drafts are not available, since ERPNext counts them
 as entered.
 
 An entry ERPNext refuses is left as a draft and named in the shortfall, for a
-person to correct; the other units are still booked. An outage or a write
+person to correct; the other units are still booked. Of ERPNext's reason the
+shortfall shows only the error type and, if the reason names one, the item code
+of the entry's part short of stock. An outage or a write
 without an answer propagates, and the next try finds by key what was
 committed. Each entry booked goes on the order's record as soon as ERPNext
 answers, or once a later try finds it.
 """
 
+import html
 import logging
+import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -49,7 +53,7 @@ from shopify_erpnext_connector.erpnext import (
 )
 from shopify_erpnext_connector.intake import append_record, order_record
 from shopify_erpnext_connector.numeric import is_number
-from shopify_erpnext_connector.problems import UNCOVERED_CONTEXT
+from shopify_erpnext_connector.problems import ENTRIES_CONTEXT, UNCOVERED_CONTEXT
 from shopify_erpnext_connector.store import transaction
 from shopify_erpnext_connector.work_orders import (
     WORK_ORDER,
@@ -64,8 +68,6 @@ from shopify_erpnext_connector.work_orders import (
 STOCK_ENTRY = "Stock Entry"
 # The order record entry of a Manufacture entry booked for a shipment.
 BUILT_RECORD_ACTION = "build booked"
-# The context of a stock shortfall naming the Manufacture entries it waits on.
-ENTRIES_CONTEXT = "Manufacture entries"
 _MANUFACTURE = "Manufacture"
 _MAKE_STOCK_ENTRY = (
     "erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry"
@@ -81,6 +83,8 @@ _ENTRY_FIELDS = (
 _DRAFT = 0
 _SUBMITTED = 1
 _CANCELLED = 2
+_NEGATIVE_STOCK = "NegativeStockError"
+_HTML_TAG = re.compile(r"<[^>]*>")
 
 _log = logging.getLogger(__name__)
 
@@ -94,7 +98,7 @@ class EntryState(Enum):
     BLOCKING = "another draft"
     # A person cancelled the shipment's entry; it is not booked again.
     CANCELLED = "cancelled"
-    # Booked for the shipment by an earlier try, but its units are gone.
+    # Booked for the shipment by an earlier try, which is still short.
     BOOKED = "booked before"
 
 
@@ -102,8 +106,9 @@ class EntryState(Enum):
 class WaitingEntry:
     """A Manufacture entry a shortfall waits on. `name` is None for one
     refused before it had a draft, and `item_code` empty where a draft is no
-    longer for any unit missing. `code` says how ERPNext refused it, and
-    `refusal` holds ERPNext's texts, the reason in its `exception`."""
+    longer for any unit missing. `code` says how ERPNext refused it, `part`
+    is the item code of the part it found short, if known, and `refusal`
+    holds ERPNext's texts, which can name customers and are never shown."""
 
     state: EntryState
     work_order: str
@@ -112,11 +117,15 @@ class WaitingEntry:
     code: str = ""
     refusal: FrappeErrorDetail | None = None
     item_code: str = ""
+    part: str = ""
 
     def describe(self) -> str:
+        units = f" ({self.item_code}: {as_number(self.qty)})" if self.item_code else ""
         code = f" ({self.code})" if self.code else ""
+        part = f", short of part {self.part}" if self.part else ""
         return (
-            f"{self.name or 'no draft'} for {self.work_order}: {self.state.value}{code}"
+            f"{self.name or 'no draft'} for {self.work_order}{units}:"
+            f" {self.state.value}{code}{part}"
         )
 
 
@@ -139,8 +148,15 @@ class Shortfall:
         context = ShortfallCover(
             self.short, by_hand=self.by_hand, uncovered=self.uncovered
         ).context()
-        if self.entries:
-            context[ENTRIES_CONTEXT] = "; ".join(e.describe() for e in self.entries)
+        # A booked entry holds nothing up; it only says why units it could
+        # have made stay uncovered.
+        entries = [
+            entry
+            for entry in self.entries
+            if entry.state is not EntryState.BOOKED or entry.item_code in self.uncovered
+        ]
+        if entries:
+            context[ENTRIES_CONTEXT] = "; ".join(e.describe() for e in entries)
         return context
 
 
@@ -421,6 +437,7 @@ class _Builder:
                 code,
                 detail,
                 work_order.item_code,
+                self._short_part(name, detail),
             )
 
         submitted = False
@@ -451,6 +468,24 @@ class _Builder:
             return refused(refusal_code(error), error.detail)
         self._record(name, work_order.name, work_order.item_code, build.units)
         return name
+
+    def _short_part(self, name: str | None, detail: FrappeErrorDetail | None) -> str:
+        """The item code of the part ERPNext refused the draft `name` for,
+        matched against the draft's own rows, which a person may have edited;
+        empty if it names none of them or they cannot be read."""
+        if name is None or detail is None or detail.exc_type != _NEGATIVE_STOCK:
+            return ""
+        try:
+            rows = self._erpnext.get_doc(STOCK_ENTRY, name).get("items")
+        except ErpNextError as error:
+            _log.warning("parts of Stock Entry draft %s not read: %s", name, error)
+            return ""
+        codes = [
+            code
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and isinstance(code := row.get("item_code"), str)
+        ]
+        return named_part(detail.exception, codes)
 
     def _make(self, build: WorkOrderUnits) -> Document | None:
         """ERPNext's Manufacture entry for `build`, unsaved; None if it is
@@ -558,6 +593,20 @@ class _Builder:
                     "qty": as_number(qty),
                 },
             )
+
+
+def named_part(text: str | None, item_codes: Collection[str]) -> str:
+    """The one of `item_codes` that ERPNext's `text` names as a whole word, or
+    empty if it names none or several. Nothing else of the text is returned,
+    since it can name customers."""
+    codes = sorted({code for code in item_codes if code}, key=len, reverse=True)
+    if not text or not codes:
+        return ""
+    plain = html.unescape(_HTML_TAG.sub("", text))
+    # The longest code first, so that none is found inside a longer one.
+    word = "|".join(map(re.escape, codes))
+    named = set(re.findall(rf"(?<!\S)(?:{word})(?=[.,:;]*(?:\s|$))", plain))
+    return named.pop() if len(named) == 1 else ""
 
 
 def _equals(value: object, units: Decimal) -> bool:

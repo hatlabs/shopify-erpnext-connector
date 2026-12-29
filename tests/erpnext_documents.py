@@ -147,7 +147,8 @@ class FakeDocuments:
     `before_write`, if set, runs before a write is applied, given its action
     and doctype, as another user's write would.
     With `down` every request answers 503, and lists of the doctypes in
-    `failing_lists` do; lists of those in `refused_lists` answer 403, and
+    `failing_lists` do; lists of those in `refused_lists` and single
+    documents of those in `refused_docs` answer 403, and lists of
     those in `unreachable_lists` fail to connect. `requests` lists each
     request's method and doctype. `hold`, if set, runs once a request is
     listed and before it is answered, as a slow ERPNext would."""
@@ -204,6 +205,7 @@ class FakeDocuments:
     down: bool = False
     failing_lists: set[str] = field(default_factory=set)
     refused_lists: set[str] = field(default_factory=set)
+    refused_docs: set[str] = field(default_factory=set)
     unreachable_lists: set[str] = field(default_factory=set)
     requests: list[tuple[str, str]] = field(default_factory=list)
     hold: Callable[[], None] | None = None
@@ -290,6 +292,8 @@ class FakeDocuments:
                 raise httpx.ConnectError("connection refused", request=request)
             return _ok("data", self._list(doctype, request))
         if request.method == "GET":
+            if doctype in self.refused_docs:
+                return httpx.Response(403, json={"exc_type": "PermissionError"})
             return _ok("data", self.doc(doctype, name))
         if request.method == "POST":
             return self._insert(doctype, json.loads(request.content))

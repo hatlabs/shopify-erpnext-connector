@@ -45,7 +45,7 @@ from shopify_erpnext_connector.booking import (
     PLACED_LINE_ITEMS,
     UNANSWERED_ALERT_AFTER,
 )
-from shopify_erpnext_connector.config import ApiConfig, Config, Secret
+from shopify_erpnext_connector.config import ApiConfig, Config, Environment, Secret
 from shopify_erpnext_connector.decisions import (
     Decision,
     ReportRow,
@@ -64,7 +64,7 @@ from shopify_erpnext_connector.intake import (
     order_record,
     stored_order,
 )
-from shopify_erpnext_connector.notify import MAKE_METHOD
+from shopify_erpnext_connector.notify import MAKE_METHOD, render_body
 from shopify_erpnext_connector.orders import UNMIRRORED_GRACE
 from shopify_erpnext_connector.poller import dirty_items
 from shopify_erpnext_connector.problems import (
@@ -3502,6 +3502,31 @@ def test_a_shipment_books_the_build_its_work_order_covers(tmp_path: Path) -> Non
     assert len(documents.submitted("Delivery Note")) == 1
     assert world.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
     assert actions(world)[-3:] == ["work order created", "build booked", "delivered"]
+    world.store.close()
+
+
+def test_a_refused_build_is_emailed_at_once_without_erpnexts_text(
+    tmp_path: Path,
+) -> None:
+    world = work_orders_world(tmp_path, email_enabled=True)
+    documents = world.erpnext.documents
+    documents.shortages.add(PART)
+
+    ship_in_worker(world)
+
+    (draft,) = documents.of("Stock Entry")
+    stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
+    assert stored is not None
+    assert shortfall_emails(world) == 1
+    body = render_body(stored, Environment.PRODUCTION)
+    assert (
+        f"{draft['name']} for {draft['work_order']} ({item_code(1)}: 1): refused"
+        f" (417 NegativeStockError), short of part {PART}"
+    ) in body
+    (note,) = documents.of("Delivery Note")
+    assert str(note["name"]) in body
+    assert "units of Item" not in body
+    assert "Allow Zero Valuation" not in body
     world.store.close()
 
 

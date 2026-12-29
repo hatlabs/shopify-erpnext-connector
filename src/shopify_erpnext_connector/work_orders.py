@@ -415,10 +415,10 @@ class ShortfallCover:
         if not self.short:
             return {}
         context = {SHORT_ITEMS_CONTEXT: _quantities(self.short)}
+        if self.covering:
+            context[COVERED_BY_CONTEXT] = ", ".join(self.covering)
         if self.uncovered:
             context[UNCOVERED_CONTEXT] = _quantities(self.uncovered)
-        else:
-            context[COVERED_BY_CONTEXT] = ", ".join(self.covering)
         return context
 
 
