@@ -729,6 +729,25 @@ def test_a_unit_booked_before_is_no_new_email(shop: Shop) -> None:
     assert not problem.email_pending
 
 
+def test_a_second_shortfall_of_an_order_starts_a_new_list_of_builds(
+    shop: Shop,
+) -> None:
+    shop.order(ORDER, (1, 1), (2, 1))
+    shop.erpnext.shortages.add(PART)
+    first = shipped(1, [(1, 1)], at=shop.at)
+    shop.ship(ORDER, first)
+    emailed(shop)
+    shop.erpnext.shortages.clear()
+    shop.step()
+    assert shop.open_of(ProblemKind.ORDER_STOCK_SHORTFALL) == []
+    shop.erpnext.shortages.add(OTHER_PART)
+
+    shop.ship(ORDER, first, shipped(2, [(2, 1)], at=shop.at))
+
+    name = shop.work_order("SO-0001-I2")["name"]
+    assert emailed(shop).details[HELD_UP_DETAIL] == f"{name}: refused"
+
+
 def test_a_shortfall_without_a_held_up_build_keeps_its_fingerprint(
     shop: Shop,
 ) -> None:
