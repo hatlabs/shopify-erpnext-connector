@@ -578,8 +578,8 @@ def read_cover(
         shipped={row.name for row, _ in shipment.rows},
         taken=taken,
         bookable={
-            code: max(Decimal(0), qty - cancelled_builds.get(code, Decimal(0)))
-            for code, qty in delivered.items()
+            code: max(Decimal(0), missing - cancelled_builds.get(code, Decimal(0)))
+            for code, missing in short.items()
         },
     )
 

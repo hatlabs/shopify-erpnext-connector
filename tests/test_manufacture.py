@@ -960,6 +960,42 @@ def test_a_cancelled_entry_sends_its_units_to_no_other_work_order(
     assert "cancelled" in shop.shortfall().details[ENTRIES_CONTEXT]
 
 
+@pytest.mark.parametrize("in_stock", [False, True])
+def test_a_cancelled_entry_beside_a_unit_at_hand_is_not_built_elsewhere(
+    shop: Shop, in_stock: bool
+) -> None:
+    shop.order(OTHER, (1, 1))
+    if in_stock:
+        sales = [product_sale(1, 2, "20.00"), product_sale(2, 1, "10.00")]
+        rows = [(1, 2), (2, 1)]
+    else:
+        sales = [
+            product_sale(1, 1, "10.00"),
+            second_line(),
+            product_sale(2, 1, "10.00"),
+        ]
+        rows = [(1, 1), (3, 1), (2, 1)]
+    shop.place(ORDER, sales)
+    shop.step()
+    shop.make_work_orders()
+    # The other order's Work Order is left with nothing that needs it.
+    shop.cancelled_in_shopify(OTHER)
+    shop.erpnext.bins[X] = 1 if in_stock else 0
+    shop.erpnext.shortages.add(OTHER_PART)
+    shop.ship(ORDER, shipped(1, rows, at=shop.at))
+    entry = shop.erpnext.submitted(ENTRY)[-1]
+    shop.erpnext.cancel(ENTRY, entry["name"])
+    shop.erpnext.bins[X] = 1
+    booked = shop.entries()
+
+    shop.step()
+
+    assert shop.entries() == booked
+    details = shop.shortfall().details
+    assert f"{X}: 1" in details[UNCOVERED_CONTEXT]
+    assert f"{entry['name']} for {entry['work_order']}" in details[ENTRIES_CONTEXT]
+
+
 # Lost answers
 
 
