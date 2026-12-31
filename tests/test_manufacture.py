@@ -153,9 +153,9 @@ def shop(tmp_path: Path) -> Iterator[Shop]:
     shop.store.close()
 
 
-def second_line() -> Node:
+def second_line(qty: int = 1) -> Node:
     """A line item of its own, number 3, for the variant of line item 1."""
-    sale = product_sale(3, 1, "20.00")
+    sale = product_sale(3, qty, f"{qty * 20}.00")
     line = sale["lineItem"]
     assert isinstance(line, dict)
     line["variant"] = {"id": variant(1)}
@@ -1013,6 +1013,45 @@ def test_a_cancelled_entry_beside_a_unit_at_hand_is_not_built_elsewhere(
     details = shop.shortfall().details
     assert f"{X}: 1" in details[UNCOVERED_CONTEXT]
     assert f"{entry['name']} for {entry['work_order']}" in details[ENTRIES_CONTEXT]
+
+
+@pytest.mark.parametrize("qty", [1, 2])
+def test_a_refused_draft_stays_when_a_cancelled_entry_is_replaced_by_hand(
+    shop: Shop, qty: int
+) -> None:
+    shop.place(ORDER, [product_sale(1, 1, "10.00"), second_line(qty)])
+    shop.step()
+    shop.make_work_orders()
+    shop.erpnext.shortages.add(PART)
+    shop.ship(ORDER, shipped(1, [(1, 1), (3, qty)], at=shop.at))
+    entry, draft = shop.erpnext.of(ENTRY)
+    rows = entry["items"]
+    assert isinstance(rows, list)
+    rows[0]["item_code"] = SUBSTITUTE
+    shop.step()
+    assert (entry["docstatus"], draft["docstatus"]) == (1, 0)
+    shop.erpnext.cancel(ENTRY, entry["name"])
+    shop.erpnext.shortages.clear()
+    shop.erpnext.book_by_hand(entry["work_order"])
+
+    shop.step()
+
+    # The missing units may be those the person replaces, so the connector
+    # leaves the draft to them.
+    assert draft in shop.erpnext.of(ENTRY)
+    assert draft["docstatus"] == 0
+    assert shop.delivered() == 0
+    details = shop.shortfall().details
+    assert details[UNCOVERED_CONTEXT] == f"{X}: {qty}"
+    assert details[ENTRIES_CONTEXT].split("; ") == [
+        f"{draft['name']} for {draft['work_order']} ({X}: {qty}): refused",
+        f"{entry['name']} for {entry['work_order']} ({X}: 1): cancelled",
+    ]
+
+    draft["docstatus"] = 1
+    shop.erpnext.bins[X] = 1 + qty
+    shop.step()
+    assert shop.delivered() == 1
 
 
 # Lost answers

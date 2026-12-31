@@ -47,6 +47,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
+from functools import partial
 
 from shopify_erpnext_connector.availability import (
     ZERO_BIN,
@@ -395,7 +396,9 @@ class ShortfallCover:
 
     `builds` are of the connector's own Work Orders, in the order to book
     them, and `by_hand` of hand-made ones. `blocked` are the connector's
-    whose taken output an uncovered item could have used.
+    whose taken output an uncovered item could have used. `unlimited` are the
+    builds as they would be without `cover_shortfall`'s `bookable`, if that
+    leaves some out.
     """
 
     short: Mapping[str, Decimal]
@@ -403,6 +406,7 @@ class ShortfallCover:
     by_hand: tuple[WorkOrderUnits, ...] = ()
     uncovered: Mapping[str, Decimal] = field(default_factory=dict)
     blocked: tuple[WorkOrder, ...] = ()
+    unlimited: tuple[WorkOrderUnits, ...] = ()
 
     @property
     def covering(self) -> tuple[str, ...]:
@@ -546,7 +550,8 @@ def read_cover(
     and which of `work_orders`, the open ones, cover it (`cover_shortfall`).
 
     `cancelled_builds` gives the units of each item whose build for the
-    shipment a person cancelled: they are not built again.
+    shipment a person cancelled: they are not built again. `unlimited` of the
+    result gives the builds as they would be if none were.
 
     `work_orders`, `taken` and `cancelled_builds` must have been read before
     this reads the lines and then the Bins, as `manufacture` explains.
@@ -569,7 +574,8 @@ def read_cover(
         for order in {line.shopify_order_id for line in lines}
         if order is not None and cancelled_in_shopify(connection, order)
     }
-    return cover_shortfall(
+    cover = partial(
+        cover_shortfall,
         shipment.sales_order,
         short,
         work_orders,
@@ -577,11 +583,14 @@ def read_cover(
         cancelled,
         shipped={row.name for row, _ in shipment.rows},
         taken=taken,
-        bookable={
-            code: max(Decimal(0), missing - cancelled_builds.get(code, Decimal(0)))
-            for code, missing in short.items()
-        },
     )
+    bookable = {
+        code: max(Decimal(0), missing - cancelled_builds.get(code, Decimal(0)))
+        for code, missing in short.items()
+    }
+    if bookable == short:
+        return cover()
+    return replace(cover(bookable=bookable), unlimited=cover().builds)
 
 
 def _remaining(work_orders: Sequence[WorkOrder]) -> Decimal:

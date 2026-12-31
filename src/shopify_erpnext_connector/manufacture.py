@@ -9,12 +9,15 @@ Work Order. Work Orders made by hand are never booked.
 No build is booked twice. The shipment's own entries are looked up by key
 before anything is made: a draft for the units still missing is submitted as
 it stands, with any edit a person made, and any other draft is deleted. A
-Work Order with a submitted or cancelled entry for the shipment gets no
-further one. The units of a cancelled entry are booked from no other Work Order
-either; an entry on the order's record that ERPNext no longer has counts as
-cancelled. The unit of a submitted entry is in stock or was taken by another
-delivery, and a taken one is booked from another Work Order. Units in other live
-drafts are not available, since ERPNext counts them as entered.
+Work Order with a submitted or cancelled entry for the shipment gets no further
+one. The units of a cancelled entry are booked from no other Work Order either;
+an entry on the order's record that ERPNext no longer has counts as cancelled.
+Once a person has replaced a cancelled unit, those still missing may be it or a
+draft's, so a draft only the cancelled units leave no room for is neither
+submitted nor deleted, and stays for a person to submit. The unit of a submitted
+entry is in stock or was taken by another delivery, and a taken one is booked
+from another Work Order. Units in other live drafts are not available, since
+ERPNext counts them as entered.
 
 That holds only in this order of reads: Work Orders, entries, Bins and, if there
 is anything to book, the shipment's Delivery Note. A write whose answer was lost
@@ -249,6 +252,24 @@ class _Found:
     delivered: bool
 
 
+def _left_to_a_person(found: _Found) -> list[WaitingEntry]:
+    """The drafts that only the shipment's cancelled units leave no room for."""
+    due = {build.work_order.name: build for build in found.cover.builds}
+    return [
+        WaitingEntry(
+            EntryState.REFUSED,
+            build.work_order.name,
+            draft.qty,
+            draft.name,
+            item_code=build.work_order.item_code,
+        )
+        for build in found.cover.unlimited
+        if (draft := found.drafts.get(build.work_order.name)) is not None
+        and build != (limited := due.get(build.work_order.name))
+        and (limited is None or draft.makes(build))
+    ]
+
+
 class _Builder:
     def __init__(
         self,
@@ -310,9 +331,12 @@ class _Builder:
         self._record_unrecorded(found.settled)
         if found.delivered:
             return Builds({}, draft_left=bool(found.drafts), delivered=True)
-        due = {build.work_order.name: build for build in cover.builds}
-        drafts = dict(found.drafts)
-        for work_order, draft in found.drafts.items():
+        kept = _left_to_a_person(found)
+        kept_names = {entry.work_order for entry in kept}
+        builds = [b for b in cover.builds if b.work_order.name not in kept_names]
+        due = {build.work_order.name: build for build in builds}
+        drafts = {w: d for w, d in found.drafts.items() if w not in kept_names}
+        for work_order, draft in tuple(drafts.items()):
             build = due.get(work_order)
             if build is not None and draft.makes(build):
                 continue
@@ -328,11 +352,11 @@ class _Builder:
                     refusal_code(refusal),
                     refusal.detail,
                 )
-                return self._outcome(found, cover.builds, [held], ())
+                return self._outcome(found, cover.builds, [held, *kept], ())
             del drafts[work_order]
         booked: list[str] = []
-        refused: list[WaitingEntry] = []
-        for build in cover.builds:
+        refused = list(kept)
+        for build in builds:
             result = self._book(build, drafts.get(build.work_order.name))
             if isinstance(result, WaitingEntry):
                 refused.append(result)
