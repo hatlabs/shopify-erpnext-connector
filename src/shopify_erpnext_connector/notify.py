@@ -404,7 +404,12 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "cause is gone, such as the short part being in stock or the "
             "draft listing the part the unit was built with instead. A draft "
             "whose quantity is no longer what the shipment misses is deleted "
-            "and, if units are still missing, made anew. An entry in state "
+            "and, if units are still missing, made anew. Once a cancelled "
+            "entry of the same Item has been replaced outside the connector, "
+            "a refused draft can be left as it is, neither submitted nor "
+            "deleted, since the connector cannot tell which of the units is "
+            "still missing; it then goes through only when submitted in "
+            "ERPNext. An entry in state "
             '"another draft" was made outside the connector or for another '
             "shipment, and holds its Work Order's units until it is submitted "
             "or deleted. Units freed by deleting it are booked by the next "
