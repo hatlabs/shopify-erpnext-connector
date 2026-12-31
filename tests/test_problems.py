@@ -10,6 +10,8 @@ from shopify_erpnext_connector.config import Environment
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
     ENTRIES_CONTEXT,
+    IN_STOCK,
+    IN_STOCK_CONTEXT,
     NOTICE_KINDS,
     UNCOVERED_CONTEXT,
     Problem,
@@ -496,6 +498,7 @@ def stored_shortfall(
     "context",
     [
         {UNCOVERED_CONTEXT: "TEST-SKU-001: 1"},
+        {IN_STOCK_CONTEXT: IN_STOCK},
         {COVERED_BY_CONTEXT: "WO-00001", UNCOVERED_CONTEXT: "TEST-SKU-002: 1"},
         {COVERED_BY_CONTEXT: "WO-00001", ENTRIES_CONTEXT: "STE-00001: cancelled"},
     ],

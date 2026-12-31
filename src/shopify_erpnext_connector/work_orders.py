@@ -78,6 +78,8 @@ from shopify_erpnext_connector.intake import append_record, order_record
 from shopify_erpnext_connector.numeric import is_number
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
+    IN_STOCK,
+    IN_STOCK_CONTEXT,
     SHORT_ITEMS_CONTEXT,
     UNCOVERED_CONTEXT,
     Problem,
@@ -414,10 +416,10 @@ class ShortfallCover:
         return tuple(sorted({u.work_order.name for u in units}))
 
     def context(self) -> dict[str, str]:
-        """The cover as the shortfall problem's context; none without a
-        short item."""
+        """The cover as the shortfall problem's context: with no short item,
+        that ERPNext refused the Delivery Note although stock covers it."""
         if not self.short:
-            return {}
+            return {IN_STOCK_CONTEXT: IN_STOCK}
         context = {SHORT_ITEMS_CONTEXT: _quantities(self.short)}
         if self.covering:
             context[COVERED_BY_CONTEXT] = ", ".join(self.covering)

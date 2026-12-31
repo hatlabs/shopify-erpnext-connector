@@ -12,7 +12,7 @@ Communication before answering, so a retry may duplicate the email; that is
 accepted. Attempts are bounded per problem version and spaced apart, so a
 broken mail account does not repeat the email every pass. A stock shortfall
 is not emailed until its delay is over, unless Work Orders are on and it needs
-more than hand-made ones being booked (`email_waits`).
+something else than hand-made ones being booked (`email_waits`).
 
 An email is read by someone who may not know the connector, such as a support
 service, so it says what the connector is and states how the problem resolves
@@ -390,13 +390,19 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "ERPNext named one. Builds held up so far lists each Work Order "
             "whose entry was refused, blocked by another draft or cancelled "
             "since this problem opened, settled ones included; a new one "
-            "sends this email again."
+            "sends this email again. Refused with stock at hand means the "
+            "warehouse holds enough of each Item, and ERPNext refused the "
+            "Delivery Note all the same, as it does when the stock is "
+            "reserved for other documents. Stock at hand earlier means units "
+            "that were there at one refusal were missing at a later try; the "
+            "other lines give the present state."
         ),
         how_it_resolves=(
             "The connector keeps its draft Delivery Note and retries at "
             "growing intervals. It submits the draft and closes this problem "
             "once the warehouse holds enough stock of the draft's Items, such "
-            "as when a finished build is booked; the order's later "
+            "as when a finished build is booked, that is not reserved for "
+            "other documents; the order's later "
             'fulfillments follow. A Manufacture entry in state "refused" is '
             "one ERPNext refused to make, submit or delete. Its draft, if it "
             "got one, stays in ERPNext, and each retry submits it as it then "
