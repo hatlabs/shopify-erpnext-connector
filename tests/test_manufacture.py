@@ -36,6 +36,7 @@ from shopify_erpnext_connector.problems import (
     IN_STOCK,
     IN_STOCK_CONTEXT,
     SHORT_ITEMS_CONTEXT,
+    STOCK_GONE_DETAIL,
     UNCOVERED_CONTEXT,
     Problem,
     ProblemKind,
@@ -785,6 +786,54 @@ def test_a_shortfall_without_a_held_up_build_keeps_its_fingerprint(
     details = {k: problem.details[k] for k in ("Order", "Event", "Reason")}
     expected = Problem(problem.kind, problem.subject, details)
     assert problem.fingerprint == expected.fingerprint
+
+
+@pytest.mark.parametrize("hand_made", [False, True])
+def test_a_shortfall_whose_units_come_but_are_reserved(
+    shop: Shop, hand_made: bool
+) -> None:
+    shop.order(ORDER, (1, 1))
+    made = shop.work_order("SO-0001-I1")
+    if hand_made:
+        made[CONNECTOR_KEY_FIELD] = None
+    else:
+        shop.erpnext.cancel("Work Order", made["name"])
+    shop.erpnext.shortages.add(X)
+    shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+    if hand_made:
+        assert email_due_at(shop.shortfall(), ORDERS) is not None
+    else:
+        emailed(shop)
+    shop.erpnext.bins[X] = 1
+
+    shop.step()
+
+    problem = shop.shortfall()
+    assert problem.details[IN_STOCK_CONTEXT] == IN_STOCK
+    # One emailed as short is not emailed again; a waiting one no longer waits.
+    assert problem.email_pending is hand_made
+    assert email_due_at(problem, ORDERS) is None
+
+
+def test_reserved_units_shipped_elsewhere_are_emailed_once_more(shop: Shop) -> None:
+    shop.order(ORDER, (1, 1))
+    shop.erpnext.cancel("Work Order", shop.work_order("SO-0001-I1")["name"])
+    shop.erpnext.bins[X] = 1
+    shop.erpnext.shortages.add(X)
+    shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+    assert STOCK_GONE_DETAIL not in emailed(shop).details
+    shop.erpnext.bins[X] = 0
+
+    shop.step()
+
+    details = emailed(shop).details
+    assert details[UNCOVERED_CONTEXT] == f"{X}: 1"
+    assert STOCK_GONE_DETAIL in details
+    assert email_due_at(shop.shortfall(), ORDERS) is None
+    for stock in (1, 0):
+        shop.erpnext.bins[X] = stock
+        shop.step()
+        assert not shop.shortfall().email_pending
 
 
 # Other people's entries

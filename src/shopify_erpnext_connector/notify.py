@@ -393,7 +393,8 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "sends this email again. Refused with stock at hand means the "
             "warehouse holds enough of each Item, and ERPNext refused the "
             "Delivery Note all the same, as it does when the stock is "
-            "reserved for other documents."
+            "reserved for other documents. Stock at hand earlier means units "
+            "are missing now that were there when it was refused."
         ),
         how_it_resolves=(
             "The connector keeps its draft Delivery Note and retries at "

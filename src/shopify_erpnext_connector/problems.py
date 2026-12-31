@@ -48,6 +48,10 @@ _DUE_AT_ONCE = (UNCOVERED_CONTEXT, ENTRIES_CONTEXT, IN_STOCK_CONTEXT)
 # The detail of a stock shortfall naming each Work Order whose Manufacture
 # entry was refused, blocked or cancelled since the problem opened.
 HELD_UP_DETAIL = "Builds held up so far"
+# The detail of a stock shortfall that lacks units ERPNext held when it first
+# refused them; it stays while the problem is open, so it is emailed once.
+STOCK_GONE_DETAIL = "Stock at hand earlier"
+STOCK_GONE = "no longer there, as when the document it was reserved for shipped it"
 
 
 class ProblemKind(StrEnum):

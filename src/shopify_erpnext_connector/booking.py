@@ -123,8 +123,13 @@ from shopify_erpnext_connector.intake import (
 from shopify_erpnext_connector.problems import (
     EVENT_KEY_DETAIL,
     HELD_UP_DETAIL,
+    IN_STOCK_CONTEXT,
+    SHORT_ITEMS_CONTEXT,
+    STOCK_GONE,
+    STOCK_GONE_DETAIL,
     Problem,
     ProblemKind,
+    StoredProblem,
     get_problem,
     record_check,
     record_found,
@@ -3746,6 +3751,7 @@ class _Booking:
                 halt=halt,
                 short=short,
                 held_up=self._held_up_so_far(order, held_up) if short else (),
+                stock_gone=short and self._stock_gone(order, identifiers),
             )
             if not self._dry:
                 record_found(self._connection, [problem], self._now)
@@ -3769,16 +3775,25 @@ class _Booking:
         is dropped while the problem is open: its fingerprint then changes
         only for a new one, and not when a try that could not read the entries
         is followed by one that could."""
+        stored = self._open_shortfall(order)
+        named = stored.details.get(HELD_UP_DETAIL) if stored is not None else None
+        before = named.split(_HELD_UP_SEPARATOR) if named else []
+        return sorted({*before, *held_up})
+
+    def _stock_gone(self, order: StoredOrder, context: Mapping[str, str]) -> bool:
+        """Whether the order's open shortfall was refused with its units in
+        stock, and it or `context` has since shown them missing."""
+        stored = self._open_shortfall(order)
+        return stored is not None and (
+            STOCK_GONE_DETAIL in stored.details
+            or (IN_STOCK_CONTEXT in stored.details and SHORT_ITEMS_CONTEXT in context)
+        )
+
+    def _open_shortfall(self, order: StoredOrder) -> StoredProblem | None:
         stored = get_problem(
             self._connection, ProblemKind.ORDER_STOCK_SHORTFALL, order.order_id
         )
-        named = (
-            stored.details.get(HELD_UP_DETAIL)
-            if stored is not None and stored.resolved_at is None
-            else None
-        )
-        before = named.split(_HELD_UP_SEPARATOR) if named else []
-        return sorted({*before, *held_up})
+        return stored if stored is not None and stored.resolved_at is None else None
 
     def _recorded(
         self,
@@ -3845,6 +3860,7 @@ def _problem(
     halt: bool = False,
     short: bool = False,
     held_up: Sequence[str] = (),
+    stock_gone: bool = False,
 ) -> Problem:
     """The failed event's problem. `identifiers` are shown, for the skip
     command and the reader, but not fingerprinted: adding one emails no
@@ -3858,6 +3874,8 @@ def _problem(
         details["In ERPNext so far"] = ", ".join(documents)
     if held_up:
         details[HELD_UP_DETAIL] = _HELD_UP_SEPARATOR.join(held_up)
+    if stock_gone:
+        details[STOCK_GONE_DETAIL] = STOCK_GONE
     if halt:
         kind = ProblemKind.ORDER_EVENT_HALTED
     elif short:
