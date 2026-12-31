@@ -293,6 +293,10 @@ _SOURCE_RANK = {
 }
 
 
+def event_key(source_id: str, state: str) -> str:
+    return f"{source_id}#{state}" if state else source_id
+
+
 @dataclass(frozen=True)
 class Event:
     """A Shopify event; `state` is '' for a source without one."""
@@ -307,7 +311,7 @@ class Event:
 
     @property
     def key(self) -> str:
-        return f"{self.source_id}#{self.state}" if self.state else self.source_id
+        return event_key(self.source_id, self.state)
 
     def describe(self) -> str:
         words = [str(self.source), self.kind]

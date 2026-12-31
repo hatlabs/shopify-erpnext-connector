@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -678,6 +679,34 @@ def _open_problem_lines(problem: JsonObject) -> list[str]:
     return [_open_problem_line(problem), *details]
 
 
+def _printable(line: str) -> str:
+    """The line with control and format characters escaped, so that they cannot
+    drive the terminal."""
+    return "".join(
+        ch.encode("unicode_escape").decode()
+        if ch != "\t" and unicodedata.category(ch).startswith("C")
+        else ch
+        for ch in line
+    )
+
+
+def _message_lines(message: JsonObject) -> list[str]:
+    """When and for which event ERPNext refused, with its text under it."""
+    count = message.get("count")
+    repeats = (
+        f"  {count} times since {message.get('first_recorded_at')}"
+        if count != 1
+        else ""
+    )
+    return [
+        f"{message.get('recorded_at')}  {message.get('event')}{repeats}",
+        *(
+            f"  {_printable(line)}"
+            for line in _field(message, "message", str).splitlines()
+        ),
+    ]
+
+
 def _render_order(document: JsonObject) -> str:
     order = _object(document, "order")
     lines = [
@@ -701,6 +730,14 @@ def _render_order(document: JsonObject) -> str:
     ]
     lines += _section("Documents", documents)
     lines += _section("Record", [_record_line(e) for e in _objects(document, "record")])
+    # A connector older than the CLI does not report them.
+    if document.get("messages") is None:
+        lines.append("ERPNext messages: unknown")
+    else:
+        messages = [
+            line for m in _objects(document, "messages") for line in _message_lines(m)
+        ]
+        lines += _section("ERPNext messages", messages)
     problems = [
         line for p in _objects(document, "problems") for line in _problem_lines(p)
     ]
@@ -1067,7 +1104,8 @@ def _parser() -> argparse.ArgumentParser:
     order = commands.add_parser(
         "order",
         parents=[common],
-        help="an order's events, ERPNext documents, record and problems",
+        help="an order's events, ERPNext documents, record, ERPNext messages"
+        " and problems",
     )
     order.add_argument("order", help=_ORDER_HELP)
     order.set_defaults(

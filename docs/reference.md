@@ -52,6 +52,10 @@ Reads are `GET` with their parameters in the query string. Mutations are `POST` 
 
 `/order/accept` answers with `documents` too, one per document accepted: `doctype`, `kind`, `booked` (the name booked), `accepted` (the name accepted, or null for none) and `totals` (the totals accepted, by field).
 
+### Order messages
+
+`/order` also answers with `messages`, the full texts ERPNext refused the order's bookings with, newest first and none older than 90 days. Identical texts for the same event, which retries produce, are one entry. Each holds `recorded_at`, when the text last came; `first_recorded_at`; `count`; `event`, the key of the event refused; and `message`, the text as ERPNext sent it, line breaks and control characters included. The texts can name customers; no other route answers with them.
+
 ### Waiting for a pass
 
 A pass holds the worker's writer lock from start to end. Every mutation but `/dry-run` takes that lock first, so it never interleaves with a pass, and waits up to 90 seconds for a running pass to release it; if the pass is still running it answers 503 and changes nothing. `/dry-run` skips the lock: a pass reads the setting once at its start, so a change takes effect from the next pass.

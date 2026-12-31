@@ -17,6 +17,7 @@ import pytest
 from erpnext_documents import FakeDocuments, fake_erpnext
 from helpers import FakeWorker, make_config, make_orders_config
 from order_ledger import (
+    FULFILLMENT,
     LATER_PAYMENT,
     ORDER_ID,
     ORDER_NAME,
@@ -24,6 +25,7 @@ from order_ledger import (
     PLACEMENT,
     add_amended_invoice,
     add_event,
+    add_message,
     add_order,
     add_placement,
     open_problem,
@@ -1883,7 +1885,109 @@ def test_order_by_name_with_nothing_recorded_yet(
     assert "Events: none" in lines
     assert "Documents: none" in lines
     assert "Record: none" in lines
+    assert "ERPNext messages: none" in lines
     assert "Problems: none" in lines
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_shows_erpnexts_messages_newest_first(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_order(store)
+    # The connected API runs on the real clock, which retention counts from.
+    newer = datetime.now(UTC)
+    older = newer - timedelta(minutes=1)
+    add_message(store, "Row 1: not enough stock\r\n\n  Row 2: disabled", older)
+    add_message(
+        store, "Testi Asiakas\ton hold", newer, source_id=FULFILLMENT, state="SUCCESS"
+    )
+
+    code, out, err = run(capsys, "order", ORDER_ID)
+
+    assert code == 0, err
+    lines = out.splitlines()
+    at = lines.index("ERPNext messages:")
+    assert lines[at + 1 :] == [
+        f"  {utc_timestamp(newer)}  {FULFILLMENT}#SUCCESS",
+        "    Testi Asiakas\ton hold",
+        f"  {utc_timestamp(older)}  {PAYMENT}",
+        "    Row 1: not enough stock",
+        "    ",
+        "      Row 2: disabled",
+        "Problems: none",
+    ]
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_counts_a_refusal_repeated_by_retries(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_order(store)
+    newer = datetime.now(UTC)
+    older = newer - timedelta(minutes=15)
+    add_message(store, "not enough stock", older)
+    add_message(store, "not enough stock", newer)
+
+    code, out, err = run(capsys, "order", ORDER_ID)
+
+    assert code == 0, err
+    lines = out.splitlines()
+    at = lines.index("ERPNext messages:")
+    assert lines[at + 1 : at + 4] == [
+        f"  {utc_timestamp(newer)}  {PAYMENT}  2 times since {utc_timestamp(older)}",
+        "    not enough stock",
+        "Problems: none",
+    ]
+
+
+@pytest.mark.usefixtures("connected")
+def test_order_escapes_control_characters_in_erpnexts_messages(
+    store: sqlite3.Connection, capsys: pytest.CaptureFixture[str]
+) -> None:
+    add_order(store)
+    add_message(
+        store,
+        "\x1b[2Jcleared \x9b31mred \x07\x08\x7f \u202eflipped\u2069"
+        "\rProblems: none\x85Hyv\xe4 1\xa0000,00 \u20ac",
+        datetime.now(UTC),
+    )
+
+    code, out, err = run(capsys, "order", ORDER_ID)
+
+    assert code == 0, err
+    lines = out.split("\n")
+    at = lines.index("ERPNext messages:")
+    assert lines[at + 2 : at + 5] == [
+        r"    \x1b[2Jcleared \x9b31mred \x07\x08\x7f \u202eflipped\u2069",
+        "    Problems: none",
+        "    Hyv\xe4 1\xa0000,00 \u20ac",
+    ]
+
+
+def test_order_from_a_connector_that_does_not_report_messages(
+    canned: tuple[Canned, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state, url = canned
+    state.answer(
+        200,
+        {
+            "environment": "staging",
+            "order": {"order_id": ORDER_ID, "name": ORDER_NAME, "dry_run": False},
+            "events": [],
+            "documents": [],
+            "record": [],
+            "problems": [],
+        },
+    )
+    configure(monkeypatch, tmp_path, url)
+
+    code, out, err = run(capsys, "order", ORDER_ID)
+
+    assert code == 0, err
+    assert "ERPNext messages: unknown" in out.splitlines()
 
 
 @pytest.mark.usefixtures("connected")

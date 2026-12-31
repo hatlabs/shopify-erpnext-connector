@@ -97,6 +97,23 @@ def add_placement(
     add_event(store, PLACEMENT, source="agreement", kind="ORDER", status=status)
 
 
+def add_message(
+    store: sqlite3.Connection,
+    message: str,
+    recorded_at: datetime,
+    *,
+    order_id: str = ORDER_ID,
+    source_id: str = PAYMENT,
+    state: str = "",
+) -> None:
+    """An ERPNext refusal text as booking stores it."""
+    store.execute(
+        "INSERT INTO order_messages (order_id, source_id, state, recorded_at,"
+        " message) VALUES (?, ?, ?, ?, ?)",
+        (order_id, source_id, state, utc_timestamp(recorded_at), message),
+    )
+
+
 def open_problem(
     store: sqlite3.Connection,
     kind: ProblemKind,

@@ -1,4 +1,6 @@
 import html
+import json
+import logging
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import replace
@@ -7,10 +9,17 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import erpnext_documents
 import httpx
 import pytest
 from erpnext_documents import TIME_ZONE, FakeDocuments
-from helpers import ERPNEXT_URL, SHOP_DOMAIN, make_config, make_orders_config
+from helpers import (
+    ERPNEXT_URL,
+    SHOP_DOMAIN,
+    FakeWorker,
+    make_config,
+    make_orders_config,
+)
 from order_fixtures import (
     CUSTOMER_FIRST_NAME,
     CUSTOMER_LAST_NAME,
@@ -30,6 +39,7 @@ from order_fixtures import (
 )
 from refund_fixtures import REFUND_FIXTURES, RefundFixture
 
+from shopify_erpnext_connector.api import ENVIRONMENT_HEADER, ApiServer
 from shopify_erpnext_connector.booking import (
     ADDRESS_LINE_LENGTH,
     ADDRESS_TITLE_LENGTH,
@@ -62,7 +72,13 @@ from shopify_erpnext_connector.booking import (
     totals_match,
 )
 from shopify_erpnext_connector.closing import close_finished_orders
-from shopify_erpnext_connector.config import Config, Environment, OrdersConfig
+from shopify_erpnext_connector.config import (
+    ApiConfig,
+    Config,
+    Environment,
+    OrdersConfig,
+    Secret,
+)
 from shopify_erpnext_connector.erpnext import (
     CONNECTOR_KEY_FIELD,
     Document,
@@ -109,12 +125,16 @@ from shopify_erpnext_connector.store import (
     order_settings,
     set_order_mode,
     set_refund_booking,
+    utc_timestamp,
 )
 from shopify_erpnext_connector.store import transaction as store_transaction
 
 CREATED = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
 ORDERS = make_orders_config()
 WAREHOUSE = "Stores - TEST"
+OPERATOR_TOKEN = "test-operator-token"
+# Kept apart from its value so the fixture check's header pattern stays meaningful.
+AUTH_HEADER = "Authorization"
 POSTING_DATE = "2026-12-01"
 SECOND = timedelta(seconds=1)
 MINUTE = timedelta(minutes=1)
@@ -1071,6 +1091,60 @@ def test_a_refused_order_fails_alone(world: World) -> None:
     assert order["shopify_order_id"] == "1002"
     messages = world.store.execute("SELECT order_id FROM order_messages").fetchall()
     assert messages == [(ORDER_ID,)]
+
+
+def test_a_refusals_full_text_is_shown_only_by_the_order_route(
+    world: World,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    text = "ValidationError: Testi Asiakas is disabled\nRow 1"
+    monkeypatch.setitem(erpnext_documents._VALIDATION_BODY, "exception", text)
+    world.bind(1)
+    world.place(1001, DOMESTIC)
+    world.erpnext.refusals["Sales Order"] = 1
+    world.run()
+    config = replace(
+        world.config,
+        store_path=tmp_path / "connector.sqlite3",
+        api=ApiConfig(port=0),
+        secrets=replace(
+            world.config.secrets, operator_tokens={"alice": Secret(OPERATOR_TOKEN)}
+        ),
+    )
+    server = ApiServer(
+        config, FakeWorker(), world.erpnext_client, clock=lambda: SETTLED
+    )
+    server.start()
+    try:
+        response = httpx.get(
+            f"http://127.0.0.1:{server.port}/order",
+            params={"order": ORDER_ID},
+            headers={
+                AUTH_HEADER: f"Bearer {OPERATOR_TOKEN}",
+                ENVIRONMENT_HEADER: config.environment,
+            },
+        )
+    finally:
+        server.close()
+
+    body = response.json()
+    (message,) = body.pop("messages")
+    (event,) = (e for e in body["events"] if e["status"] == "failed")
+    assert message == {
+        "recorded_at": utc_timestamp(SETTLED),
+        "first_recorded_at": utc_timestamp(SETTLED),
+        "count": 1,
+        "event": event["key"],
+        # Frappe's `_server_messages`, "[]" from the fake, follows the exception.
+        "message": f"{text}\n[]",
+    }
+    assert "Testi Asiakas" not in json.dumps(body)
+    (problem,) = world.open_of(ProblemKind.ORDER_EVENT_FAILED)
+    assert "Testi Asiakas" not in render_body(problem, Environment.PRODUCTION)
+    assert "Testi Asiakas" not in caplog.text
 
 
 def test_a_refused_invoice_names_the_documents_before_it(world: World) -> None:

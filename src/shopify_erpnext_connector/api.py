@@ -80,6 +80,7 @@ from shopify_erpnext_connector.intake import (
     Classification,
     EventStatus,
     StoredOrder,
+    event_key,
     order_events,
     order_record,
     stored_order,
@@ -129,6 +130,7 @@ from shopify_erpnext_connector.retry import READ_TIMEOUT_SECONDS
 from shopify_erpnext_connector.store import (
     OrderMode,
     dry_run,
+    order_messages,
     order_settings,
     set_dry_run,
     set_order_mode,
@@ -778,6 +780,16 @@ class ApiServer:
                         "detail": dict(entry.detail),
                     }
                     for entry in order_record(connection, order_id)
+                ],
+                "messages": [
+                    {
+                        "recorded_at": m.recorded_at,
+                        "first_recorded_at": m.first_recorded_at,
+                        "count": m.count,
+                        "event": event_key(m.source_id, m.state),
+                        "message": m.message,
+                    }
+                    for m in order_messages(connection, order_id, self._clock())
                 ],
                 "problems": [
                     self.problem_json(p) for p in order_problems(connection, order_id)
