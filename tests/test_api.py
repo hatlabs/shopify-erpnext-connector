@@ -23,6 +23,7 @@ from helpers import (
 )
 from order_ledger import (
     BOOKED_TOTALS,
+    FULFILLMENT,
     LATER_PAYMENT,
     ORDER_ID,
     ORDER_NAME,
@@ -31,6 +32,7 @@ from order_ledger import (
     PLACEMENT,
     add_amended_invoice,
     add_event,
+    add_message,
     add_order,
     add_placement,
     open_problem,
@@ -74,6 +76,7 @@ from shopify_erpnext_connector.problems import (
 from shopify_erpnext_connector.push import PushOutcome
 from shopify_erpnext_connector.retry import READ_TIMEOUT_SECONDS
 from shopify_erpnext_connector.store import (
+    ORDER_PAYLOAD_RETENTION,
     OrderMode,
     dry_run,
     open_store,
@@ -2029,6 +2032,99 @@ def test_order_shows_resolved_problems_too(
     (problem,) = get_order(client, ORDER_ID).json()["problems"]
 
     assert problem["resolved_at"] == utc_timestamp(NOW)
+
+
+def test_order_shows_erpnexts_messages_newest_first(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    add_order(store)
+    # Stored out of time order; the last two share a time.
+    add_message(store, "second", NOW - timedelta(minutes=2))
+    add_message(store, "first", NOW - timedelta(minutes=3))
+    add_message(store, "third", NOW - timedelta(minutes=1))
+    add_message(
+        store,
+        "fourth\nof two lines \x1b[31m",
+        NOW - timedelta(minutes=1),
+        source_id=FULFILLMENT,
+        state="SUCCESS",
+    )
+
+    messages = get_order(client, ORDER_ID).json()["messages"]
+
+    assert [m["message"] for m in messages] == [
+        "fourth\nof two lines \x1b[31m",
+        "third",
+        "second",
+        "first",
+    ]
+    assert messages[0] == {
+        "recorded_at": utc_timestamp(NOW - timedelta(minutes=1)),
+        "first_recorded_at": utc_timestamp(NOW - timedelta(minutes=1)),
+        "count": 1,
+        "event": f"{FULFILLMENT}#SUCCESS",
+        "message": "fourth\nof two lines \x1b[31m",
+    }
+
+
+def test_order_shows_a_refusal_repeated_by_retries_once(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    add_order(store)
+    for minutes in (50, 35, 5):
+        add_message(store, "not enough stock", NOW - timedelta(minutes=minutes))
+    add_message(store, "disabled", NOW - timedelta(minutes=20))
+    add_message(
+        store, "not enough stock", NOW - timedelta(minutes=60), source_id=FULFILLMENT
+    )
+
+    messages = get_order(client, ORDER_ID).json()["messages"]
+
+    assert [(m["event"], m["message"], m["count"]) for m in messages] == [
+        (PAYMENT, "not enough stock", 3),
+        (PAYMENT, "disabled", 1),
+        (FULFILLMENT, "not enough stock", 1),
+    ]
+    assert messages[0]["recorded_at"] == utc_timestamp(NOW - timedelta(minutes=5))
+    assert messages[0]["first_recorded_at"] == utc_timestamp(
+        NOW - timedelta(minutes=50)
+    )
+
+
+def test_order_shows_no_messages_of_another_order(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    add_order(store)
+    add_order(store, OTHER_ORDER_ID, "#1002")
+    add_message(store, "another order's", NOW, order_id=OTHER_ORDER_ID)
+
+    assert get_order(client, ORDER_ID).json()["messages"] == []
+
+
+def test_order_shows_no_message_past_retention_before_it_is_purged(
+    client: httpx.Client, store: sqlite3.Connection
+) -> None:
+    add_order(store)
+    cutoff = NOW - ORDER_PAYLOAD_RETENTION
+    add_message(store, "past retention", cutoff - timedelta(microseconds=1))
+    add_message(store, "at the cutoff", cutoff)
+
+    messages = get_order(client, ORDER_ID).json()["messages"]
+
+    assert [m["message"] for m in messages] == ["at the cutoff"]
+
+
+@pytest.mark.parametrize("headers", [{}, operator(METRICS_TOKEN)])
+def test_order_messages_need_an_operator_token(
+    client: httpx.Client, store: sqlite3.Connection, headers: dict[str, str]
+) -> None:
+    add_order(store)
+    add_message(store, "names Testi Asiakas", NOW)
+
+    response = client.get("/order", params={"order": ORDER_ID}, headers=headers)
+
+    assert response.status_code == 401
+    assert "Testi Asiakas" not in response.text
 
 
 def test_an_unknown_order_is_not_found(client: httpx.Client) -> None:

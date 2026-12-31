@@ -15,7 +15,7 @@ item codes.
 import sqlite3
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -384,6 +384,38 @@ def purge_order_payloads(connection: sqlite3.Connection, now: datetime) -> int:
         "DELETE FROM order_messages WHERE recorded_at < ?", (cutoff,)
     ).rowcount
     return payloads + messages
+
+
+@dataclass(frozen=True)
+class OrderMessage:
+    """ERPNext's own text of a refusal, the event it refused, and how often.
+    The text can name customers, so `repr` leaves it out."""
+
+    recorded_at: str
+    first_recorded_at: str
+    count: int
+    source_id: str
+    state: str
+    message: str = field(repr=False)
+
+
+def order_messages(
+    connection: sqlite3.Connection, order_id: str, now: datetime
+) -> list[OrderMessage]:
+    """The order's ERPNext messages within retention, newest first.
+
+    A failing event is retried for as long as it fails, so an event's identical
+    messages are counted as one, at the time of the last. Only a full pass purges, so
+    rows past retention can still be stored.
+    """
+    rows = connection.execute(
+        "SELECT MAX(recorded_at), MIN(recorded_at), COUNT(*), source_id, state,"
+        " message FROM order_messages WHERE order_id = ? AND recorded_at >= ?"
+        " GROUP BY source_id, state, message"
+        " ORDER BY MAX(recorded_at) DESC, MAX(id) DESC",
+        (order_id, utc_timestamp(now - ORDER_PAYLOAD_RETENTION)),
+    )
+    return [OrderMessage(*row) for row in rows]
 
 
 def purge_push_history(connection: sqlite3.Connection, now: datetime) -> int:
