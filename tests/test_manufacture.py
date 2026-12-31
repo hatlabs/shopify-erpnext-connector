@@ -1015,6 +1015,30 @@ def test_a_cancelled_entry_beside_a_unit_at_hand_is_not_built_elsewhere(
     assert f"{entry['name']} for {entry['work_order']}" in details[ENTRIES_CONTEXT]
 
 
+def test_a_missing_unit_is_built_beside_a_cancelled_one(shop: Shop) -> None:
+    shop.order(OTHER, (1, 1))
+    shop.place(ORDER, [product_sale(1, 1, "10.00"), second_line()])
+    shop.step()
+    shop.make_work_orders()
+    # The other order's Work Order is left with nothing that needs it.
+    shop.cancelled_in_shopify(OTHER)
+    shop.erpnext.shortages.add(X)
+    shop.ship(ORDER, shipped(1, [(1, 1), (3, 1)], at=shop.at))
+    kept, cancelled = shop.erpnext.submitted(ENTRY)
+    shop.erpnext.cancel(ENTRY, cancelled["name"])
+    # Another delivery took the unit of the entry that stands.
+    shop.erpnext.bins[X] = 0
+
+    shop.step()
+
+    spare = shop.work_order("SO-0001-I1")["name"]
+    assert shop.entries() == [(kept["work_order"], 1), (spare, 1)]
+    details = shop.shortfall().details
+    assert details[UNCOVERED_CONTEXT] == f"{X}: 1"
+    named = f"{cancelled['name']} for {cancelled['work_order']}"
+    assert named in details[ENTRIES_CONTEXT]
+
+
 @pytest.mark.parametrize("qty", [1, 2])
 def test_a_refused_draft_stays_when_a_cancelled_entry_is_replaced_by_hand(
     shop: Shop, qty: int
