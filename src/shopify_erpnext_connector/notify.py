@@ -394,7 +394,8 @@ KIND_TEXTS: dict[ProblemKind, KindText] = {
             "warehouse holds enough of each Item, and ERPNext refused the "
             "Delivery Note all the same, as it does when the stock is "
             "reserved for other documents. Stock at hand earlier means units "
-            "are missing now that were there when it was refused."
+            "that were there at one refusal were missing at a later try; the "
+            "other lines give the present state."
         ),
         how_it_resolves=(
             "The connector keeps its draft Delivery Note and retries at "
