@@ -31,11 +31,16 @@ CLI_NAME = "shopify-erpnext-connector"
 # The detail naming the event an order problem is about, by its ledger key.
 EVENT_KEY_DETAIL = "Event key"
 # The context of a stock shortfall while Work Orders are on: what each short
-# item misses, and either the open Work Orders covering it or what they leave
-# uncovered, which makes its email due at once.
+# item misses, the open Work Orders covering it, what is left uncovered, and
+# the Manufacture entries it waits on. Either of the last two makes its email
+# due at once.
 SHORT_ITEMS_CONTEXT = "Short items"
 COVERED_BY_CONTEXT = "Covered by Work Orders"
 UNCOVERED_CONTEXT = "Not covered by open Work Orders"
+ENTRIES_CONTEXT = "Manufacture entries"
+# The detail of a stock shortfall naming each Work Order whose Manufacture
+# entry was refused, blocked or cancelled since the problem opened.
+HELD_UP_DETAIL = "Builds held up so far"
 
 
 class ProblemKind(StrEnum):
@@ -61,7 +66,7 @@ class ProblemKind(StrEnum):
     ORDER_DELIVERY_FAILED = "order_delivery_failed"
     # A Delivery Note ERPNext refused for too little stock; emailed only once
     # it has been open for the configured delay, unless Work Orders are on
-    # and they do not cover it.
+    # and it needs more than hand-made ones being booked.
     ORDER_STOCK_SHORTFALL = "order_stock_shortfall"
     # An order whose documents in ERPNext no longer match what the connector
     # booked, found by reconciliation.
@@ -296,12 +301,13 @@ def email_due_at(
     """When the problem's email becomes due, or None if it is due at once: a
     stock shortfall is emailed only once it has been open for
     `shortfall_email_delay`, counted from when it opened, so a change in it
-    does not restart the wait. One that open Work Orders were found not to
-    cover is due at once."""
+    does not restart the wait. While Work Orders are on, one that open Work
+    Orders do not cover, or that a Manufacture entry holds up, is due at
+    once."""
     if (
         problem.kind is not ProblemKind.ORDER_STOCK_SHORTFALL
         or orders is None
-        or UNCOVERED_CONTEXT in problem.details
+        or not problem.details.keys().isdisjoint((UNCOVERED_CONTEXT, ENTRIES_CONTEXT))
     ):
         return None
     return parse_utc_timestamp(problem.opened_at) + orders.shortfall_email_delay

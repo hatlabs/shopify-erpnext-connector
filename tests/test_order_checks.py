@@ -1,5 +1,6 @@
 import json
 import time
+from collections.abc import Callable
 from dataclasses import replace
 
 import httpx
@@ -26,7 +27,7 @@ ORDERS = make_orders_config()
 # Company, Cost Center, Customer Group, Customer, Account and Item.
 MASTER_DOCTYPES = 6
 # One metadata read per doctype carrying connector_key.
-KEYED_DOCTYPES = 7
+KEYED_DOCTYPES = 8
 
 
 def client_of(erpnext: FakeErpNext) -> ErpNextClient:
@@ -39,8 +40,14 @@ def check(
     orders: OrdersConfig = ORDERS,
     *,
     refund_booking: bool = False,
+    work_orders: bool = False,
 ) -> None:
-    check_order_setup(client_of(erpnext), orders, refund_booking=refund_booking)
+    check_order_setup(
+        client_of(erpnext),
+        orders,
+        refund_booking=refund_booking,
+        work_orders=work_orders,
+    )
 
 
 def refusal(
@@ -48,9 +55,10 @@ def refusal(
     orders: OrdersConfig = ORDERS,
     *,
     refund_booking: bool = False,
+    work_orders: bool = False,
 ) -> str:
     with pytest.raises(OrderSetupError) as raised:
-        check(erpnext, orders, refund_booking=refund_booking)
+        check(erpnext, orders, refund_booking=refund_booking, work_orders=work_orders)
     return str(raised.value)
 
 
@@ -69,6 +77,7 @@ def test_custom_fields_cover_every_document_the_connector_writes() -> None:
         if CONNECTOR_KEY_FIELD in fields
     } == {
         "Work Order",
+        "Stock Entry",
         "Sales Order",
         "Sales Invoice",
         "Payment Entry",
@@ -90,6 +99,7 @@ def test_custom_fields_cover_every_document_the_connector_writes() -> None:
         ("Sales Order", CONNECTOR_KEY_FIELD),
         ("Address", CONNECTOR_KEY_FIELD),
         ("Work Order", CONNECTOR_KEY_FIELD),
+        ("Stock Entry", CONNECTOR_KEY_FIELD),
         ("Delivery Note", "shopify_fulfillment_id"),
         ("Customer", "shopify_customer_id"),
     ],
@@ -221,7 +231,7 @@ def test_network_failure_reading_metadata_is_not_a_setup_refusal() -> None:
     client = ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
 
     with pytest.raises(ErpNextTransportError):
-        check_order_setup(client, ORDERS, refund_booking=False)
+        check_order_setup(client, ORDERS, refund_booking=False, work_orders=False)
 
 
 def test_journal_entry_is_not_checked() -> None:
@@ -491,7 +501,7 @@ def test_server_error_is_not_a_setup_refusal() -> None:
     client = ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
 
     with pytest.raises(ErpNextHTTPError) as raised:
-        check_order_setup(client, ORDERS, refund_booking=False)
+        check_order_setup(client, ORDERS, refund_booking=False, work_orders=False)
 
     assert not isinstance(raised.value, OrderSetupError)
 
@@ -500,20 +510,33 @@ def test_server_error_is_not_a_setup_refusal() -> None:
 
 
 WORK_ORDER = "MFG-WO-2026-00001"
+STOCK_ENTRY = "MAT-STE-2026-00001"
 MANUFACTURING_USER = "Manufacturing User"
+COST_ACCOUNT_FIELD = "default_operating_cost_account"
+GRANTED = {
+    (doctype, perm)
+    for doctype in ("Work Order", "Stock Entry")
+    for perm in ("create", "submit")
+}
+HAS_PERMISSION = "frappe.client.has_permission"
+GET_ROLES = "frappe.core.doctype.user.user.get_current_user_roles"
 # Long enough that no test reaches it.
 NO_DEADLINE = 3600.0
 
 
 def work_orders(*, existing: bool = True) -> FakeErpNext:
+    """A site that passes, but without the role if it has no documents."""
     erpnext = FakeErpNext(ORDERS)
+    erpnext.records["Company"][ORDERS.company][COST_ACCOUNT_FIELD] = "Costs - EX"
     if existing:
         erpnext.records["Work Order"] = {WORK_ORDER: {}}
+        erpnext.records["Stock Entry"] = {STOCK_ENTRY: {}}
+        erpnext.granted = set(GRANTED)
     return erpnext
 
 
 def check_work_orders(erpnext: FakeErpNext, within: float = NO_DEADLINE) -> None:
-    check_work_order_setup(client_of(erpnext), time.monotonic() + within)
+    check_work_order_setup(client_of(erpnext), ORDERS, time.monotonic() + within)
 
 
 def work_order_refusal(erpnext: FakeErpNext) -> str:
@@ -529,21 +552,38 @@ def asked(erpnext: FakeErpNext) -> list[tuple[str, str]]:
     ]
 
 
+def client_through(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> ErpNextClient:
+    http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(handler))
+    return ErpNextClient.from_config(make_config(), http, sleep=lambda _seconds: None)
+
+
 def test_work_orders_pass_when_create_and_submit_are_granted() -> None:
     erpnext = work_orders()
-    erpnext.granted = {("Work Order", "create"), ("Work Order", "submit")}
 
     check_work_orders(erpnext)
 
     assert asked(erpnext) == [
         ("Work Order", ""),
-        ("frappe.client.has_permission", "create"),
-        ("frappe.client.has_permission", "submit"),
+        (HAS_PERMISSION, "create"),
+        (HAS_PERMISSION, "submit"),
+        ("Stock Entry", ""),
+        (HAS_PERMISSION, "create"),
+        (HAS_PERMISSION, "submit"),
+        ("Company", ""),
     ]
-    for request in erpnext.requests[1:]:
-        assert request.url.params["docname"] == WORK_ORDER
+    assert [
+        (r.url.params["doctype"], r.url.params["docname"])
+        for r in erpnext.requests
+        if r.url.path.endswith(HAS_PERMISSION)
+    ] == [("Work Order", WORK_ORDER)] * 2 + [("Stock Entry", STOCK_ENTRY)] * 2
 
 
+@pytest.mark.parametrize(
+    ("doctype", "plural"),
+    [("Work Order", "Work Orders"), ("Stock Entry", "Stock Entries")],
+)
 @pytest.mark.parametrize(
     ("granted", "missing"),
     [
@@ -553,27 +593,33 @@ def test_work_orders_pass_when_create_and_submit_are_granted() -> None:
     ],
 )
 def test_work_orders_name_each_missing_permission(
-    granted: set[str], missing: str
+    doctype: str, plural: str, granted: set[str], missing: str
 ) -> None:
     erpnext = work_orders()
-    erpnext.granted = {("Work Order", perm) for perm in granted}
+    erpnext.granted -= {(doctype, "create"), (doctype, "submit")}
+    erpnext.granted |= {(doctype, perm) for perm in granted}
 
-    message = work_order_refusal(erpnext)
+    assert work_order_refusal(erpnext) == (
+        f"the connector's ERPNext user may not {missing} {plural};"
+        f" grant it the {MANUFACTURING_USER} role"
+    )
 
-    assert f"may not {missing} Work Orders" in message
-    assert MANUFACTURING_USER in message
 
+@pytest.mark.parametrize(
+    ("doctype", "plural"),
+    [("Work Order", "Work Orders"), ("Stock Entry", "Stock Entries")],
+)
+def test_work_orders_on_a_site_without_one_need_the_manufacturing_role(
+    doctype: str, plural: str
+) -> None:
+    erpnext = work_orders()
+    del erpnext.records[doctype]
 
-def test_work_orders_on_a_site_without_one_need_the_manufacturing_role() -> None:
-    erpnext = work_orders(existing=False)
-
-    message = work_order_refusal(erpnext)
-
-    assert f"lacks the {MANUFACTURING_USER} role" in message
-    assert asked(erpnext) == [
-        ("Work Order", ""),
-        ("frappe.core.doctype.user.user.get_current_user_roles", ""),
-    ]
+    assert work_order_refusal(erpnext) == (
+        f"the connector's ERPNext user lacks the {MANUFACTURING_USER} role,"
+        f" which creating and submitting {plural} needs"
+    )
+    assert asked(erpnext).count((GET_ROLES, "")) == 1
 
 
 def test_work_orders_on_a_site_without_one_pass_with_the_manufacturing_role() -> None:
@@ -583,14 +629,50 @@ def test_work_orders_on_a_site_without_one_pass_with_the_manufacturing_role() ->
     check_work_orders(erpnext)
 
 
-def test_work_orders_unreadable_are_a_setup_refusal() -> None:
+@pytest.mark.parametrize("doctype", ["Work Order", "Stock Entry", "Company"])
+def test_work_orders_name_an_unreadable_doctype(doctype: str) -> None:
     erpnext = work_orders()
-    erpnext.unreadable.add("Work Order")
+    erpnext.unreadable.add(doctype)
+
+    assert work_order_refusal(erpnext) == (
+        f"the connector's ERPNext user cannot read {doctype}"
+    )
+
+
+@pytest.mark.parametrize("account", [None, ""])
+def test_work_orders_need_the_companys_operating_cost_account(
+    account: str | None,
+) -> None:
+    erpnext = work_orders()
+    erpnext.records["Company"][ORDERS.company][COST_ACCOUNT_FIELD] = account
 
     message = work_order_refusal(erpnext)
 
-    assert "cannot read Work Order" in message
-    assert len(erpnext.requests) == 1
+    assert f"Company '{ORDERS.company}' has no Default Operating Cost Account" in (
+        message
+    )
+    assert COST_ACCOUNT_FIELD in message
+
+
+def test_work_orders_need_the_company() -> None:
+    erpnext = work_orders()
+    del erpnext.records["Company"][ORDERS.company]
+
+    assert work_order_refusal(erpnext) == (
+        f"Company '{ORDERS.company}' does not exist in ERPNext"
+    )
+
+
+def test_work_orders_name_every_problem_at_once() -> None:
+    erpnext = work_orders()
+    erpnext.granted = set()
+    erpnext.records["Company"][ORDERS.company][COST_ACCOUNT_FIELD] = None
+
+    message = work_order_refusal(erpnext)
+
+    assert "create or submit Work Orders" in message
+    assert "create or submit Stock Entries" in message
+    assert COST_ACCOUNT_FIELD in message
 
 
 def test_work_orders_check_starts_no_read_past_its_deadline() -> None:
@@ -602,46 +684,92 @@ def test_work_orders_check_starts_no_read_past_its_deadline() -> None:
     assert erpnext.requests == []
 
 
-def test_work_orders_check_starts_no_read_after_a_slow_one_passes_the_deadline() -> (
-    None
-):
+# A site with documents takes seven reads, one without takes five.
+@pytest.mark.parametrize(
+    ("existing", "answered"),
+    [*((True, n) for n in range(1, 7)), *((False, n) for n in range(1, 5))],
+)
+def test_work_orders_check_starts_no_read_once_the_deadline_passes(
+    monkeypatch: pytest.MonkeyPatch, existing: bool, answered: int
+) -> None:
+    erpnext = work_orders(existing=existing)
+    erpnext.roles.append(MANUFACTURING_USER)
+    monkeypatch.setattr(time, "monotonic", lambda: float(len(erpnext.requests)))
+
+    with pytest.raises(ReadDeadlinePassed):
+        check_work_order_setup(client_of(erpnext), ORDERS, float(answered))
+
+    assert len(erpnext.requests) == answered
+
+
+@pytest.mark.parametrize("failing", range(7))
+def test_work_orders_server_error_is_not_a_setup_refusal(failing: int) -> None:
+    erpnext = work_orders()
+    reads = 0
+
+    def fails_from(request: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        reads += 1
+        return erpnext(request) if reads <= failing else httpx.Response(500)
+
+    with pytest.raises(ErpNextHTTPError) as raised:
+        check_work_order_setup(
+            client_through(fails_from), ORDERS, time.monotonic() + NO_DEADLINE
+        )
+
+    assert raised.value.status == 500
+
+
+@pytest.mark.parametrize("doctype", ["Work Order", "Stock Entry"])
+def test_work_orders_lost_permission_answer_is_not_a_setup_refusal(
+    doctype: str,
+) -> None:
     erpnext = work_orders()
 
-    def slow(request: httpx.Request) -> httpx.Response:
-        time.sleep(0.05)
+    def loses_the_answer(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("doctype") == doctype:
+            raise httpx.ReadTimeout("timed out", request=request)
         return erpnext(request)
 
-    http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(slow))
-    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _s: None)
-
-    with pytest.raises(ReadDeadlinePassed):
-        check_work_order_setup(client, time.monotonic() + 0.02)
-
-    assert len(erpnext.requests) == 1
+    with pytest.raises(ErpNextTransportError):
+        check_work_order_setup(
+            client_through(loses_the_answer), ORDERS, time.monotonic() + NO_DEADLINE
+        )
 
 
-def test_work_orders_check_reads_no_roles_after_the_deadline() -> None:
-    erpnext = work_orders(existing=False)
-
-    def slow(request: httpx.Request) -> httpx.Response:
-        time.sleep(0.05)
-        return erpnext(request)
-
-    http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(slow))
-    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _s: None)
-
-    with pytest.raises(ReadDeadlinePassed):
-        check_work_order_setup(client, time.monotonic() + 0.02)
-
-    assert len(erpnext.requests) == 1
+# Work Orders at start-up
 
 
-def test_work_orders_server_error_is_not_a_setup_refusal() -> None:
-    def failing(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500, json={})
+def test_work_orders_off_need_no_account_or_permission() -> None:
+    erpnext = FakeErpNext(ORDERS)
 
-    http = httpx.Client(base_url=ERPNEXT_URL, transport=httpx.MockTransport(failing))
-    client = ErpNextClient.from_config(make_config(), http, sleep=lambda _s: None)
+    check(erpnext, work_orders=False)
 
-    with pytest.raises(ErpNextHTTPError):
-        check_work_order_setup(client, time.monotonic() + NO_DEADLINE)
+    assert (HAS_PERMISSION, "create") not in asked(erpnext)
+
+
+def test_work_orders_on_with_everything_in_place_pass() -> None:
+    check(work_orders(), work_orders=True)
+
+
+def test_work_orders_on_are_checked_with_the_rest_of_the_setup() -> None:
+    erpnext = work_orders()
+    erpnext.granted.remove(("Stock Entry", "submit"))
+    erpnext.records["Company"][ORDERS.company][COST_ACCOUNT_FIELD] = None
+    erpnext.fields["Sales Order"].remove(CONNECTOR_KEY_FIELD)
+
+    message = refusal(erpnext, work_orders=True)
+
+    assert f"field {CONNECTOR_KEY_FIELD} on Sales Order" in message
+    assert "may not submit Stock Entries" in message
+    assert COST_ACCOUNT_FIELD in message
+
+
+def test_a_problem_two_checks_find_is_named_once() -> None:
+    erpnext = work_orders()
+    erpnext.unreadable |= {"Stock Entry", "Company"}
+
+    message = refusal(erpnext, work_orders=True)
+
+    assert message.count("cannot read Stock Entry") == 1
+    assert message.count("cannot read Company") == 1

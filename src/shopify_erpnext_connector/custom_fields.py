@@ -80,6 +80,7 @@ ORDER_FIELDS: Mapping[str, tuple[str, ...]] = {
     "Customer": (CONNECTOR_KEY_FIELD, "shopify_customer_id"),
     "Address": (CONNECTOR_KEY_FIELD,),
     "Work Order": (CONNECTOR_KEY_FIELD,),
+    "Stock Entry": (CONNECTOR_KEY_FIELD,),
 }
 
 # The fields inventory sync reads, with or without order booking.

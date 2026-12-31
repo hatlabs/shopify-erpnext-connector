@@ -122,11 +122,12 @@ def serve(
             if config.orders is not None:
                 try:
                     shopify.check_order_access()
-                    refund_booking = order_settings(connection).refund_booking_since
+                    settings = order_settings(connection)
                     check_order_setup(
                         erpnext,
                         config.orders,
-                        refund_booking=refund_booking is not None,
+                        refund_booking=settings.refund_booking_since is not None,
+                        work_orders=settings.work_orders_since is not None,
                     )
                 except (OrderAccessError, OrderSetupError) as error:
                     print(f"configuration error: {error}", file=sys.stderr)

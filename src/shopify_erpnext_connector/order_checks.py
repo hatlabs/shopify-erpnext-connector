@@ -35,12 +35,19 @@ _ACCOUNT_TYPE_FIELDS: Mapping[str, str] = {
 }
 
 
-_WORK_ORDER = "Work Order"
-# What the connector does to the Work Orders it makes.
-_WORK_ORDER_PERMISSIONS = ("create", "submit")
-# The role that grants them, the only one to check on a site without a Work
-# Order to ask about.
+# The doctypes building to order writes, and their plurals.
+_MANUFACTURING_DOCTYPES: Mapping[str, str] = {
+    "Work Order": "Work Orders",
+    "Stock Entry": "Stock Entries",
+}
+# What the connector does to the documents of each.
+_MANUFACTURING_PERMISSIONS = ("create", "submit")
+# The role that grants them, the only one to check on a site without a
+# document to ask about.
 _MANUFACTURING_ROLE = "Manufacturing User"
+# The Company field ERPNext takes the account of a Manufacture entry's
+# operating costs from; it refuses to submit the entry without one.
+_COST_ACCOUNT_FIELD = "default_operating_cost_account"
 
 
 class OrderSetupError(Exception):
@@ -48,11 +55,16 @@ class OrderSetupError(Exception):
 
 
 def check_order_setup(
-    erpnext: ErpNextClient, orders: OrdersConfig, *, refund_booking: bool
+    erpnext: ErpNextClient,
+    orders: OrdersConfig,
+    *,
+    refund_booking: bool,
+    work_orders: bool,
 ) -> None:
     """Raise `OrderSetupError` naming every missing or unusable field and master,
     and every property a `connector_key` field lacks. The refund items are
-    checked when set, and required while refund booking is on.
+    checked when set, and required while refund booking is on; what
+    `check_work_order_setup` checks is required while Work Orders are on.
 
     ERPNext errors other than a refused read propagate: they say nothing
     about the setup.
@@ -65,8 +77,11 @@ def check_order_setup(
             problems += _key_field_problems(erpnext, doctype)
     problems += _master_problems(erpnext, orders)
     problems += _refund_item_problems(erpnext, orders, required=refund_booking)
+    if work_orders:
+        problems += _work_order_problems(erpnext, orders, deadline=None)
     if problems:
-        raise OrderSetupError("; ".join(problems))
+        # Two checks can find the same doctype unreadable or company missing.
+        raise OrderSetupError("; ".join(dict.fromkeys(problems)))
 
 
 def check_refund_setup(erpnext: ErpNextClient, orders: OrdersConfig) -> None:
@@ -77,42 +92,75 @@ def check_refund_setup(erpnext: ErpNextClient, orders: OrdersConfig) -> None:
         raise OrderSetupError("; ".join(problems))
 
 
-def check_work_order_setup(erpnext: ErpNextClient, deadline: float) -> None:
-    """Raise `OrderSetupError` unless the connector's user may create and
-    submit Work Orders.
+def check_work_order_setup(
+    erpnext: ErpNextClient, orders: OrdersConfig, deadline: float
+) -> None:
+    """Raise `OrderSetupError` naming everything making Work Orders and
+    booking their Manufacture entries lacks: the permissions to create and
+    submit Work Orders and Stock Entries, and the company's operating cost
+    account.
+
+    Starts no read after `deadline`, a `time.monotonic` value, raising
+    `ReadDeadlinePassed`; ERPNext errors other than a refused read propagate.
+    """
+    problems = _work_order_problems(erpnext, orders, deadline)
+    if problems:
+        raise OrderSetupError("; ".join(problems))
+
+
+def _work_order_problems(
+    erpnext: ErpNextClient, orders: OrdersConfig, deadline: float | None
+) -> list[str]:
+    problems: list[str] = []
+    for doctype, plural in _MANUFACTURING_DOCTYPES.items():
+        problems += _permission_problems(erpnext, doctype, plural, deadline)
+    check_deadline(deadline)
+    company = orders.company
+    found = _masters(
+        erpnext, company, problems, "Company", [company], [_COST_ACCOUNT_FIELD]
+    )
+    if company in found and not found[company].get(_COST_ACCOUNT_FIELD):
+        problems.append(
+            f"Company '{company}' has no Default Operating Cost Account"
+            f" ({_COST_ACCOUNT_FIELD}) in ERPNext; Work Orders need it"
+        )
+    return problems
+
+
+def _permission_problems(
+    erpnext: ErpNextClient, doctype: str, plural: str, deadline: float | None
+) -> list[str]:
+    """Why the connector's user may not create and submit the doctype.
 
     Frappe answers a permission only for a document the user can read, so it
-    is asked of any existing Work Order; on a site with none, the user's
-    roles must include Manufacturing User. Starts no read after
-    `deadline`, a `time.monotonic` value, raising `ReadDeadlinePassed`;
-    ERPNext errors other than a refused read propagate.
+    is asked of any existing one; on a site with none, the user's roles must
+    include Manufacturing User.
     """
     check_deadline(deadline)
     try:
-        rows = erpnext.get_list(_WORK_ORDER, fields=["name"], limit=1)
+        rows = erpnext.get_list(doctype, fields=["name"], limit=1)
     except ErpNextPermissionError:
-        raise OrderSetupError(
-            f"the connector's ERPNext user cannot read {_WORK_ORDER}"
-        ) from None
+        return [f"the connector's ERPNext user cannot read {doctype}"]
     if not rows:
         check_deadline(deadline)
-        if _MANUFACTURING_ROLE not in erpnext.current_user_roles():
-            raise OrderSetupError(
-                f"the connector's ERPNext user lacks the {_MANUFACTURING_ROLE}"
-                f" role, which creating and submitting {_WORK_ORDER}s needs"
-            )
-        return
+        if _MANUFACTURING_ROLE in erpnext.current_user_roles():
+            return []
+        return [
+            f"the connector's ERPNext user lacks the {_MANUFACTURING_ROLE}"
+            f" role, which creating and submitting {plural} needs"
+        ]
     name = str(rows[0].get("name"))
     missing: list[str] = []
-    for perm_type in _WORK_ORDER_PERMISSIONS:
+    for perm_type in _MANUFACTURING_PERMISSIONS:
         check_deadline(deadline)
-        if not erpnext.has_permission(_WORK_ORDER, name, perm_type):
+        if not erpnext.has_permission(doctype, name, perm_type):
             missing.append(perm_type)
-    if missing:
-        raise OrderSetupError(
-            f"the connector's ERPNext user may not {' or '.join(missing)}"
-            f" {_WORK_ORDER}s; grant it the {_MANUFACTURING_ROLE} role"
-        )
+    if not missing:
+        return []
+    return [
+        f"the connector's ERPNext user may not {' or '.join(missing)}"
+        f" {plural}; grant it the {_MANUFACTURING_ROLE} role"
+    ]
 
 
 def _key_field_problems(erpnext: ErpNextClient, doctype: str) -> list[str]:

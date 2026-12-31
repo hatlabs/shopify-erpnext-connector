@@ -11,24 +11,26 @@ by a cent is not submitted.
 Each successful Shopify fulfillment becomes a submitted Delivery Note against
 the Sales Order, with the fulfilled quantities: a fulfilled line item has the
 item code the placement was booked with, as the order's record keeps it, and
-its quantity is spread over the Sales Order's rows of that item, in row
-order, against what each has left to deliver. A Delivery Note already
-submitted by hand for the fulfillment stands in for the connector's. A
-Delivery Note refused for too little stock keeps its draft and is retried
-with the order's backoff, as a stock shortfall whose email waits unless the
-caller's check, run at each retry, finds open Work Orders do not cover it; it
-holds back the order's later fulfillments, never its payments, and never a
-cancellation, which makes no Delivery Note. A fulfillment cancelled after its
-Delivery Note has the connector's Delivery Note cancelled, which returns its
-quantities to the Sales Order, before the order's other fulfillments are
-booked; one made by hand is left. Cancelled while its Delivery Note waits for
-stock, the draft is deleted. A fulfillment beyond what is left to deliver
-names the submitted Delivery Notes of the order's cancelled fulfillments,
-which a replacement fulfillment needs cancelled. A fulfillment booked, or a
-Delivery Note cancelled, after the connector closed the Sales Order reopens
-it first, since ERPNext neither takes nor cancels a Delivery Note against a
-Closed Sales Order, and marks the order so that the close check closes it
-again; no other Sales Order is reopened.
+its quantity is spread over the Sales Order's rows of that item, in row order,
+against what each has left to deliver. A Delivery Note already submitted by
+hand for the fulfillment stands in for the connector's. A Delivery Note refused
+for too little stock keeps its draft, has the units missing built by the
+caller's `BookBuilds`, if given, and is submitted once more if that booked any.
+Refused still, it is retried with the order's backoff, as a stock shortfall
+whose email waits, with `BookBuilds` given, only while hand-made Work Orders
+alone would cover it; it holds back the order's later fulfillments, never its
+payments, and never a cancellation, which makes no Delivery Note. A fulfillment
+cancelled after its Delivery Note has the connector's Delivery Note cancelled,
+which returns its quantities to the Sales Order, before the order's other
+fulfillments are booked; one made by hand is left. Cancelled while its Delivery
+Note waits for stock, the draft is deleted. The Manufacture drafts of a
+shipment tried before are deleted once it is delivered or withdrawn. A
+fulfillment beyond what is left to deliver names the submitted Delivery Notes
+of the order's cancelled fulfillments, which a replacement fulfillment needs
+cancelled. A fulfillment booked, or a Delivery Note cancelled, after the
+connector closed the Sales Order reopens it first, since ERPNext neither takes
+nor cancels a Delivery Note against a Closed Sales Order, and marks the order
+so that the close check closes it again; no other Sales Order is reopened.
 
 With refund booking on, each refund, once its refund payments are final,
 becomes one credit note against the order's invoice, holding every agreement
@@ -92,6 +94,7 @@ from shopify_erpnext_connector.erpnext import (
     FrappeErrorDetail,
     HeldDraft,
     TotalsCheck,
+    refusal_code,
 )
 from shopify_erpnext_connector.intake import (
     ACCEPTED_RECORD_ACTION,
@@ -119,8 +122,10 @@ from shopify_erpnext_connector.intake import (
 )
 from shopify_erpnext_connector.problems import (
     EVENT_KEY_DETAIL,
+    HELD_UP_DETAIL,
     Problem,
     ProblemKind,
+    get_problem,
     record_check,
     record_found,
 )
@@ -1684,10 +1689,48 @@ class _Done:
     earlier: tuple[Mapping[str, object], ...] = ()
 
 
-# The context a stock shortfall shows, from the Sales Order the Delivery Note
-# is against and what it delivers of each item. An ERPNext error it raises is
-# handled as one from the Delivery Note's own requests.
-ShortfallContext = Callable[[str, Mapping[str, Decimal]], Mapping[str, str]]
+@dataclass(frozen=True)
+class Shipment:
+    """What the Delivery Note of the fulfillment event `event` delivers: rows
+    of `sales_order` with their quantities. Without rows it delivers nothing
+    more: it is delivered or cancelled."""
+
+    order_id: str
+    event: str
+    sales_order: str = ""
+    rows: tuple[tuple[OrderRow, Decimal], ...] = ()
+
+    @property
+    def delivered(self) -> dict[str, Decimal]:
+        """The quantity of each item."""
+        delivered: dict[str, Decimal] = {}
+        for row, qty in self.rows:
+            delivered[row.item_code] = delivered.get(row.item_code, Decimal(0)) + qty
+        return delivered
+
+
+@dataclass(frozen=True)
+class Builds:
+    """What booking a shipment's missing units came to: the context its stock
+    shortfall shows, the Manufacture entries booked, ERPNext's texts on those
+    it refused, whether the shipment has a draft left, the drafts deleted,
+    each Work Order whose entry is refused, blocked or cancelled, with which,
+    and whether the Delivery Note was found submitted, so that none is missing."""
+
+    context: Mapping[str, str]
+    booked: tuple[str, ...] = ()
+    refusals: tuple[FrappeErrorDetail, ...] = ()
+    draft_left: bool = False
+    deleted: tuple[str, ...] = ()
+    held_up: tuple[str, ...] = ()
+    delivered: bool = False
+
+
+# Books the Manufacture entries for the units a shipment refused for too
+# little stock misses; for a shipment without rows it deletes the drafts left.
+# An ERPNext error it raises is handled as one from the Delivery Note's own
+# requests.
+BookBuilds = Callable[[Shipment], Builds]
 
 
 class _Shortfall(BookingBlocked):
@@ -1696,12 +1739,14 @@ class _Shortfall(BookingBlocked):
     def __init__(
         self,
         reasons: Sequence[str],
-        detail: FrappeErrorDetail,
+        details: Sequence[FrappeErrorDetail],
         context: Mapping[str, str],
+        held_up: Collection[str],
     ) -> None:
         super().__init__(reasons)
-        self.detail = detail
+        self.details = details
         self.context = context
+        self.held_up = held_up
 
 
 _OPEN = (EventStatus.PENDING, EventStatus.FAILED)
@@ -1723,9 +1768,10 @@ _HALTS = (ErpNextKeyNotStoredError, ErpNextKeyCancelledError, ErpNextDuplicateKe
 # Doctypes whose names a halted event's email may show: Customer and Address
 # names are personal.
 _NAMED_ON_HALT = frozenset(
-    {"Sales Order", "Sales Invoice", "Payment Entry", _DELIVERY_NOTE}
+    {"Sales Order", "Sales Invoice", "Payment Entry", _DELIVERY_NOTE, "Stock Entry"}
 )
 HALTED_ON_CONTEXT = "Halted on"
+_HELD_UP_SEPARATOR = "; "
 # An Address's identity first, then the fields that say where it is.
 _ADDRESS_FIELDS = (
     "name",
@@ -1857,13 +1903,13 @@ def book_orders(
     zone: tzinfo,
     due: Callable[[str], bool],
     unanswered: Callable[[str], int],
-    shortfall_context: ShortfallContext | None = None,
+    book_builds: BookBuilds | None = None,
 ) -> BookingPass:
     """Apply the pending events of connector-owned orders: accounting
     events first, then fulfillments once the placement is booked.
 
-    `shortfall_context`, if given, adds to a stock shortfall's problem,
-    evaluated at each retry.
+    `book_builds`, if given, books the units a Delivery Note short of stock
+    misses, at each try, and adds to its problem. Order dry-run never calls it.
 
     `due` says whether an order may be tried now; the caller backs off the
     orders that failed or got no answer. `unanswered` says for how many
@@ -1885,7 +1931,7 @@ def book_orders(
         now,
         zone,
         unanswered,
-        shortfall_context,
+        book_builds,
         dry=settings.mode is OrderMode.DRY_RUN,
     )
     failed: list[str] = []
@@ -1917,12 +1963,12 @@ class _Booking:
         now: datetime,
         zone: tzinfo,
         unanswered: Callable[[str], int],
-        shortfall_context: ShortfallContext | None,
+        book_builds: BookBuilds | None,
         *,
         dry: bool,
     ) -> None:
         self._connection = connection
-        self._shortfall_context = shortfall_context
+        self._book_builds = book_builds
         self._erpnext = erpnext
         self._orders = orders
         self._warehouse = warehouse
@@ -2789,6 +2835,7 @@ class _Booking:
         notes = self._delivery_notes(event)
         ours = [note for note in notes if note.get(CONNECTOR_KEY_FIELD) == key]
         others = [note for note in notes if note.get(CONNECTOR_KEY_FIELD) != key]
+        tried = _tried(event, ours)
         if others:
             shipped_by_hand = len(others) == 1 and _submitted(others[0])
             if not shipped_by_hand or any(_submitted(note) for note in ours):
@@ -2804,13 +2851,16 @@ class _Booking:
                 "delivery note": _text(others[0].get("name"), _DELIVERY_NOTE),
                 MADE_BY_HAND: True,
             }
+            if tried:
+                detail |= self._clear_builds(event, order)
             return _Done("delivered", detail | self._delete_drafts(ours))
         # Submitted by an earlier pass whose answer was lost: what it
         # delivered is no longer left on the Sales Order.
         for note in ours:
             if _submitted(note):
                 name = _text(note.get("name"), _DELIVERY_NOTE)
-                return _Done("delivered", detail | {"delivery note": name})
+                detail |= {"delivery note": name}
+                return _Done("delivered", detail | self._clear_builds(event, order))
         lines = self._fulfilled_lines(order, event, placement)
         detail["lines"] = [[code, qty] for code, qty in lines]
         # Read afresh: the placement may have been booked earlier in this pass.
@@ -2843,26 +2893,54 @@ class _Booking:
         draft = self._erpnext.insert_once(_DELIVERY_NOTE, key, body)
         name = _text(draft.get("name"), _DELIVERY_NOTE)
         self._delivery_note = name
+        detail["delivery note"] = name
+        short = self._submit_delivery(key, body)
+        if short is not None:
+            builds = Builds({})
+            if self._book_builds is not None:
+                self._doing = f"builds of the stock the Delivery Note {name} lacks"
+                builds = self._book_builds(
+                    Shipment(
+                        order.order_id, event.key, sales_order.name, tuple(allocated)
+                    )
+                )
+            if builds.booked or builds.delivered:
+                short = self._submit_delivery(key, body)
+            if short is not None:
+                reason = (
+                    "ERPNext has too little stock to submit the Delivery Note"
+                    f" {name} ({_NEGATIVE_STOCK})"
+                )
+                raise _Shortfall(
+                    [reason],
+                    [short, *builds.refusals],
+                    builds.context,
+                    builds.held_up,
+                )
+            tried = builds.draft_left
+        if tried:
+            detail |= self._clear_builds(event, order)
+        return _Done("delivered", detail)
+
+    def _submit_delivery(self, key: str, body: Document) -> FrappeErrorDetail | None:
+        """Submit the keyed Delivery Note; ERPNext's texts if it refuses it
+        for too little stock."""
         try:
             self._submit(_DELIVERY_NOTE, key, body, {})
         except ErpNextValidationError as error:
             if error.detail is None or error.detail.exc_type != _NEGATIVE_STOCK:
                 raise
-            reason = (
-                f"ERPNext has too little stock to submit the Delivery Note {name}"
-                f" ({_NEGATIVE_STOCK})"
-            )
-            context: Mapping[str, str] = {}
-            if self._shortfall_context is not None:
-                delivered: dict[str, Decimal] = {}
-                for code, qty in lines:
-                    delivered[code] = delivered.get(code, Decimal(0)) + qty
-                self._doing = (
-                    f"Work Order cover of the stock the Delivery Note {name} lacks"
-                )
-                context = self._shortfall_context(sales_order.name, delivered)
-            raise _Shortfall([reason], error.detail, context) from None
-        return _Done("delivered", detail | {"delivery note": name})
+            return error.detail
+        return None
+
+    def _clear_builds(self, event: StoredEvent, order: StoredOrder) -> dict[str, str]:
+        """Delete the Manufacture drafts left for the event's shipment, which
+        needs none any more; the record's entry."""
+        if self._book_builds is None:
+            return {}
+        self._doing = "Manufacture drafts of the shipment"
+        deleted = self._book_builds(Shipment(order.order_id, event.key)).deleted
+        return {"deleted manufacture drafts": ", ".join(deleted)} if deleted else {}
 
     def _reopen(self, order: StoredOrder, event: StoredEvent, sales_order: str) -> None:
         """Reopen the Sales Order the connector closed, which takes no
@@ -2909,6 +2987,9 @@ class _Booking:
             return self._deliver(order, event, placement)
         key = _delivery_key(event)
         ours = [note for note in notes if note.get(CONNECTOR_KEY_FIELD) == key]
+        # Before the Delivery Note's draft, which shows the shipment was tried.
+        if _tried(event, ours):
+            detail |= self._clear_builds(event, order)
         return _Done(
             "skipped", detail | self._delete_drafts(ours), status=EventStatus.SKIPPED
         )
@@ -3126,9 +3207,10 @@ class _Booking:
                 order,
                 event,
                 short.reasons,
-                detail=short.detail,
+                details=short.details,
                 short=True,
                 context=short.context,
+                held_up=short.held_up,
             )
             return _Outcome.FAILED
         except BookingBlocked as blocked:
@@ -3157,10 +3239,10 @@ class _Booking:
         except ErpNextHTTPError as error:
             if error.status >= HTTPStatus.INTERNAL_SERVER_ERROR:
                 return self._ended(order, event, error)
-            refused = error.detail.exc_type if error.detail is not None else None
-            what = " ".join(str(part) for part in (error.status, refused) if part)
-            reason = f"ERPNext refused the {self._doing or 'request'} ({what})"
-            self._fail(order, event, [reason], detail=error.detail)
+            what = self._doing or "request"
+            reason = f"ERPNext refused the {what} ({refusal_code(error)})"
+            details = [] if error.detail is None else [error.detail]
+            self._fail(order, event, [reason], details=details)
             return _Outcome.FAILED
         except ErpNextTransportError as error:
             return self._ended(order, event, error)
@@ -3614,14 +3696,16 @@ class _Booking:
         *,
         halt: bool = False,
         short: bool = False,
-        detail: FrappeErrorDetail | None = None,
+        details: Sequence[FrappeErrorDetail] = (),
         halted_on: str = "",
         context: Mapping[str, str] | None = None,
+        held_up: Collection[str] = (),
     ) -> None:
         """Fail the event. A halt replaces every failure the order had, which
         said the connector would retry; another failure replaces its stream's
         failure of the other kind. `halted_on` names the documents a halt is
-        about; `context` is added to its problem's."""
+        about; `context` is added to its problem's, and `held_up` to the
+        builds a shortfall names as held up."""
         action = "would block" if self._dry else "failed"
         entry: dict[str, object] = {
             "event": event.key,
@@ -3636,7 +3720,7 @@ class _Booking:
                 append_record(
                     self._connection, order.order_id, self._now, action, entry
                 )
-            message = _message(detail)
+            message = _message(details)
             if message is not None:
                 self._connection.execute(
                     "INSERT INTO order_messages (order_id, source_id, state,"
@@ -3661,6 +3745,7 @@ class _Booking:
                 identifiers,
                 halt=halt,
                 short=short,
+                held_up=self._held_up_so_far(order, held_up) if short else (),
             )
             if not self._dry:
                 record_found(self._connection, [problem], self._now)
@@ -3676,6 +3761,24 @@ class _Booking:
                         self._connection, kind, [], self._now, checked={order.order_id}
                     )
         _log.warning("order %s: %s %s", order.order_id, event.key, "; ".join(reasons))
+
+    def _held_up_so_far(
+        self, order: StoredOrder, held_up: Collection[str]
+    ) -> list[str]:
+        """`held_up` and what the order's open shortfall already names. None
+        is dropped while the problem is open: its fingerprint then changes
+        only for a new one, and not when a try that could not read the entries
+        is followed by one that could."""
+        stored = get_problem(
+            self._connection, ProblemKind.ORDER_STOCK_SHORTFALL, order.order_id
+        )
+        named = (
+            stored.details.get(HELD_UP_DETAIL)
+            if stored is not None and stored.resolved_at is None
+            else None
+        )
+        before = named.split(_HELD_UP_SEPARATOR) if named else []
+        return sorted({*before, *held_up})
 
     def _recorded(
         self,
@@ -3741,6 +3844,7 @@ def _problem(
     *,
     halt: bool = False,
     short: bool = False,
+    held_up: Sequence[str] = (),
 ) -> Problem:
     """The failed event's problem. `identifiers` are shown, for the skip
     command and the reader, but not fingerprinted: adding one emails no
@@ -3752,6 +3856,8 @@ def _problem(
     }
     if documents:
         details["In ERPNext so far"] = ", ".join(documents)
+    if held_up:
+        details[HELD_UP_DETAIL] = _HELD_UP_SEPARATOR.join(held_up)
     if halt:
         kind = ProblemKind.ORDER_EVENT_HALTED
     elif short:
@@ -3986,6 +4092,13 @@ def _submitted(doc: Document) -> bool:
     return doc.get("docstatus") == _SUBMITTED
 
 
+def _tried(event: StoredEvent, ours: Sequence[Document]) -> bool:
+    """Whether an earlier pass tried the shipment, failing it or ending on a
+    request without an answer, so that Manufacture entries for it may exist:
+    those are booked only once its Delivery Note has a draft."""
+    return event.status is EventStatus.FAILED or bool(ours)
+
+
 def _read_sales_order(doc: Document) -> SalesOrder:
     rows = doc.get("items")
     if not isinstance(rows, list):
@@ -4056,9 +4169,12 @@ def _text(value: object, doctype: str) -> str:
     return value
 
 
-def _message(detail: FrappeErrorDetail | None) -> str | None:
-    """ERPNext's own texts of a refusal, which can name customers."""
-    if detail is None:
-        return None
-    kept = [text for text in (detail.exception, detail.server_messages) if text]
+def _message(details: Sequence[FrappeErrorDetail]) -> str | None:
+    """ERPNext's own texts of the refusals, which can name customers."""
+    kept = [
+        text
+        for detail in details
+        for text in (detail.exception, detail.server_messages)
+        if text
+    ]
     return "\n".join(kept) or None

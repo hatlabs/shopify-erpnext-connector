@@ -18,6 +18,7 @@ from helpers import (
 
 from shopify_erpnext_connector.config import Config, Environment
 from shopify_erpnext_connector.erpnext import MAX_ATTEMPTS, ErpNextClient
+from shopify_erpnext_connector.manufacture import EntryState
 from shopify_erpnext_connector.notify import (
     EMAIL_RETRY_INTERVAL,
     KIND_TEXTS,
@@ -28,7 +29,10 @@ from shopify_erpnext_connector.notify import (
     send_pending,
 )
 from shopify_erpnext_connector.problems import (
+    COVERED_BY_CONTEXT,
+    ENTRIES_CONTEXT,
     ORDER_SUBJECT_KINDS,
+    UNCOVERED_CONTEXT,
     VARIANT_SUBJECT_KINDS,
     Problem,
     ProblemKind,
@@ -919,3 +923,32 @@ def test_a_shortfall_resolved_within_its_delay_is_never_emailed(
     stored = get_problem(store, ProblemKind.ORDER_STOCK_SHORTFALL, "1001")
     assert stored is not None
     assert stored.resolved_at is not None
+
+
+def test_a_waiting_shortfall_is_emailed_once_an_entry_holds_it_up(
+    store: sqlite3.Connection, erpnext: FakeErpNext
+) -> None:
+    covered = replace(shortfall(), context={COVERED_BY_CONTEXT: "WO-0001"})
+    shortfall_pass(store, erpnext, [covered], NOW)
+    assert erpnext.make_calls == []
+    refused = replace(
+        shortfall(),
+        context={
+            UNCOVERED_CONTEXT: "TEST-SKU-001: 1",
+            ENTRIES_CONTEXT: "STE-0001 for WO-0001 (TEST-SKU-001: 1): refused",
+        },
+    )
+
+    for minutes in (1, 2):
+        moment = NOW + timedelta(minutes=minutes)
+        shortfall_pass(store, erpnext, [refused], moment)
+
+    (call,) = erpnext.make_calls
+    assert "STE-0001 for WO-0001 (TEST-SKU-001: 1): refused" in str(call)
+
+
+def test_a_shortfall_email_says_what_each_entry_state_means() -> None:
+    text = KIND_TEXTS[ProblemKind.ORDER_STOCK_SHORTFALL].how_it_resolves
+
+    for state in EntryState:
+        assert f'"{state.value}"' in text

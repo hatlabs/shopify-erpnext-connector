@@ -3116,11 +3116,24 @@ def test_refund_booking_waits_for_a_running_pass(
 # Work Orders
 
 WORK_ORDER = "MFG-WO-2026-00001"
+STOCK_ENTRY = "MAT-STE-2026-00001"
+COST_ACCOUNT_FIELD = "default_operating_cost_account"
 
 
-def work_order_permissions(documents: FakeDocuments) -> None:
+def cost_account(documents: FakeDocuments, account: str | None) -> None:
+    company = make_orders_config().company
+    documents.docs["Company"] = [{"name": company, COST_ACCOUNT_FIELD: account}]
+
+
+def work_order_setup(documents: FakeDocuments) -> None:
     documents.docs["Work Order"] = [{"name": WORK_ORDER, "docstatus": 1}]
-    documents.granted = {("Work Order", "create"), ("Work Order", "submit")}
+    documents.docs["Stock Entry"] = [{"name": STOCK_ENTRY, "docstatus": 1}]
+    documents.granted = {
+        (doctype, perm)
+        for doctype in ("Work Order", "Stock Entry")
+        for perm in ("create", "submit")
+    }
+    cost_account(documents, "Costs - EX")
 
 
 def post_work_orders(
@@ -3135,7 +3148,7 @@ def test_work_orders_go_on_and_off_audited_and_shown_in_status(
     documents: FakeDocuments,
     clock: Clock,
 ) -> None:
-    work_order_permissions(documents)
+    work_order_setup(documents)
     orders_on(store)
 
     on = post_work_orders(client, True)
@@ -3167,7 +3180,7 @@ def test_work_orders_go_on_and_off_audited_and_shown_in_status(
 def test_work_orders_on_while_on_with_orders_off_changes_nothing(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:
-    work_order_permissions(documents)
+    work_order_setup(documents)
     orders_on(store)
     post_work_orders(client, True)
     orders_mode(store, OrderMode.OFF)
@@ -3185,7 +3198,7 @@ def test_work_orders_on_while_on_with_orders_off_changes_nothing(
 def test_work_orders_set_to_their_state_change_and_audit_nothing(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:
-    work_order_permissions(documents)
+    work_order_setup(documents)
     orders_on(store)
     post_work_orders(client, True)
     reads = len(documents.requests)
@@ -3207,6 +3220,7 @@ def test_work_orders_on_a_site_without_one_go_on_with_the_manufacturing_role(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:
     documents.roles.append("Manufacturing User")
+    cost_account(documents, "Costs - EX")
     orders_on(store)
 
     response = post_work_orders(client, True)
@@ -3225,15 +3239,21 @@ def assert_work_orders_refused(
     assert order_settings(store).work_orders_since is None
 
 
+@pytest.mark.parametrize(
+    ("doctype", "plural"),
+    [("Work Order", "Work Orders"), ("Stock Entry", "Stock Entries")],
+)
 @pytest.mark.parametrize("missing", ["create", "submit"])
 def test_work_orders_need_create_and_submit_permission(
     client: httpx.Client,
     store: sqlite3.Connection,
     documents: FakeDocuments,
+    doctype: str,
+    plural: str,
     missing: str,
 ) -> None:
-    work_order_permissions(documents)
-    documents.granted.discard(("Work Order", missing))
+    work_order_setup(documents)
+    documents.granted.discard((doctype, missing))
     orders_on(store)
 
     response = post_work_orders(client, True)
@@ -3242,8 +3262,22 @@ def test_work_orders_need_create_and_submit_permission(
         response,
         store,
         "Work Orders cannot go on",
-        f"may not {missing} Work Orders",
+        f"may not {missing} {plural}",
         "Manufacturing User",
+    )
+
+
+def test_work_orders_need_the_companys_operating_cost_account(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    work_order_setup(documents)
+    cost_account(documents, None)
+    orders_on(store)
+
+    response = post_work_orders(client, True)
+
+    assert_work_orders_refused(
+        response, store, "Work Orders cannot go on", "Company", COST_ACCOUNT_FIELD
     )
 
 
@@ -3264,7 +3298,7 @@ def test_work_orders_need_orders_on(
     documents: FakeDocuments,
     mode: OrderMode,
 ) -> None:
-    work_order_permissions(documents)
+    work_order_setup(documents)
     orders_mode(store, mode)
 
     response = post_work_orders(client, True)
@@ -3305,7 +3339,22 @@ def test_work_orders_report_an_erpnext_outage_and_stay_off(
     response = post_work_orders(client, True)
 
     assert response.status_code == 502
-    assert "ERPNext" in response.json()["error"]
+    assert "cannot check the Work Order setup" in response.json()["error"]
+    assert audit_rows(store) == []
+    assert order_settings(store).work_orders_since is None
+
+
+def test_work_orders_stay_off_when_only_the_company_read_fails(
+    client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
+) -> None:
+    work_order_setup(documents)
+    orders_on(store)
+    documents.failing_lists.add("Company")
+
+    response = post_work_orders(client, True)
+
+    assert response.status_code == 502
+    assert "cannot check the Work Order setup" in response.json()["error"]
     assert audit_rows(store) == []
     assert order_settings(store).work_orders_since is None
 
@@ -3314,7 +3363,7 @@ def test_work_orders_report_an_erpnext_outage_and_stay_off(
 def test_work_orders_past_their_read_deadline_are_unavailable_and_stay_off(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:
-    work_order_permissions(documents)
+    work_order_setup(documents)
     orders_on(store)
     documents.hold = lambda: time.sleep(0.1)
 
@@ -3332,7 +3381,7 @@ def test_work_orders_wait_for_a_running_pass(
     documents: FakeDocuments,
     worker: FakeWorker,
 ) -> None:
-    work_order_permissions(documents)
+    work_order_setup(documents)
     orders_on(store)
 
     with worker.writer_lock:
@@ -3346,7 +3395,7 @@ def test_work_orders_wait_for_a_running_pass(
 def test_work_orders_off_needs_no_orders_and_no_erpnext(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:
-    work_order_permissions(documents)
+    work_order_setup(documents)
     orders_on(store)
     post_work_orders(client, True)
     orders_mode(store, OrderMode.OFF)
@@ -3363,7 +3412,7 @@ def test_work_orders_off_needs_no_orders_and_no_erpnext(
 def test_work_orders_off_resolves_their_problems(
     client: httpx.Client, store: sqlite3.Connection, documents: FakeDocuments
 ) -> None:
-    work_order_permissions(documents)
+    work_order_setup(documents)
     orders_on(store)
     post_work_orders(client, True)
     kind = ProblemKind.WORK_ORDER_FAILED

@@ -28,7 +28,14 @@ submit are refused against a Sales Order that is not submitted, is Closed or
 On Hold, or has no row of its item, and when the order's submitted Work
 Orders for the item would pass the order's quantity, as observed with an
 overproduction allowance of 0; its required items come from `boms`, and
-`work_order_bins` gives what open Work Orders add to Bins. A Sales Order
+`work_order_bins` gives what open Work Orders add to Bins. `make_stock_entry`
+answers a Work Order's Manufacture entry without saving it; the entry is
+refused, as observed, at `make_stock_entry` and insert while the Work Order's
+only other live entry is for its whole quantity, and at submit without a cost
+account, against a stopped or closed Work Order, beyond the Work Order's
+quantity and for a part in `shortages`. Submitted, it raises the Work Order's
+produced quantity. Deleting the newest Stock Entry frees its name for the
+next. A Sales Order
 list filtered on its rows' items answers one row per line, as
 `sales_order_lines` gives them, and a Bin list answers `bins` with what
 Work Orders add. Names are
@@ -59,6 +66,7 @@ _PREFIXES = {
     "Payment Entry": "PE",
     "Delivery Note": "DN",
     "Work Order": "WO",
+    "Stock Entry": "STE",
 }
 _SELLING = ("Sales Order", "Sales Invoice")
 _PRICED = (*_SELLING, "Delivery Note")
@@ -74,7 +82,13 @@ _CLOSED_BODY = {"exc_type": "InvalidStatusError", "_server_messages": "[]"}
 _OVER_RETURN_BODY = {"exc_type": "StockOverReturnError", "_server_messages": "[]"}
 # How Frappe answers a Work Order past its Sales Order's quantity (observed).
 _OVER_PRODUCTION_BODY = {"exc_type": "OverProductionError", "_server_messages": "[]"}
+# A message ERPNext puts ahead of the reason of every refused submit of an
+# entry holding a part with a zero valuation rate (observed).
+_ZERO_VALUATION = "Allow Zero Valuation Rate"
 _CANCEL = "frappe.client.cancel"
+_MAKE_STOCK_ENTRY = (
+    "erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry"
+)
 _UPDATE_STATUS = "erpnext.selling.doctype.sales_order.sales_order.update_status"
 _UPDATE_ITEMS = "erpnext.controllers.accounts_controller.update_child_qty_rate"
 _HAS_PERMISSION = "frappe.client.has_permission"
@@ -83,6 +97,7 @@ _CLOSED = "Closed"
 # The statuses of a Sales Order whose lines reserve no stock.
 _UNRESERVED = (_CLOSED, "On Hold")
 _WORK_ORDER = "Work Order"
+_STOCK_ENTRY = "Stock Entry"
 # The statuses of a submitted Work Order that plans and reserves nothing.
 _FINISHED_WORK_ORDER = ("Stopped", "Completed", _CLOSED)
 
@@ -124,8 +139,18 @@ class FakeDocuments:
     user's roles are `roles`. `boms` holds each BOM's parts per unit, by BOM
     name; `set_work_order` sets a Work Order's status or produced quantity as
     a person's Manufacture entry, stop or close would, without moving Bins.
+    With `moves_stock` a submitted Stock Entry or Delivery Note moves `bins`,
+    and a Delivery Note beyond them is refused. `lost_inserts` answers the
+    next inserts of a doctype 500 and holds them until `commit_late`.
+    `made_entries` lists the Work Order and quantity of each
+    `make_stock_entry` call, whose answers `made_changes` updates; with
+    `make_fails` such a call answers 503, and with `make_unreachable` it
+    fails to connect.
+    `before_write`, if set, runs before a write is applied, given its action
+    and doctype, as another user's write would.
     With `down` every request answers 503, and lists of the doctypes in
-    `failing_lists` do; lists of those in `refused_lists` answer 403, and
+    `failing_lists` do; lists of those in `refused_lists` and single
+    documents of those in `refused_docs` answer 403, and lists of
     those in `unreachable_lists` fail to connect. `requests` lists each
     request's method and doctype. `hold`, if set, runs once a request is
     listed and before it is answered, as a slow ERPNext would."""
@@ -152,6 +177,8 @@ class FakeDocuments:
     shortages: set[str] = field(default_factory=set)
     submit_refusals: dict[str, int] = field(default_factory=dict)
     lost_submits: dict[str, int] = field(default_factory=dict)
+    lost_inserts: dict[str, int] = field(default_factory=dict)
+    held_inserts: list[tuple[str, Document]] = field(default_factory=list)
     lost_cancels: dict[str, int] = field(default_factory=dict)
     delete_answers: list[int] = field(default_factory=list)
     status_refusals: int = 0
@@ -171,9 +198,18 @@ class FakeDocuments:
     boms: dict[str, dict[str, float]] = field(default_factory=dict)
     # Each item's actual quantity in its Bin.
     bins: dict[str, float] = field(default_factory=dict)
+    moves_stock: bool = False
+    # The Company's `default_operating_cost_account`.
+    operating_cost_account: str | None = "Operating Costs - EX"
+    made_entries: list[tuple[str, float]] = field(default_factory=list)
+    made_changes: Document = field(default_factory=dict)
+    make_fails: bool = False
+    make_unreachable: bool = False
+    before_write: Callable[[str, str], None] | None = None
     down: bool = False
     failing_lists: set[str] = field(default_factory=set)
     refused_lists: set[str] = field(default_factory=set)
+    refused_docs: set[str] = field(default_factory=set)
     unreachable_lists: set[str] = field(default_factory=set)
     requests: list[tuple[str, str]] = field(default_factory=list)
     hold: Callable[[], None] | None = None
@@ -217,6 +253,7 @@ class FakeDocuments:
                     _CANCEL,
                     _UPDATE_STATUS,
                     _UPDATE_ITEMS,
+                    _MAKE_STOCK_ENTRY,
                 )
             )
         doctype = _doctype(path)
@@ -246,6 +283,12 @@ class FakeDocuments:
             return self._update_status(json.loads(request.content))
         if path.endswith(_UPDATE_ITEMS):
             return self._update_items(json.loads(request.content))
+        if path.endswith(_MAKE_STOCK_ENTRY):
+            if self.make_fails:
+                return httpx.Response(503, json={})
+            if self.make_unreachable:
+                raise httpx.ConnectError("connection refused", request=request)
+            return self._make_stock_entry(json.loads(request.content))
         doctype = _doctype(path)
         name = _name(path)
         if request.method == "GET" and name is None:
@@ -257,6 +300,8 @@ class FakeDocuments:
                 raise httpx.ConnectError("connection refused", request=request)
             return _ok("data", self._list(doctype, request))
         if request.method == "GET":
+            if doctype in self.refused_docs:
+                return httpx.Response(403, json={"exc_type": "PermissionError"})
             return _ok("data", self.doc(doctype, name))
         if request.method == "POST":
             return self._insert(doctype, json.loads(request.content))
@@ -317,6 +362,8 @@ class FakeDocuments:
 
     def _insert(self, doctype: str, body: Document) -> httpx.Response:
         self.writes.append(("insert", doctype))
+        if self.before_write is not None:
+            self.before_write("insert", doctype)
         if self.refusals.get(doctype):
             self.refusals[doctype] -= 1
             return httpx.Response(417, json=_VALIDATION_BODY)
@@ -325,6 +372,10 @@ class FakeDocuments:
             return httpx.Response(417, json=_VALIDATION_BODY)
         if self.lost.get(doctype):
             self.lost[doctype] -= 1
+            return httpx.Response(500, json={})
+        if self.lost_inserts.get(doctype):
+            self.lost_inserts[doctype] -= 1
+            self.held_inserts.append((doctype, body))
             return httpx.Response(500, json={})
         if doctype == "Work Order" and body.get("production_item") in self.lost_items:
             return httpx.Response(500, json={})
@@ -402,6 +453,8 @@ class FakeDocuments:
                     return httpx.Response(417, json=_VALIDATION_BODY)
         if doctype == _WORK_ORDER:
             return self._work_order_refusal(body)
+        if doctype == _STOCK_ENTRY:
+            return self._duplicate_entry(body["work_order"], body.get("name"))
         if doctype == "Payment Entry":
             for reference in _references(body):
                 invoice = self.doc("Sales Invoice", reference["reference_name"])
@@ -447,6 +500,152 @@ class FakeDocuments:
         if counted + _float(work_order["qty"]) > ordered:
             return httpx.Response(417, json=_OVER_PRODUCTION_BODY)
         return None
+
+    def _make_stock_entry(self, body: Document) -> httpx.Response:
+        name, qty = str(body["work_order_id"]), _float(body["qty"])
+        assert body["purpose"] == "Manufacture"
+        self.made_entries.append((name, qty))
+        refused = self._duplicate_entry(name, None)
+        if refused is not None:
+            return refused
+        work_order = self.doc(_WORK_ORDER, name)
+        return _ok("message", self.stock_entry(work_order, qty) | self.made_changes)
+
+    def stock_entry(self, work_order: Document, qty: float) -> Document:
+        """The Manufacture entry `make_stock_entry` answers for `qty`."""
+        parts: list[Document] = [
+            {
+                "item_code": row["item_code"],
+                "qty": _float(row["required_qty"]) / _float(work_order["qty"]) * qty,
+                "s_warehouse": work_order.get("source_warehouse"),
+                "t_warehouse": None,
+                "is_finished_item": 0,
+            }
+            for row in _required(work_order)
+        ]
+        finished: Document = {
+            "item_code": work_order["production_item"],
+            "qty": qty,
+            "s_warehouse": None,
+            "t_warehouse": work_order["fg_warehouse"],
+            "is_finished_item": 1,
+        }
+        return {
+            "doctype": _STOCK_ENTRY,
+            "docstatus": 0,
+            "purpose": "Manufacture",
+            "work_order": work_order["name"],
+            "fg_completed_qty": qty,
+            "items": [*parts, finished],
+            "additional_costs": [
+                {
+                    "description": "Operating Cost as per Work Order / BOM",
+                    "amount": 5.0 * qty,
+                    "expense_account": self.operating_cost_account,
+                }
+            ],
+        }
+
+    def book_by_hand(
+        self, work_order: object, qty: float = 1, *, submit: bool = True
+    ) -> Document:
+        """A person's Manufacture entry for the Work Order, a draft without
+        `submit`. Fails where ERPNext would refuse it beside another entry."""
+        assert self._duplicate_entry(work_order, None) is None
+        entry = self.stock_entry(self.doc(_WORK_ORDER, work_order), qty)
+        self.inserted[_STOCK_ENTRY] = self.inserted.get(_STOCK_ENTRY, 0) + 1
+        entry["name"] = f"STE-{self.inserted[_STOCK_ENTRY]:04d}"
+        self.docs.setdefault(_STOCK_ENTRY, []).append(entry)
+        if submit:
+            assert self._stock_entry_refusal(entry) is None
+            entry["docstatus"] = _SUBMITTED
+            self._submit(_STOCK_ENTRY, entry)
+        return entry
+
+    def _duplicate_entry(
+        self, work_order: object, own_name: object
+    ) -> httpx.Response | None:
+        """`check_duplicate_entry_for_work_order`: one other live entry for
+        the whole quantity refuses this one; two or more others go unseen."""
+        others = [
+            e
+            for e in self.of(_STOCK_ENTRY)
+            if e["work_order"] == work_order
+            and e["docstatus"] != _CANCELLED
+            and e["name"] != own_name
+        ]
+        if len(others) != 1:
+            return None
+        (other,) = others
+        whole = _float(self.doc(_WORK_ORDER, work_order)["qty"])
+        if _float(other["fg_completed_qty"]) < whole:
+            return None
+        return _entry_refusal(
+            "DuplicateEntryForWorkOrderError",
+            f"Stock Entries already created for Work Order {work_order}:"
+            f" {other['name']}",
+        )
+
+    def _stock_entry_refusal(self, entry: Document) -> httpx.Response | None:
+        """What refuses a Manufacture entry's submit."""
+        duplicate = self._duplicate_entry(entry["work_order"], entry["name"])
+        if duplicate is not None:
+            return duplicate
+        costs = entry["additional_costs"]
+        assert isinstance(costs, list)
+        if not all(row["expense_account"] for row in costs):
+            return _entry_refusal("ValidationError", "Account is required")
+        work_order = self.doc(_WORK_ORDER, entry["work_order"])
+        name, status = work_order["name"], str(work_order["status"])
+        if status in ("Stopped", _CLOSED):
+            return _entry_refusal(
+                "ValidationError",
+                f"Transaction not allowed against {status.lower()} Work Order {name}",
+            )
+        made = _float(work_order["produced_qty"]) + _float(entry["fg_completed_qty"])
+        if made > _float(work_order["qty"]):
+            return _entry_refusal(
+                "StockOverProductionError",
+                f"Manufactured Qty (including Process Loss) ({made}) cannot be"
+                f" greater than planned quantity ({work_order['qty']}) in Work"
+                f" Order {name}",
+            )
+        for row in _rows(entry):
+            if row["s_warehouse"] and row["item_code"] in self.shortages:
+                return _entry_refusal(
+                    "NegativeStockError",
+                    f"{row['qty']} units of Item {row['item_code']} needed in"
+                    f" Warehouse {row['s_warehouse']} to complete this transaction.",
+                )
+        return None
+
+    def _manufacture(self, entry: Document, sign: int = 1) -> None:
+        """A submitted, or with `sign` -1 cancelled, Manufacture entry's
+        effect on its Work Order and, with `moves_stock`, on Bins."""
+        work_order = self.doc(_WORK_ORDER, entry["work_order"])
+        made = _float(work_order["produced_qty"])
+        made += sign * _float(entry["fg_completed_qty"])
+        work_order["produced_qty"] = made
+        whole = made >= _float(work_order["qty"])
+        work_order["status"] = (
+            "Completed" if whole else "In Process" if made else "Not Started"
+        )
+        for row in _rows(entry):
+            self._move(row, -sign if row["s_warehouse"] else sign)
+
+    def _move(self, row: Document, sign: int) -> None:
+        if self.moves_stock:
+            code = str(row["item_code"])
+            self.bins[code] = self.bins.get(code, 0.0) + sign * _float(row["qty"])
+
+    def _beyond_stock(self, note: Document) -> bool:
+        needed: dict[str, float] = {}
+        for row in _rows(note):
+            code = str(row["item_code"])
+            needed[code] = needed.get(code, 0.0) + _float(row["qty"])
+        return self.moves_stock and any(
+            qty > self.bins.get(code, 0.0) for code, qty in needed.items()
+        )
 
     def set_work_order(
         self, name: object, *, status: str | None = None, produced: float | None = None
@@ -516,6 +715,8 @@ class FakeDocuments:
 
     def _delete(self, doctype: str, name: object) -> httpx.Response:
         self.writes.append(("delete", doctype))
+        if self.before_write is not None:
+            self.before_write("delete", doctype)
         doc = self.doc(doctype, name)
         if doc["docstatus"] != 0:
             return httpx.Response(417, json=_VALIDATION_BODY)
@@ -524,19 +725,30 @@ class FakeDocuments:
             body = _VALIDATION_BODY if status < 500 else {}
             return httpx.Response(status, json=body)
         self.docs[doctype].remove(doc)
+        if doctype == _STOCK_ENTRY and name == f"STE-{self.inserted[doctype]:04d}":
+            self.inserted[doctype] -= 1
         return httpx.Response(202, json={"message": "ok"})
 
     def _update(self, doctype: str, name: object, update: Document) -> httpx.Response:
         self.writes.append(("submit", doctype))
+        if self.before_write is not None:
+            self.before_write("submit", doctype)
         doc = self.doc(doctype, name)
         if (
             doctype == "Delivery Note"
             and update.get("docstatus") == _SUBMITTED
-            and any(row["item_code"] in self.shortages for row in _rows(doc))
+            and (
+                any(row["item_code"] in self.shortages for row in _rows(doc))
+                or self._beyond_stock(doc)
+            )
         ):
             return httpx.Response(417, json=_SHORTFALL_BODY)
         if update.get("docstatus") == _SUBMITTED and doctype == _WORK_ORDER:
             refused = self._work_order_refusal(doc)
+            if refused is not None:
+                return refused
+        if update.get("docstatus") == _SUBMITTED and doctype == _STOCK_ENTRY:
+            refused = self._stock_entry_refusal(doc)
             if refused is not None:
                 return refused
         if update.get("docstatus") == _SUBMITTED:
@@ -547,13 +759,27 @@ class FakeDocuments:
                 self.lost_submits[doctype] -= 1
                 self.held_submits.append((doctype, doc))
                 return httpx.Response(500, json={})
+        posted = doc["docstatus"] == _SUBMITTED
         doc.update(update)
-        if update.get("docstatus") == _SUBMITTED:
+        if update.get("docstatus") == _SUBMITTED and not posted:
             self._submit(doctype, doc)
         return _ok("data", doc)
 
+    def commit_late_submits(self, doctype: str) -> None:
+        """Commit only the submits of `doctype` that `lost_submits` answered
+        500."""
+        held = [doc for of, doc in self.held_submits if of == doctype]
+        self.held_submits = [h for h in self.held_submits if h[0] != doctype]
+        for doc in held:
+            doc["docstatus"] = _SUBMITTED
+            self._submit(doctype, doc)
+
     def commit_late(self) -> None:
-        """Commit the submits `lost_submits` answered 500."""
+        """Commit the inserts `lost_inserts` and the submits `lost_submits`
+        answered 500."""
+        inserts, self.held_inserts = self.held_inserts, []
+        for doctype, body in inserts:
+            self._insert(doctype, body)
         for doctype, doc in self.held_submits:
             doc["docstatus"] = _SUBMITTED
             self._submit(doctype, doc)
@@ -680,6 +906,8 @@ class FakeDocuments:
             doc["status"] = "Cancelled"
         if doctype == "Delivery Note":
             self._deliver(doc, sign=-1)
+        if doctype == _STOCK_ENTRY:
+            self._manufacture(doc, sign=-1)
 
     def _submit(self, doctype: str, doc: Document) -> None:
         if doctype == "Sales Order":
@@ -701,6 +929,8 @@ class FakeDocuments:
             self._settle(doc)
         if doctype == _WORK_ORDER:
             doc["status"] = "Not Started"
+        if doctype == _STOCK_ENTRY:
+            self._manufacture(doc)
 
     def _credit(self, credit_note: Document) -> None:
         """Lower the original's outstanding by the return, or, with
@@ -736,6 +966,7 @@ class FakeDocuments:
             (line,) = [r for r in _rows(order) if r["name"] == row["so_detail"]]
             delivered = sign * _float(row["qty"])
             line["delivered_qty"] = _float(line["delivered_qty"]) + delivered
+            self._move(row, -sign)
             order["status"] = _delivery_status(order)
             _progress(order)
 
@@ -769,6 +1000,22 @@ class FakeDocuments:
             if order["status"] not in _UNRESERVED
             for row in _rows(order)
         ]
+
+
+def _entry_refusal(exc_type: str, reason: str) -> httpx.Response:
+    """A refusal whose first server message is not its reason (observed)."""
+    messages = [
+        json.dumps({"message": _ZERO_VALUATION}),
+        json.dumps({"message": reason}),
+    ]
+    return httpx.Response(
+        417,
+        json={
+            "exc_type": exc_type,
+            "exception": f"erpnext.exceptions.{exc_type}: {reason}",
+            "_server_messages": json.dumps(messages),
+        },
+    )
 
 
 def _rows(doc: Mapping[str, object]) -> list[Document]:
@@ -827,6 +1074,9 @@ def _matches(row: Mapping[str, object], condition: list[object]) -> bool:
     if operator == "is":
         assert value in ("set", "not set")
         return (actual not in (None, "")) == (value == "set")
+    if operator == "like":
+        assert isinstance(value, str) and value.endswith("%")
+        return isinstance(actual, str) and actual.startswith(value[:-1])
     assert operator in ("in", "not in") and isinstance(value, list)
     return (actual in value) == (operator == "in")
 

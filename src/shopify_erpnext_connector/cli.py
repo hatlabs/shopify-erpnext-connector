@@ -1167,7 +1167,12 @@ def _parser() -> argparse.ArgumentParser:
         help="switch automatic Work Orders on or off, or preview them",
     ).add_subparsers(dest="action", required=True)
     for state, what in (
-        (_ON, "on from now, once ERPNext lets the connector create and submit them"),
+        (
+            _ON,
+            "on from now, once ERPNext lets the connector create and submit them and"
+            " the Manufacture entries it books against them, and the company has a"
+            " default operating cost account",
+        ),
         (_OFF, "off"),
     ):
         work_orders.add_parser(

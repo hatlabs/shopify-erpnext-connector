@@ -2559,6 +2559,12 @@ def test_work_orders_go_on_and_off_and_show_in_status(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     documents.roles.append("Manufacturing User")
+    documents.docs["Company"] = [
+        {
+            "name": make_orders_config().company,
+            "default_operating_cost_account": "Costs - EX",
+        }
+    ]
     with transaction(store):
         set_order_mode(store, OrderMode.ON, NOW)
 

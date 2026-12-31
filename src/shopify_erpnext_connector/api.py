@@ -31,7 +31,8 @@ after `accept_read_deadline`. `refund-booking` reads the refund items from
 ERPNext the same way before switching refund booking on, in one read, and
 switches nothing when that read ends past the deadline. `work-orders` asks
 ERPNext the same way, starting no read after the deadline, whether the
-connector may create and submit Work Orders before switching them on.
+connector may create and submit Work Orders and Stock Entries and the company
+has an operating cost account before switching Work Orders on.
 `work-orders/preview` reads ERPNext within the same deadline, without the
 writer lock, and writes nothing: a preview taken while a pass makes Work
 Orders can be a pass behind.
@@ -1156,9 +1157,9 @@ class ApiServer:
 
     def change_work_orders(self, request: _Request) -> _Response:
         """Switch automatic Work Orders on or off. Switching on asks ERPNext
-        whether the connector may create and submit them, under the writer
-        lock but before the transaction, as `order_accept` reads, then
-        records the switch in one transaction."""
+        for the permissions and the account they need, under the writer lock
+        but before the transaction, as `order_accept` reads, then records the
+        switch in one transaction."""
         on = request.body.get("on")
         if not isinstance(on, bool):
             return self.error(
@@ -1169,24 +1170,27 @@ class ApiServer:
         connection = request.connection
         if order_settings(connection).work_orders_since is not None:
             return self._work_orders_answer(connection, False)
+        orders = self._config.orders
+        if orders is None:
+            return self._no_orders_section(_WORK_ORDERS)
         refusal = self._orders_on_refusal(connection, _WORK_ORDERS)
         if refusal is not None:
             return refusal
         try:
             check_work_order_setup(
-                self._erpnext, time.monotonic() + self.accept_read_deadline
+                self._erpnext, orders, time.monotonic() + self.accept_read_deadline
             )
         except OrderSetupError as error:
             return self.error(HTTPStatus.CONFLICT, f"Work Orders cannot go on: {error}")
         except ErpNextError as error:
             return self.error(
                 HTTPStatus.BAD_GATEWAY,
-                f"cannot read the Work Order permissions from ERPNext: {error}",
+                f"cannot check the Work Order setup in ERPNext: {error}",
             )
         except ReadDeadlinePassed:
             return self.error(
                 HTTPStatus.SERVICE_UNAVAILABLE,
-                "ERPNext did not give the Work Order permissions within"
+                "ERPNext did not answer the Work Order setup check within"
                 f" {self.accept_read_deadline:g} seconds; Work Orders stay off,"
                 " retry the command in a moment",
             )

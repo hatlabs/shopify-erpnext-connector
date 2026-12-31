@@ -352,9 +352,12 @@ class ErpNextClient:
             return Submitted(doc)
         if not totals_match(doc):
             return HeldDraft(doc)
-        return Submitted(self._submit(doctype, key, _name(doc, doctype)))
+        return Submitted(self.submit_draft(doctype, key, _name(doc, doctype)))
 
-    def _submit(self, doctype: str, key: str, name: str) -> Document:
+    def submit_draft(self, doctype: str, key: str, name: str) -> Document:
+        """Submit the draft `name` carrying `key`, as it stands in ERPNext,
+        at most once; an unknown outcome is handled as `insert_and_submit`
+        does."""
         # Saving a draft with docstatus 1 is Frappe's submit; sending only that
         # field leaves the rest of the draft as ERPNext computed it.
         request = self._build(
@@ -577,6 +580,20 @@ def may_have_committed(error: ErpNextError) -> bool:
         isinstance(error, ErpNextHTTPError)
         and error.status >= HTTPStatus.INTERNAL_SERVER_ERROR
     )
+
+
+def was_refused(error: ErpNextError) -> bool:
+    """Whether ERPNext answered the request with a refusal, not an outage."""
+    return (
+        isinstance(error, ErpNextHTTPError)
+        and error.status < HTTPStatus.INTERNAL_SERVER_ERROR
+    )
+
+
+def refusal_code(error: ErpNextHTTPError) -> str:
+    """The refusal's status and exception type, which name nobody."""
+    refused = error.detail.exc_type if error.detail is not None else None
+    return " ".join(str(part) for part in (error.status, refused) if part)
 
 
 def _name(doc: Document, doctype: str) -> str:

@@ -20,7 +20,7 @@ Give the user these roles:
 | Inbox User | sending problem emails, which are not filed against any document |
 | Sales User | with `[orders]`: creating Customers, Addresses and Sales Orders, reading every Address, closing and reopening Sales Orders, which its submit permission on Sales Order allows, and, with refund booking, adding an edit's units to a submitted Sales Order, which needs write and, for a new row, create permission on it (read from code) |
 | Accounts User | with `[orders]`: creating Sales Invoices and Payment Entries |
-| Manufacturing User | once Work Orders are switched on with `work-orders on`, which is refused without its create and submit permissions on Work Order; the connector then creates, submits and deletes its own drafts of Work Orders with it. It also grants write, submit, cancel and delete on BOM, so the connector's user can change BOMs. Start-up does not require it |
+| Manufacturing User | once Work Orders are switched on with `work-orders on`: creating and submitting Work Orders and the Manufacture Stock Entries of shipped units, and deleting its own drafts of both. `work-orders on`, and start-up while Work Orders are on, are refused without create and submit permission on Work Order and Stock Entry. It also grants write, submit, cancel and delete on BOM, so the connector's user can change BOMs. Not needed while Work Orders are off |
 | Sales Manager | optional, see below |
 
 With `[orders]` the connector also creates and submits a Delivery Note for each fulfillment, deletes a draft waiting for stock when its fulfillment is cancelled, and cancels a submitted one it made when its fulfillment is cancelled in Shopify; a Delivery Note made by hand stays submitted. Stock User and Sales User each grant submitting and cancelling Delivery Notes, so they need no role of their own.
@@ -33,11 +33,11 @@ Problem emails are sent through ERPNext: the connector asks ERPNext to create an
 
 ### Custom fields
 
-The connector marks every document it creates with a `connector_key` and fills four `shopify_*` fields. Inventory sync also needs `shopify_order_id` on Sales Order: it tells which open Shopify orders already have a Sales Order reserving their stock. Start-up needs `build_to_order` on Item, with or without order booking. Order booking needs all of them. Each field is at permission level 0, and each but `build_to_order` is Read Only:
+The connector marks every document it creates with a `connector_key` and fills four `shopify_*` fields. Inventory sync also needs `shopify_order_id` on Sales Order: it tells which open Shopify orders already have a Sales Order reserving their stock. Start-up needs `build_to_order` on Item, with or without order booking. Order booking needs all of them: with an `[orders]` section start-up is refused while one is missing, those on Work Order and Stock Entry included, even with Work Orders switched off. Each field is at permission level 0, and each but `build_to_order` is Read Only:
 
 | Field | Doctypes | Type | Also |
 |---|---|---|---|
-| `connector_key` | Sales Order, Sales Invoice, Payment Entry, Delivery Note, Customer, Address, Work Order | Data | Unique and No Copy |
+| `connector_key` | Sales Order, Sales Invoice, Payment Entry, Delivery Note, Customer, Address, Work Order, Stock Entry | Data | Unique and No Copy |
 | `shopify_order_id`, `shopify_order_number` | Sales Order, Sales Invoice, Delivery Note | Small Text | |
 | `shopify_fulfillment_id` | Delivery Note | Small Text | |
 | `shopify_customer_id` | Customer | Data | |
@@ -49,7 +49,7 @@ Why the `connector_key` properties matter:
 - **No Copy:** Duplicate copies every other field, so the copy would carry the original's key and collide with it. Amend after Cancel copies No Copy fields too: the amended draft carries the cancelled document's key, and ERPNext refuses to save it as a duplicate key until the key is cleared on the draft. Desk shows the key read-only and its form cannot clear it, so an administrator makes the amendment from `bench console`: copy the cancelled document with `frappe.copy_doc`, set `amended_from`, clear `connector_key` and insert it, as [observed](erpnext-semantics.md). The amended document then has no key, and `order-accept` follows it as the amendment of the cancelled one.
 - **Permission level 0:** ERPNext silently drops a field above the levels the connector's role may write, so an insert would store a document without its key, which no lookup finds.
 
-`build_to_order`, labelled Build to order, marks an Item that is built per order. Operators tick it in the Item form and the connector never writes it. A bound Item with it ticked sells its finished stock plus what its parts allow: the stock parts of its active default BOM as a Work Order with multi-level BOM reserves them, so a sub-assembly marked Do Not Explode is one part taken from stock and non-stock lines are no limit. The parts form one pool shared by every such Item and by parts sold on their own, as [Build-to-order items](operations.md#build-to-order-items) describes. A ticked flag or a changed BOM takes effect at the next full pass, within the hour. A ticked Item without an active default BOM with stock parts gets a `build_to_order_unusable` problem and sells its finished stock only. A ticked Item that another ticked Item's BOM uses as a part, such as a sub-assembly, covers what that Item's orders need of it from its finished stock and then from its own parts. Ticking an Item changes the quantities pushed to Shopify and, once [Work Orders are switched on](go-live.md#work-orders), gives its open Sales Order lines Work Orders for what stock and open Work Orders do not cover, as [Automatic Work Orders](operations.md#automatic-work-orders) describes. Each Work Order the connector makes carries a `connector_key`.
+`build_to_order`, labelled Build to order, marks an Item that is built per order. Operators tick it in the Item form and the connector never writes it. A bound Item with it ticked sells its finished stock plus what its parts allow: the stock parts of its active default BOM as a Work Order with multi-level BOM reserves them, so a sub-assembly marked Do Not Explode is one part taken from stock and non-stock lines are no limit. The parts form one pool shared by every such Item and by parts sold on their own, as [Build-to-order items](operations.md#build-to-order-items) describes. A ticked flag or a changed BOM takes effect at the next full pass, within the hour. A ticked Item without an active default BOM with stock parts gets a `build_to_order_unusable` problem and sells its finished stock only. A ticked Item that another ticked Item's BOM uses as a part, such as a sub-assembly, covers what that Item's orders need of it from its finished stock and then from its own parts. Ticking an Item changes the quantities pushed to Shopify and, once [Work Orders are switched on](go-live.md#work-orders), gives its open Sales Order lines Work Orders for what stock and open Work Orders do not cover, as [Automatic Work Orders](operations.md#automatic-work-orders) describes. Each Work Order the connector makes, and each Manufacture entry it books against one, carries a `connector_key`.
 
 The four `shopify_*` fields have the names that Frappe's ecommerce-integrations app gives its own. A site that ran that app already has them, with values, and keeps them when the app is uninstalled: Frappe's uninstall deletes only the custom fields assigned to one of the app's modules, and these have none. The connector fills them on what it books and reads the values the old app wrote too. It finds a returning buyer's Customer by `shopify_customer_id` and the Delivery Notes of a fulfillment cancelled in Shopify by `shopify_fulfillment_id`. By `shopify_order_id` inventory sync tells which open Shopify orders already have a Sales Order, and booking refuses to make a second Sales Order for an order that already has one.
 
@@ -89,11 +89,14 @@ Order booking also needs these records, each named in the `[orders]` section. Th
 | Shipping income account | `orders.accounts.shipping_income` | root type Income; shipping is booked as a row on it |
 | VAT accounts | `orders.vat_accounts` | account type Tax; one for each of the 27 EU member states |
 | Payment accounts | `orders.payment_accounts` | account type Bank or Cash; one for each Shopify payment gateway |
+| Default Operating Cost Account | set on the Company, not in the configuration (`default_operating_cost_account`) | required while Work Orders are on; ERPNext puts the operating cost of each Manufacture entry on it, those made in desk included, and refuses an entry with such a cost without it |
 | Shipping and adjustment items | `orders.shipping_item`, `orders.adjustment_item` | required while refund booking is on, optional otherwise; non-stock items, not disabled |
 
 Every account must belong to the company, and be neither a group nor disabled. An account configured in two roles must fit both.
 
 `orders.shipping_item` and `orders.adjustment_item` are the items refund booking puts shipping and amount-only refunds on. Each one that is set is checked at start. `refund-booking on` is refused unless both are set and usable in ERPNext, and while refund booking is on the start-up checks require them too.
+
+`work-orders on` is refused while the Company's Default Operating Cost Account is empty. If it is emptied while Work Orders are on, the connector does not start: it exits with code 78, and since its API is not running either, `work-orders off` cannot be used until the account is set again.
 
 Booking also reads the Country record of each order's addresses by its code, as ERPNext ships them.
 
@@ -171,7 +174,7 @@ The `[orders]` section enables order booking. Without it the connector syncs inv
 | `orders.erpnext_first_tag_prefix` | `erpnext:` | the tag prefix that marks an order created in ERPNext first, see [ERPNext-first orders](go-live.md#erpnext-first-orders) |
 | `orders.poll_interval_seconds` | unset | how often Shopify's changed orders are read, in seconds; unset, on every pass |
 | `orders.settle_seconds` | `120` | how long a new order waits before its first write, so a tag added just after it was created is seen |
-| `orders.shortfall_email_delay_hours` | `24` | how long a Delivery Note's stock shortfall lasts before it is emailed; while Work Orders are on, only one that open Work Orders cover waits (see [Stock shortfalls and Work Orders](operations.md#stock-shortfalls-and-work-orders)) |
+| `orders.shortfall_email_delay_hours` | `24` | how long a Delivery Note's stock shortfall lasts before it is emailed; while Work Orders are on, only one that hand-made Work Orders alone would cover waits, and any other that lacks units is emailed at once (see [Stock shortfalls and Work Orders](operations.md#stock-shortfalls-and-work-orders)) |
 | `orders.naming_series.sales_order` | required | the naming series of Sales Orders |
 | `orders.naming_series.sales_invoice` | required | the naming series of Sales Invoices |
 | `orders.naming_series.delivery_note` | required | the naming series of Delivery Notes |

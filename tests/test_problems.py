@@ -9,6 +9,7 @@ from helpers import make_orders_config
 from shopify_erpnext_connector.config import Environment
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
+    ENTRIES_CONTEXT,
     NOTICE_KINDS,
     UNCOVERED_CONTEXT,
     Problem,
@@ -491,10 +492,18 @@ def stored_shortfall(
     return stored
 
 
-def test_a_shortfall_no_work_order_covers_is_due_at_once(
-    store: sqlite3.Connection,
+@pytest.mark.parametrize(
+    "context",
+    [
+        {UNCOVERED_CONTEXT: "TEST-SKU-001: 1"},
+        {COVERED_BY_CONTEXT: "WO-00001", UNCOVERED_CONTEXT: "TEST-SKU-002: 1"},
+        {COVERED_BY_CONTEXT: "WO-00001", ENTRIES_CONTEXT: "STE-00001: cancelled"},
+    ],
+)
+def test_a_shortfall_not_by_hand_made_work_orders_alone_is_due_at_once(
+    store: sqlite3.Connection, context: dict[str, str]
 ) -> None:
-    stored = stored_shortfall(store, {UNCOVERED_CONTEXT: "TEST-SKU-001: 1"})
+    stored = stored_shortfall(store, context)
 
     assert email_due_at(stored, ORDERS) is None
     assert count_unsent_emails(store, ORDERS, NOW) == 1
