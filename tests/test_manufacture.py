@@ -33,6 +33,8 @@ from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
     ENTRIES_CONTEXT,
     HELD_UP_DETAIL,
+    IN_STOCK,
+    IN_STOCK_CONTEXT,
     SHORT_ITEMS_CONTEXT,
     UNCOVERED_CONTEXT,
     Problem,
@@ -371,6 +373,29 @@ def test_a_delivery_note_refused_again_is_tried_no_third_time(shop: Shop) -> Non
     assert shop.erpnext.writes.count(("submit", NOTE)) == 2
     assert len(shop.built()) == 1
     assert shop.shortfall().details["Reason"].startswith("ERPNext has too little")
+    # The unit is booked, so only a reservation can keep the note from it.
+    assert shop.shortfall().details[IN_STOCK_CONTEXT] == IN_STOCK
+    assert email_due_at(shop.shortfall(), ORDERS) is None
+
+
+def test_a_shipment_refused_with_its_units_in_stock_is_due_at_once(
+    shop: Shop,
+) -> None:
+    shop.order(ORDER, (1, 1))
+    shop.erpnext.bins[X] = 1
+    shop.erpnext.shortages.add(X)
+
+    shop.ship(ORDER, shipped(1, [(1, 1)], at=shop.at))
+
+    details = shop.shortfall().details
+    assert details[IN_STOCK_CONTEXT] == IN_STOCK
+    assert {SHORT_ITEMS_CONTEXT, UNCOVERED_CONTEXT, ENTRIES_CONTEXT}.isdisjoint(details)
+    assert email_due_at(shop.shortfall(), ORDERS) is None
+    assert shop.erpnext.of(ENTRY) == []
+
+    shop.erpnext.shortages.clear()
+    shop.step()
+    assert shop.delivered() == 1
 
 
 def test_in_dry_run_no_stock_entry_is_asked_for(shop: Shop) -> None:

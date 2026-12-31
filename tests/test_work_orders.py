@@ -32,6 +32,8 @@ from shopify_erpnext_connector.intake import EventStatus, order_record
 from shopify_erpnext_connector.manufacture import book_builds
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
+    IN_STOCK,
+    IN_STOCK_CONTEXT,
     SHORT_ITEMS_CONTEXT,
     UNCOVERED_CONTEXT,
     ProblemKind,
@@ -1407,16 +1409,16 @@ def test_a_build_booked_between_the_cover_reads_is_not_uncovered(
 
     documents.hold = book_the_build
 
-    assert context(store, erpnext, 1) == {}
+    assert context(store, erpnext, 1) == {IN_STOCK_CONTEXT: IN_STOCK}
 
 
-def test_a_delivery_stock_covers_has_no_cover_to_show(
+def test_a_refused_delivery_stock_covers_says_so(
     store: sqlite3.Connection, erpnext: ErpNextClient, documents: FakeDocuments
 ) -> None:
     lines_of(erpnext, 1)
     documents.bins[X] = 1
 
-    assert context(store, erpnext, 1) == {}
+    assert context(store, erpnext, 1) == {IN_STOCK_CONTEXT: IN_STOCK}
 
 
 COVER_READS = ["Bin", "Work Order", "Sales Order"]

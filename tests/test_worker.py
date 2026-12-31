@@ -69,6 +69,7 @@ from shopify_erpnext_connector.orders import UNMIRRORED_GRACE
 from shopify_erpnext_connector.poller import dirty_items
 from shopify_erpnext_connector.problems import (
     COVERED_BY_CONTEXT,
+    IN_STOCK_CONTEXT,
     SHORT_ITEMS_CONTEXT,
     UNCOVERED_CONTEXT,
     ProblemKind,
@@ -3386,9 +3387,8 @@ def test_with_work_orders_off_a_shortfall_short_of_stock_waits_its_delay(
     assert shortfall_emails(world) == 0
     stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
     assert stored is not None
-    assert {SHORT_ITEMS_CONTEXT, COVERED_BY_CONTEXT, UNCOVERED_CONTEXT}.isdisjoint(
-        stored.details
-    )
+    contexts = {SHORT_ITEMS_CONTEXT, COVERED_BY_CONTEXT, UNCOVERED_CONTEXT}
+    assert (contexts | {IN_STOCK_CONTEXT}).isdisjoint(stored.details)
 
     world.worker.run_pass(FIRST_TRY + SHORTFALL_DELAY)
     assert shortfall_emails(world) == 1
@@ -3404,6 +3404,17 @@ def test_with_work_orders_on_a_shortfall_none_covers_is_emailed_at_once(
     stored = world.problem(ProblemKind.ORDER_STOCK_SHORTFALL, order_id(1))
     assert stored is not None
     assert stored.details[UNCOVERED_CONTEXT] == f"{item_code(1)}: 1"
+    world.store.close()
+
+
+def test_with_work_orders_on_a_shipment_refused_with_stock_is_emailed_at_once(
+    tmp_path: Path,
+) -> None:
+    world = short_world(tmp_path, email_enabled=True, work_orders=True, actual=3)
+
+    assert shortfall_emails(world) == 1
+    world.worker.run_pass(FIRST_TRY + MAX_RETRY_BACKOFF)
+    assert shortfall_emails(world) == 1
     world.store.close()
 
 
